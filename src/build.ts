@@ -238,11 +238,20 @@ export async function buildEnvironment(version: string): Promise<NodeJS.ProcessE
   };
 }
 
+export const sharedBedrockLibraries = [
+  "nethernet",
+  "bedrock-camera",
+  "bedrock-movement",
+  "bedrock-forms",
+  "bedrock-environment",
+  "bedrock-blocks",
+];
+
 function libraryArguments(repository: string, id: string): string[] {
   const libraries =
     id === "viafabricplus-bedrock"
       ? [
-          "nethernet",
+          ...sharedBedrockLibraries,
           "bedrock-assets",
           "bedrock-particles",
           "json-ui",
@@ -251,7 +260,7 @@ function libraryArguments(repository: string, id: string): string[] {
           "oreui",
         ]
       : id === "viabedrock" || id === "viaproxy"
-        ? ["nethernet"]
+        ? sharedBedrockLibraries
         : [];
   return [
     ...libraries.flatMap((name) => ["--include-build", join(repository, "libs", name)]),

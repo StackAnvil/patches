@@ -207,7 +207,14 @@ test.each([
   ).toEqual(["viafabricplus-bedrock"]);
 });
 
-test("NetherNet changes check both clients and the shared ViaBedrock adapter", () => {
+test.each([
+  "nethernet",
+  "bedrock-camera",
+  "bedrock-movement",
+  "bedrock-forms",
+  "bedrock-environment",
+  "bedrock-blocks",
+])("%s changes check both clients and the shared ViaBedrock adapter", (library) => {
   const targets = ["viabedrock", "viafabricplus-bedrock", "viaproxy"];
-  expect(affectedProjects(["libs/nethernet/build.gradle"], targets)).toEqual(targets);
+  expect(affectedProjects([`libs/${library}/build.gradle`], targets)).toEqual(targets);
 });

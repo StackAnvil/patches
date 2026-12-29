@@ -4,4 +4,4 @@ Rotate an asymmetric block and compare its selection, collision and rendered bou
 
 ## Local regression coverage
 
-`CustomBlockLightingTest`, `NativeBlockGeometryTest`, `NativeBlockPrimaryGeometryTest`
+`CustomBlockLightingTest`, `NativeBlockGeometryTest` (in `libs/bedrock-blocks`), `NativeBlockPrimaryGeometryTest`

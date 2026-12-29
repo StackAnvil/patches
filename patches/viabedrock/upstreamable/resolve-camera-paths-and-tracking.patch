@@ -5,253 +5,12 @@ Subject: [PATCH] feat(camera): resolve camera paths and tracking
 
 Resolve presets, follow targets and spline positions before applying camera packets.
 
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAvoidance.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAvoidance.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..a31b643af78147301aad6459ad2938d1701364ed
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraAvoidance.java
-@@ -0,0 +1,183 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
-+
-+import java.util.List;
-+import java.util.Objects;
-+
-+/** Native camera avoidance. The caller supplies world ray results and the resolved camera pivot. */
-+public final class CameraAvoidance {
-+
-+    private final Settings settings;
-+    private State state;
-+
-+    public CameraAvoidance(final Settings settings, final State state) {
-+        this.settings = Objects.requireNonNull(settings);
-+        this.state = Objects.requireNonNull(state);
-+    }
-+
-+    public State state() {
-+        return this.state;
-+    }
-+
-+    /**
-+     * A null orbit radius uses the measured camera distance, as the fixed-boom cache does.
-+     * Angular feelers require a nonzero pivot-to-camera direction.
-+     */
-+    public Vector advance(final float delta, final Vector pivot, final Vector camera, final Float orbitRadius,
-+                          final float clearance, final boolean collapseToPivot, final Float springOverride, final Raycast raycast) {
-+        finite(delta, clearance);
-+        if (delta < 0 || clearance < 0 || orbitRadius != null && (!Float.isFinite(orbitRadius) || orbitRadius < 0)
-+                || springOverride != null && (!Float.isFinite(springOverride) || springOverride < 0)) {
-+            throw new IllegalArgumentException("Invalid camera avoidance frame");
-+        }
-+        if (collapseToPivot) {
-+            return pivot;
-+        }
-+        final Vector direction = camera.subtract(pivot);
-+        final float measured = length(direction);
-+        final float maximum = orbitRadius != null ? orbitRadius : measured;
-+        float closest = Float.MAX_VALUE;
-+        for (int i = 0; i < 8; i++) {
-+            final Vector start = new Vector(((i & 1) * 2 - 1) * .1F + pivot.x(), ((i & 2) - 1) * .1F + pivot.y(),
-+                    (((i >> 1) & 2) - 1) * .1F + pivot.z());
-+            final Vector hit = raycast.cast(start, direction.add(start));
-+            if (hit != null) {
-+                final float distance = length(pivot.subtract(hit)) - clearance;
-+                closest = Math.min(closest, Math.max(clearance, distance));
-+            }
-+        }
-+        final float constrained = this.constrain(maximum, closest);
-+        float radius = this.state.radius;
-+        float velocity = this.state.velocity;
-+        if (constrained < radius) {
-+            radius = constrained;
-+            velocity = 0;
-+        }
-+        float requested = constrained;
-+        if (!this.settings.horizontal.isEmpty() || !this.settings.vertical.isEmpty()) {
-+            if (measured == 0) {
-+                throw new IllegalArgumentException("Camera feelers require a nonzero direction");
-+            }
-+            final float yaw = (float) Math.atan2(direction.z(), direction.x());
-+            final float polar = (float) Math.acos(direction.y() / measured);
-+            requested = Math.min(requested, this.feelers(this.settings.horizontal, yaw, polar, constrained, pivot, raycast, true, 1));
-+            requested = Math.min(requested, this.feelers(this.settings.horizontal, yaw, polar, constrained, pivot, raycast, true, -1));
-+            requested = Math.min(requested, this.feelers(this.settings.vertical, yaw, polar, constrained, pivot, raycast, false, -1));
-+            requested = Math.min(requested, this.feelers(this.settings.vertical, yaw, polar, constrained, pivot, raycast, false, 1));
-+        }
-+        requested = this.constrain(constrained, requested);
-+        final float spring = springOverride != null ? springOverride : this.settings.spring;
-+        if (spring == 0) {
-+            radius = requested;
-+            velocity = 0;
-+        } else {
-+            final float error = radius - requested;
-+            final float scaled = error * spring;
-+            final float sum = velocity + scaled;
-+            final float exponent = -spring * delta;
-+            final float decay = (float) Math.exp(exponent);
-+            radius = (delta * sum + error) * decay + requested;
-+            velocity = ((exponent * sum + sum) - scaled) * decay;
-+        }
-+        this.state = new State(radius, velocity);
-+        if (measured > 0 && Math.abs(measured - radius) > Math.ulp(1F)) {
-+            return new Vector(direction.x() * radius / measured + pivot.x(), direction.y() * radius / measured + pivot.y(),
-+                    direction.z() * radius / measured + pivot.z());
-+        }
-+        return camera;
-+    }
-+
-+    private float constrain(final float maximum, final float distance) {
-+        // Native tests the raw distance before applying the minimum, including equality at the boundary.
-+        return maximum < distance ? maximum : Math.max(distance, this.settings.minimum);
-+    }
-+
-+    private float feelers(final List<Ray> rays, final float yaw, final float polar, final float radius,
-+                          final Vector pivot, final Raycast raycast, final boolean horizontal, final int sign) {
-+        float closest = radius;
-+        float weighted = radius;
-+        for (final Ray ray : rays) {
-+            final float azimuth = horizontal ? yaw + sign * ray.angle : yaw;
-+            final float inclination = horizontal ? polar : polar + sign * ray.angle;
-+            final float sine = (float) Math.sin(inclination);
-+            final Vector end = new Vector((float) Math.cos(azimuth) * radius * sine + pivot.x(),
-+                    (float) Math.cos(inclination) * radius + pivot.y(), (float) Math.sin(azimuth) * radius * sine + pivot.z());
-+            final Vector hit = raycast.cast(pivot, end);
-+            final float distance = hit != null ? length(hit.subtract(pivot)) : Float.MAX_VALUE;
-+            if (distance < Float.MAX_VALUE && distance < closest) {
-+                weighted -= (closest - distance) * ray.weight;
-+                closest = distance;
-+            }
-+        }
-+        return weighted;
-+    }
-+
-+    private static float length(final Vector value) {
-+        return (float) Math.sqrt(value.x() * value.x() + value.y() * value.y() + value.z() * value.z());
-+    }
-+
-+    private static void finite(final float... values) {
-+        for (final float value : values) {
-+            if (!Float.isFinite(value)) {
-+                throw new IllegalArgumentException("Non-finite camera avoidance value");
-+            }
-+        }
-+    }
-+
-+    /** Angles are radians. Native applies weights only when a ray beats the previous closest distance. */
-+    public record Ray(float angle, float weight) {
-+        public Ray {
-+            finite(angle, weight);
-+        }
-+    }
-+
-+    public record Settings(float spring, float minimum, List<Ray> horizontal, List<Ray> vertical) {
-+        public Settings {
-+            finite(spring, minimum);
-+            if (spring < 0 || minimum < 0) {
-+                throw new IllegalArgumentException("Invalid camera avoidance settings");
-+            }
-+            horizontal = List.copyOf(horizontal);
-+            vertical = List.copyOf(vertical);
-+        }
-+
-+        /** The pinned follow_orbit and fixed_boom definitions share these constructor overrides. */
-+        public static Settings boom() {
-+            return new Settings(0, .25F, List.of(), List.of());
-+        }
-+    }
-+
-+    public record State(float radius, float velocity) {
-+        public State {
-+            finite(radius, velocity);
-+            if (radius < 0) {
-+                throw new IllegalArgumentException("Invalid camera avoidance radius");
-+            }
-+        }
-+    }
-+
-+    @FunctionalInterface
-+    public interface Raycast {
-+        /** Returns the world hit position, or null for a miss. */
-+        Vector cast(Vector start, Vector end);
-+    }
-+
-+}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraFixedBoom.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraFixedBoom.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..9504fd4845b129fc06d492c908b057e21c88dc37
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraFixedBoom.java
-@@ -0,0 +1,46 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
-+
-+/** Fixed-boom orientation and attachment space, independent of orbit input and actor yaw. */
-+final class CameraFixedBoom {
-+
-+    private CameraFixedBoom() {
-+    }
-+
-+    static Vector offset(final float radius, final float pitch, final float yaw) {
-+        // Native uses a stored upper-pitch polar constant and computes the lower boundary separately.
-+        final float polar = pitch > 89.9F ? .0017453432083129883F
-+                : -(Math.max(pitch, -89.9F) * CameraPose.DEGREES - CameraPose.PI * .5F);
-+        final float azimuth = yaw * CameraPose.DEGREES;
-+        final float sine = (float) Math.sin(polar);
-+        return new Vector((float) Math.cos(azimuth) * radius * sine,
-+                (float) Math.cos(polar) * radius, (float) Math.sin(azimuth) * radius * sine);
-+    }
-+
-+    static float attachmentYaw(final float yaw) {
-+        float wrapped = ((yaw + 90F) + 180F) % 360F;
-+        if (wrapped < 0) {
-+            wrapped += 360F;
-+        }
-+        return wrapped - 180F;
-+    }
-+
-+}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraFollowRuntime.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraFollowRuntime.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9cdbeb312b42195869bcbd811f777151a6f4f1ea
+index 0000000000000000000000000000000000000000..18064c528d38669574f061b0cc51db66b71bc972
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraFollowRuntime.java
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,223 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -271,8 +30,12 @@ index 0000000000000000000000000000000000000000..9cdbeb312b42195869bcbd811f777151
 + */
 +package net.raphimc.viabedrock.api.model;
 +
-+import net.raphimc.viabedrock.api.model.CameraPose.Quaternion;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraAvoidance;
++import net.pistonmaster.stackanvil.camera.CameraFixedBoom;
++import net.pistonmaster.stackanvil.camera.CameraOrbit;
++import net.pistonmaster.stackanvil.camera.CameraPose;
++import net.pistonmaster.stackanvil.camera.CameraPose.Quaternion;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +
 +import java.util.HashMap;
 +import java.util.HashSet;
@@ -473,7 +236,7 @@ index 0000000000000000000000000000000000000000..9cdbeb312b42195869bcbd811f777151
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraFollowState.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraFollowState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8f6ffd805960da2a705d2e4945057999c54c3fa7
+index 0000000000000000000000000000000000000000..497c2cab6b521f5b3697c1d20d93f1d8cadec4f1
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraFollowState.java
 @@ -0,0 +1,108 @@
@@ -499,7 +262,7 @@ index 0000000000000000000000000000000000000000..8f6ffd805960da2a705d2e4945057999
 +import com.viaversion.viaversion.api.type.Type;
 +import com.viaversion.viaversion.api.type.Types;
 +import io.netty.buffer.ByteBuf;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +
 +import java.util.ArrayList;
 +import java.util.HashSet;
@@ -585,325 +348,12 @@ index 0000000000000000000000000000000000000000..8f6ffd805960da2a705d2e4945057999
 +    }
 +
 +}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraOrbit.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraOrbit.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..ceb39cf71ad6dfe353ec99ed535cdd6485693d5f
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraOrbit.java
-@@ -0,0 +1,144 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
-+
-+import java.util.Objects;
-+
-+/** Native orbit component math. The caller supplies the pivot, previous camera position and collision result. */
-+public final class CameraOrbit {
-+
-+    private final Settings settings;
-+    private State state;
-+    private Target target;
-+
-+    public CameraOrbit(final Settings settings, final State state, final Target target) {
-+        this.settings = Objects.requireNonNull(settings);
-+        this.state = Objects.requireNonNull(state);
-+        this.target = Objects.requireNonNull(target);
-+    }
-+
-+    public State state() {
-+        return this.state;
-+    }
-+
-+    public Target target() {
-+        return this.target;
-+    }
-+
-+    public void target(final Target target) {
-+        this.target = Objects.requireNonNull(target);
-+    }
-+
-+    /** Apply the camera input after the native input collector has converted it to degree deltas. */
-+    public void input(final float pitch, final float yaw) {
-+        finite(pitch, yaw);
-+        final float polar = (this.settings.invertX ? -pitch : pitch) * CameraPose.DEGREES + this.target.polar;
-+        final float azimuth = wrap((this.settings.invertY ? -yaw : yaw) * CameraPose.DEGREES + this.target.yaw);
-+        this.target = new Target(this.target.radius, Math.clamp(azimuth, this.settings.minYaw, this.settings.maxYaw),
-+                Math.clamp(polar, this.settings.minPolar, this.settings.maxPolar));
-+    }
-+
-+    /** Float.MAX_VALUE means that collision has not supplied a radius for this frame. */
-+    public Vector advance(final float delta, final Vector pivot, final Vector previousPosition, final float collisionRadius) {
-+        finite(delta, collisionRadius);
-+        if (delta < 0 || collisionRadius < 0) {
-+            throw new IllegalArgumentException("Invalid camera orbit frame");
-+        }
-+        // Native uses the supplied collision result directly, including a previous result above the new target radius.
-+        final float radius = collisionRadius < Float.MAX_VALUE ? collisionRadius : this.target.radius;
-+        final Axis radial;
-+        if (this.settings.radiusSpring == 0) {
-+            radial = new Axis(0, 0);
-+        } else {
-+            final Vector fromPivot = previousPosition.subtract(pivot);
-+            final float distance = (float) Math.sqrt(fromPivot.z() * fromPivot.z() + fromPivot.y() * fromPivot.y() + fromPivot.x() * fromPivot.x());
-+            radial = spring(distance - radius, this.state.radiusVelocity, this.settings.radiusSpring, delta);
-+        }
-+        final Axis yaw = spring(wrap(this.state.yaw - this.target.yaw), this.state.yawVelocity, this.settings.yawSpring, delta);
-+        final Axis polar = spring(wrap(this.state.polar - this.target.polar), this.state.polarVelocity, this.settings.polarSpring, delta);
-+        this.state = new State(radius + radial.error, this.target.yaw + yaw.error, this.target.polar + polar.error,
-+                yaw.velocity, polar.velocity, radial.velocity);
-+        final float sine = (float) Math.sin(this.state.polar);
-+        return new Vector(pivot.x() + (float) Math.cos(this.state.yaw) * this.state.radius * sine,
-+                pivot.y() + (float) Math.cos(this.state.polar) * this.state.radius,
-+                pivot.z() + (float) Math.sin(this.state.yaw) * this.state.radius * sine);
-+    }
-+
-+    private static Axis spring(final float error, final float velocity, final float rate, final float delta) {
-+        if (rate == 0) {
-+            return new Axis(0, 0);
-+        }
-+        final float scaled = rate * error;
-+        final float sum = velocity + scaled;
-+        final float exponent = -rate * delta;
-+        final float decay = (float) Math.exp(exponent);
-+        return new Axis((delta * sum + error) * decay, ((exponent * sum + sum) - scaled) * decay);
-+    }
-+
-+    private static float wrap(final float angle) {
-+        float value = (angle + CameraPose.PI) % (2 * CameraPose.PI);
-+        if (value < 0) {
-+            value += 2 * CameraPose.PI;
-+        }
-+        return value - CameraPose.PI;
-+    }
-+
-+    private static void finite(final float... values) {
-+        for (final float value : values) {
-+            if (!Float.isFinite(value)) {
-+                throw new IllegalArgumentException("Invalid camera orbit value");
-+            }
-+        }
-+    }
-+
-+    public record Settings(float yawSpring, float polarSpring, float radiusSpring, float minPolar, float maxPolar,
-+                           float minYaw, float maxYaw, boolean invertX, boolean invertY) {
-+        public Settings {
-+            finite(yawSpring, polarSpring, radiusSpring, minPolar, maxPolar, minYaw, maxYaw);
-+            if (yawSpring < 0 || polarSpring < 0 || radiusSpring < 0 || minPolar > maxPolar || minYaw > maxYaw) {
-+                throw new IllegalArgumentException("Invalid camera orbit settings");
-+            }
-+        }
-+
-+        /** These are the pinned follow_orbit definition's overrides, not the orbit component constructor defaults. */
-+        public static Settings followOrbit(final float minYaw, final float maxYaw) {
-+            return new Settings(0, 0, 0, .1F * CameraPose.DEGREES, 179.9F * CameraPose.DEGREES,
-+                    minYaw * CameraPose.DEGREES, maxYaw * CameraPose.DEGREES, false, false);
-+        }
-+    }
-+
-+    public record State(float radius, float yaw, float polar, float yawVelocity, float polarVelocity, float radiusVelocity) {
-+        public State {
-+            finite(radius, yaw, polar, yawVelocity, polarVelocity, radiusVelocity);
-+        }
-+    }
-+
-+    public record Target(float radius, float yaw, float polar) {
-+        public Target {
-+            finite(radius, yaw, polar);
-+            if (radius < 0) {
-+                throw new IllegalArgumentException("Invalid camera orbit radius");
-+            }
-+        }
-+    }
-+
-+    private record Axis(float error, float velocity) { }
-+
-+}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraSplinePlayback.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraSplinePlayback.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..29c8290c8e425ae1bc9df932427419b9c6dc6aad
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraSplinePlayback.java
-@@ -0,0 +1,157 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import net.raphimc.viabedrock.api.model.CameraPose.Quaternion;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraSplineProgram.Keyframe;
-+
-+import java.util.List;
-+
-+/** Native channel interpolation and chord-weighted linear or Catmull-Rom curves. */
-+public final class CameraSplinePlayback {
-+
-+    private static final float EPSILON = Math.ulp(1F);
-+    private final CameraSplineProgram program;
-+    private final Curve curve;
-+    private float elapsed;
-+
-+    public CameraSplinePlayback(final CameraSplineProgram program, final float elapsed) {
-+        this(program, program == null ? null : new Curve(program.linear(), program.points()), elapsed);
-+    }
-+
-+    CameraSplinePlayback(final CameraSplineProgram program, final Curve curve, final float elapsed) {
-+        if (program == null || curve == null || program.progress().isEmpty() || program.rotations().isEmpty()
-+                || !Float.isFinite(elapsed) || elapsed < 0) {
-+            throw new IllegalArgumentException("Invalid camera spline playback");
-+        }
-+        this.program = program;
-+        this.curve = curve;
-+        this.elapsed = elapsed;
-+    }
-+
-+    CameraSplinePlayback replace(final CameraSplineProgram next, final Curve curve, final float elapsed) {
-+        return new CameraSplinePlayback(next.withPreviousChannels(this.program), curve, elapsed);
-+    }
-+
-+    /** An expired update leaves the camera at its preceding frame, without an endpoint snap. */
-+    public Sample advance(final float delta) {
-+        if (!Float.isFinite(delta) || delta < 0) {
-+            throw new IllegalArgumentException("Invalid camera spline delta");
-+        }
-+        this.elapsed += delta;
-+        if (this.elapsed > this.program.duration()) {
-+            return null;
-+        }
-+        try {
-+            final Vector progress = interpolate(this.program.progress(), this.elapsed, this.program.duration());
-+            final Vector rotation = interpolate(this.program.rotations(), this.elapsed, this.program.duration());
-+            return new Sample(this.curve.evaluate(progress.x()), Quaternion.fromAngles(rotation));
-+        } catch (final IllegalArgumentException exception) {
-+            // Finite authored values can still overflow during easing or curve evaluation.
-+            this.elapsed = Float.POSITIVE_INFINITY;
-+            return null;
-+        }
-+    }
-+
-+    private static Vector interpolate(final List<Keyframe> frames, final float elapsed, final float duration) {
-+        int lower = 0;
-+        while (lower < frames.size() - 1 && frames.get(lower + 1).time() <= elapsed) {
-+            lower++;
-+        }
-+        final int upper = Math.min(lower + 1, frames.size() - 1);
-+        final Keyframe start = frames.get(lower);
-+        final Keyframe end = frames.get(upper);
-+        final float interval = (lower == upper ? duration : end.time()) - start.time();
-+        final float fraction = interval > EPSILON ? (elapsed - start.time()) / interval : 0;
-+        final float factor = start.ease().factor(fraction);
-+        return weighted(start.value(), end.value(), factor);
-+    }
-+
-+    private static Vector weighted(final Vector start, final Vector end, final float factor) {
-+        final float remaining = 1 - factor;
-+        return new Vector(remaining * start.x() + end.x() * factor,
-+                start.y() * remaining + end.y() * factor, start.z() * remaining + end.z() * factor);
-+    }
-+
-+    public record Sample(Vector position, Quaternion orientation) { }
-+
-+    static final class Curve {
-+        private final boolean linear;
-+        private final List<Vector> points;
-+        private final Vector[] velocities;
-+        private final float[] starts;
-+
-+        Curve(final boolean linear, final List<Vector> points) {
-+            if (points.size() < (linear ? 3 : 4) || points.size() > CameraSplineProgram.MAX_ENTRIES) {
-+                throw new IllegalArgumentException("Invalid camera spline point count");
-+            }
-+            this.linear = linear;
-+            this.points = List.copyOf(points);
-+            this.starts = new float[points.size() - 1];
-+            float length = 0;
-+            for (int i = 0; i < this.starts.length; i++) {
-+                this.starts[i] = length;
-+                final Vector delta = points.get(i + 1).subtract(points.get(i));
-+                length += (float) Math.sqrt(delta.x() * delta.x() + delta.y() * delta.y() + delta.z() * delta.z());
-+            }
-+            if (!Float.isFinite(length) || length <= EPSILON) {
-+                throw new IllegalArgumentException("Invalid camera spline length");
-+            }
-+            for (int i = 0; i < this.starts.length; i++) {
-+                this.starts[i] /= length;
-+            }
-+            this.velocities = linear ? null : new Vector[points.size()];
-+            if (!linear) {
-+                for (int i = 0; i < this.velocities.length; i++) {
-+                    final Vector delta = points.get(Math.min(i + 1, points.size() - 1)).subtract(points.get(Math.max(0, i - 1)));
-+                    this.velocities[i] = new Vector(delta.x() * .5F, delta.y() * .5F, delta.z() * .5F);
-+                }
-+            }
-+        }
-+
-+        Vector evaluate(final float progress) {
-+            int lower = 0;
-+            while (lower < this.starts.length - 1 && this.starts[lower + 1] <= progress) {
-+                lower++;
-+            }
-+            final int next = lower + 1;
-+            final float interval = (next < this.starts.length ? this.starts[next] : 1) - this.starts[lower];
-+            final float t = interval > EPSILON ? (progress - this.starts[lower]) / interval : 0;
-+            final Vector start = this.points.get(lower);
-+            final Vector end = this.points.get(next);
-+            if (this.linear) {
-+                return weighted(start, end, t);
-+            }
-+            final float twiceSquared = (t + t) * t;
-+            final float twiceCubed = t * twiceSquared;
-+            final float threeSquared = 3 * t * t;
-+            final float cubed = t * t * t;
-+            final float h00 = (twiceCubed - threeSquared) + 1;
-+            final float h10 = (cubed - twiceSquared) + t;
-+            final float h01 = threeSquared - twiceCubed;
-+            final float h11 = cubed - t * t;
-+            final Vector v0 = this.velocities[lower];
-+            final Vector v1 = this.velocities[next];
-+            return new Vector(h11 * v1.x() + (h01 * end.x() + (h10 * v0.x() + h00 * start.x())),
-+                    v1.y() * h11 + (end.y() * h01 + (v0.y() * h10 + start.y() * h00)),
-+                    v1.z() * h11 + (end.z() * h01 + (v0.z() * h10 + start.z() * h00)));
-+        }
-+    }
-+
-+}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraSplineState.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraSplineState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..89b1e102dfee9d3835d6dc0b3150200374a8f2ee
+index 0000000000000000000000000000000000000000..e3f9f46d9e4c5043dd615dcd589ce4265af3eb73
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraSplineState.java
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,126 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -923,11 +373,13 @@ index 0000000000000000000000000000000000000000..89b1e102dfee9d3835d6dc0b31502003
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraEase;
++import net.pistonmaster.stackanvil.camera.CameraSplineProgram;
 +import com.viaversion.viaversion.api.type.Type;
 +import com.viaversion.viaversion.api.type.Types;
 +import io.netty.buffer.ByteBuf;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraSplineProgram.Keyframe;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraSplineProgram.Keyframe;
 +
 +import java.util.ArrayList;
 +import java.util.List;
@@ -1030,10 +482,10 @@ index 0000000000000000000000000000000000000000..89b1e102dfee9d3835d6dc0b31502003
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraTargetTracker.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraTargetTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c9e3228a60b96dc91f7f6092ecef07eabeb4bdcf
+index 0000000000000000000000000000000000000000..44dd89aaa382995218a5dc8ea688651e72623203
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraTargetTracker.java
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,245 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1053,8 +505,9 @@ index 0000000000000000000000000000000000000000..c9e3228a60b96dc91f7f6092ecef07ea
 + */
 +package net.raphimc.viabedrock.api.model;
 +
-+import net.raphimc.viabedrock.api.model.CameraPose.Quaternion;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraPose;
++import net.pistonmaster.stackanvil.camera.CameraPose.Quaternion;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +import net.pistonmaster.cubeconverter.molang.BedrockTrigonometry;
 +
 +/** Per-preset target rotation. Inactive cameras must also receive frame updates. */
@@ -1280,10 +733,10 @@ index 0000000000000000000000000000000000000000..c9e3228a60b96dc91f7f6092ecef07ea
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntime.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntime.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e9fa0e52e4e300fe3f424e1e6f78379a04a0013
+index 0000000000000000000000000000000000000000..c6747b2ef401fd0c98ccafe9a38f2e7b240eeeee
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntime.java
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,185 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1303,8 +756,10 @@ index 0000000000000000000000000000000000000000..4e9fa0e52e4e300fe3f424e1e6f78379
 + */
 +package net.raphimc.viabedrock.api.model;
 +
-+import net.raphimc.viabedrock.api.model.CameraPose.Quaternion;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraPose;
++import net.pistonmaster.stackanvil.camera.CameraSplinePlayback;
++import net.pistonmaster.stackanvil.camera.CameraPose.Quaternion;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +
 +import java.util.HashMap;
 +import java.util.HashSet;
@@ -1469,7 +924,7 @@ index 0000000000000000000000000000000000000000..4e9fa0e52e4e300fe3f424e1e6f78379
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingState.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c90f5967373d4c312954d0c3cf832a8999f50cde
+index 0000000000000000000000000000000000000000..78a0ebc853918219a01419501110741d47a12883
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingState.java
 @@ -0,0 +1,122 @@
@@ -1495,7 +950,7 @@ index 0000000000000000000000000000000000000000..c90f5967373d4c312954d0c3cf832a89
 +import com.viaversion.viaversion.api.type.Type;
 +import com.viaversion.viaversion.api.type.Types;
 +import io.netty.buffer.ByteBuf;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +import net.raphimc.viabedrock.api.model.CameraTargetTracker.Settings;
 +
 +import java.util.ArrayList;
@@ -1910,7 +1365,7 @@ index 0000000000000000000000000000000000000000..3423b657c45cc0d6161c8bc45df4831f
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/CameraSplineDefinition.java b/src/main/java/net/raphimc/viabedrock/protocol/model/CameraSplineDefinition.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..281b9b8dd4a01f83269963f655c13848e26b3b8f
+index 0000000000000000000000000000000000000000..650253786949612d31ed0c97c40bb861e0c1ad25
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/CameraSplineDefinition.java
 @@ -0,0 +1,178 @@
@@ -1935,11 +1390,11 @@ index 0000000000000000000000000000000000000000..281b9b8dd4a01f83269963f655c13848
 +
 +import com.viaversion.viaversion.api.type.Type;
 +import io.netty.buffer.ByteBuf;
-+import net.raphimc.viabedrock.api.model.CameraEase;
-+import net.raphimc.viabedrock.api.model.CameraPose;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraSplineProgram;
-+import net.raphimc.viabedrock.api.model.CameraSplineProgram.Keyframe;
++import net.pistonmaster.stackanvil.camera.CameraEase;
++import net.pistonmaster.stackanvil.camera.CameraPose;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraSplineProgram;
++import net.pistonmaster.stackanvil.camera.CameraSplineProgram.Keyframe;
 +import net.raphimc.viabedrock.protocol.model.CameraInstruction.Progress;
 +import net.raphimc.viabedrock.protocol.model.CameraInstruction.Rotation;
 +import net.raphimc.viabedrock.protocol.model.CameraInstruction.Vec3;
@@ -2094,7 +1549,7 @@ index 0000000000000000000000000000000000000000..281b9b8dd4a01f83269963f655c13848
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/CameraSplineRegistry.java b/src/main/java/net/raphimc/viabedrock/protocol/model/CameraSplineRegistry.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..24348dfd687465cf0962fb45b69134d43c206a10
+index 0000000000000000000000000000000000000000..97bb0af0f767f7cd27b3d5f0ebfdff4dc0401c15
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/CameraSplineRegistry.java
 @@ -0,0 +1,48 @@
@@ -2117,7 +1572,7 @@ index 0000000000000000000000000000000000000000..24348dfd687465cf0962fb45b69134d4
 + */
 +package net.raphimc.viabedrock.protocol.model;
 +
-+import net.raphimc.viabedrock.api.model.CameraSplineProgram;
++import net.pistonmaster.stackanvil.camera.CameraSplineProgram;
 +
 +import java.util.List;
 +
@@ -2148,10 +1603,10 @@ index 0000000000000000000000000000000000000000..24348dfd687465cf0962fb45b69134d4
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraAvoidanceTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraAvoidanceTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..af873c204be2087656596b86b8d22206f620926c
+index 0000000000000000000000000000000000000000..ed9b08572b7af45f436d80c5e43ece42ae0d7ed7
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraAvoidanceTest.java
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,141 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2171,9 +1626,10 @@ index 0000000000000000000000000000000000000000..af873c204be2087656596b86b8d22206
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraAvoidance;
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonParser;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +import org.junit.jupiter.api.Test;
 +
 +import java.nio.file.Files;
@@ -2294,10 +1750,10 @@ index 0000000000000000000000000000000000000000..af873c204be2087656596b86b8d22206
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraOrbitTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraOrbitTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ecf7e88e4d3ecd704440df29d9ad3dd13725c55c
+index 0000000000000000000000000000000000000000..cc2cfef26fe4b748681b87bb4735c5e4c83b8a37
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraOrbitTest.java
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,149 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2317,9 +1773,11 @@ index 0000000000000000000000000000000000000000..ecf7e88e4d3ecd704440df29d9ad3dd1
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraOrbit;
++import net.pistonmaster.stackanvil.camera.CameraPose;
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonParser;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +import org.junit.jupiter.api.Test;
 +
 +import java.nio.file.Files;
@@ -2447,10 +1905,10 @@ index 0000000000000000000000000000000000000000..ecf7e88e4d3ecd704440df29d9ad3dd1
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraSplinePlaybackTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraSplinePlaybackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ff3673653f70c12cd2cc178fb9010080407ef475
+index 0000000000000000000000000000000000000000..a8b4a4893d0bf6ef3e40b39a015e89e0c0085060
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraSplinePlaybackTest.java
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,190 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2470,11 +1928,14 @@ index 0000000000000000000000000000000000000000..ff3673653f70c12cd2cc178fb9010080
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraEase;
++import net.pistonmaster.stackanvil.camera.CameraSplinePlayback;
++import net.pistonmaster.stackanvil.camera.CameraSplineProgram;
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonParser;
 +import io.netty.buffer.Unpooled;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraSplineProgram.Keyframe;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraSplineProgram.Keyframe;
 +import net.raphimc.viabedrock.protocol.model.CameraInstruction;
 +import org.junit.jupiter.api.Test;
 +
@@ -2640,10 +2101,10 @@ index 0000000000000000000000000000000000000000..ff3673653f70c12cd2cc178fb9010080
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraTargetTrackerTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraTargetTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4a02c45d9ea4147accdecb386273ec0aacd89ade
+index 0000000000000000000000000000000000000000..386975cc76f7fd97fee8df8ee19e21da915d1ece
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraTargetTrackerTest.java
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,164 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2663,10 +2124,11 @@ index 0000000000000000000000000000000000000000..4a02c45d9ea4147accdecb386273ec0a
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraPose;
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonParser;
-+import net.raphimc.viabedrock.api.model.CameraPose.Quaternion;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraPose.Quaternion;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +import org.junit.jupiter.api.Test;
 +
 +import java.nio.file.Files;
@@ -2809,10 +2271,10 @@ index 0000000000000000000000000000000000000000..4a02c45d9ea4147accdecb386273ec0a
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntimeTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntimeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..398ad2e9be56bf1ca43f59bb3e9227502019f351
+index 0000000000000000000000000000000000000000..9521b1ed470c6d9ed165ae6b4b443dff8f05533c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntimeTest.java
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,124 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2832,8 +2294,9 @@ index 0000000000000000000000000000000000000000..398ad2e9be56bf1ca43f59bb3e922750
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraPose;
 +import io.netty.buffer.Unpooled;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.List;
@@ -3207,7 +2670,7 @@ index 0000000000000000000000000000000000000000..b7bb89abade4f7a44b672443c34a6f14
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/CameraSplineDefinitionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/CameraSplineDefinitionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ca6c5d5deb8a9a684434724c07c0734cadc55c72
+index 0000000000000000000000000000000000000000..ff9a47d866d5603b47920f2c59cca7f6ff64257a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/model/CameraSplineDefinitionTest.java
 @@ -0,0 +1,225 @@
@@ -3234,10 +2697,10 @@ index 0000000000000000000000000000000000000000..ca6c5d5deb8a9a684434724c07c0734c
 +import com.google.gson.JsonObject;
 +import com.google.gson.JsonParser;
 +import io.netty.buffer.Unpooled;
-+import net.raphimc.viabedrock.api.model.CameraEase;
-+import net.raphimc.viabedrock.api.model.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraSplinePlayback;
-+import net.raphimc.viabedrock.api.model.CameraSplineProgram;
++import net.pistonmaster.stackanvil.camera.CameraEase;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
++import net.pistonmaster.stackanvil.camera.CameraSplinePlayback;
++import net.pistonmaster.stackanvil.camera.CameraSplineProgram;
 +import net.raphimc.viabedrock.protocol.model.CameraInstruction.Progress;
 +import net.raphimc.viabedrock.protocol.model.CameraInstruction.Rotation;
 +import net.raphimc.viabedrock.protocol.model.CameraInstruction.Spline;

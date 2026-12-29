@@ -5,7 +5,7 @@ import { Effect, Record } from "effect";
 import { patchPaths, getSeries, getTargets, root, type Target } from "./model.ts";
 import { command, gitCommand, scratchEnvironment } from "./process.ts";
 import { checkJavaHeaders } from "./java-headers.ts";
-import { prepareJavaChecks } from "./build.ts";
+import { prepareJavaChecks, sharedBedrockLibraries } from "./build.ts";
 import { buildOrder } from "./dependencies.ts";
 import { upstreamMirror } from "./mirror.ts";
 
@@ -29,7 +29,9 @@ export function affectedProjects(files: readonly string[], ids: readonly string[
       .flatMap((file) => /^patches\/([^/]+)(?:\/|$)/u.exec(file)?.[1] ?? [])
       .filter((id) => ids.includes(id)),
   );
-  if (files.some((file) => file.startsWith("libs/nethernet/"))) {
+  if (
+    files.some((file) => sharedBedrockLibraries.some((name) => file.startsWith(`libs/${name}/`)))
+  ) {
     changed.add("viabedrock");
     changed.add("viaproxy");
   }

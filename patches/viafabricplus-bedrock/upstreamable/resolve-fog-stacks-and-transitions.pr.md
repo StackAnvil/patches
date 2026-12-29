@@ -4,4 +4,4 @@ Push two fog settings, remove the top one and sample the transition. Check that 
 
 ## Local regression coverage
 
-`FogFrameTest`, `FogStackTest`, `SubmergedDimTest`
+Run `FogFrameTest`, `FogStackTest` and `SubmergedDimTest` in `libs/bedrock-environment`.
