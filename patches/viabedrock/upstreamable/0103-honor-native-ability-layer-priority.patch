@@ -47,11 +47,51 @@ Compare all six layers' declarations, declared boolean values and declared
 float bits. Native spectator MayFly is false while Flying is true; retain
 that distinction instead of applying Java's spectator defaults.
 
+Match the grounded flight correction in Bedrock 1.26.70.3 at
+0x1435ab4a0. Check the movement ground marker and effective Flying
+before testing Creative and MayFly. Clear Base flight once when it
+is no longer allowed. Leave higher-layer ownership intact.
+
+Send protocol 2259 RequestAbility for this correction only. The Bool
+writer at 0x146cb2190 includes a zero float after the boolean. Ordinary
+manual start and stop transitions still travel in PlayerAuthInput.
+
+Run the same correction before handling an incoming Java flight stop.
+Replay showed that Java can clear the flag before its next simulation
+tick, hiding the grounded correction and sending an ordinary stop instead.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 9dbcbc24cfbcd91a8cfb45cdfd58c028325b1cda..90d06494c54120595bc50fea5ea379f3bd1fd511 100644
+index 9dbcbc24cfbcd91a8cfb45cdfd58c028325b1cda..97b476d77d216256d2c165b43578c226f8340d57 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-@@ -674,29 +674,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -146,9 +146,26 @@ public class ClientPlayerEntity extends PlayerEntity {
+         attributes.send(BedrockProtocol.class);
+     }
+ 
++    public boolean correctGroundedFlight() {
++        if (this.initiallySpawned && this.dimensionChangeInfo == null && !this.isDead()
++                && this.abilities.stopGroundedFlight(this.onGround, this.gameType, this.gameSession.getLevelGameType())) {
++            // The native landing correction uses RequestAbility, independently of manual auth-input toggles.
++            final PacketWrapper request = PacketWrapper.create(ServerboundBedrockPackets.REQUEST_ABILITY, this.user);
++            request.write(BedrockTypes.VAR_INT, AbilitiesIndex.Flying.getValue());
++            request.write(Types.BYTE, (byte) RequestAbilityPacketPayload_Type.Bool.getValue());
++            request.write(Types.BOOLEAN, false);
++            request.write(Types.FLOAT, 0F);
++            request.sendToServer(BedrockProtocol.class);
++            this.setAbilities(this.abilities);
++            return true;
++        }
++        return false;
++    }
++
+     @Override
+     public void tick() {
+         super.tick();
++        this.correctGroundedFlight();
+ 
+         this.prevPosition = this.position;
+         this.prevOnGround = this.onGround;
+@@ -674,29 +691,7 @@ public class ClientPlayerEntity extends PlayerEntity {
              vehicles.invalidate(this);
          }
  
@@ -83,15 +123,16 @@ index 9dbcbc24cfbcd91a8cfb45cdfd58c028325b1cda..90d06494c54120595bc50fea5ea379f3
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerAbilities.java b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerAbilities.java
-index 7cbb2afe879e973bfbbf22457225dc0c04a4259d..fff74716a379da4428fa6086bbe132e6b0b2417f 100644
+index 7cbb2afe879e973bfbbf22457225dc0c04a4259d..88061e3fb87750e9684610525f31f2e0548ade1c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerAbilities.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerAbilities.java
-@@ -18,15 +18,22 @@
+@@ -18,15 +18,23 @@
  package net.raphimc.viabedrock.protocol.model;
  
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GameType;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.SerializedAbilitiesData_SerializedAbilitiesLayer;
++import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
  
 +import java.util.Arrays;
 +import java.util.Comparator;
@@ -109,7 +150,7 @@ index 7cbb2afe879e973bfbbf22457225dc0c04a4259d..fff74716a379da4428fa6086bbe132e6
      public PlayerAbilities(final long entityUniqueId, final byte playerPermission, final byte commandPermission) {
          this(entityUniqueId, playerPermission, commandPermission, new EnumMap<>(SerializedAbilitiesData_SerializedAbilitiesLayer.class));
  
-@@ -40,32 +47,70 @@ public record PlayerAbilities(long entityUniqueId, byte playerPermission, byte c
+@@ -40,32 +48,84 @@ public record PlayerAbilities(long entityUniqueId, byte playerPermission, byte c
      }
  
      public boolean getBooleanValue(final AbilitiesIndex ability) {
@@ -132,6 +173,20 @@ index 7cbb2afe879e973bfbbf22457225dc0c04a4259d..fff74716a379da4428fa6086bbe132e6
 +            case VerticalFlySpeed -> layer.verticalFlySpeed();
 +            default -> throw new IllegalArgumentException("Ability " + ability + " is not a float value");
 +        };
++    }
++
++    /** Clear stale Base flight on landing without disturbing a higher layer such as Spectator. */
++    public boolean stopGroundedFlight(final boolean grounded, final GameType playerMode, final GameType levelMode) {
++        if (!grounded || !this.getBooleanValue(AbilitiesIndex.Flying)
++                || GameTypeRewriter.isCreativeMode(playerMode, levelMode) && this.getBooleanValue(AbilitiesIndex.MayFly)) {
++            return false;
++        }
++        final AbilitiesLayer base = this.abilityLayers.get(SerializedAbilitiesData_SerializedAbilitiesLayer.Base);
++        if (base == null || this.layer(AbilitiesIndex.Flying) != base) {
++            return false;
++        }
++        base.setAbility(AbilitiesIndex.Flying, false);
++        return true;
 +    }
 +
 +    private AbilitiesLayer layer(final AbilitiesIndex ability) {
@@ -199,7 +254,7 @@ index 7cbb2afe879e973bfbbf22457225dc0c04a4259d..fff74716a379da4428fa6086bbe132e6
  
      public record AbilitiesLayer(Set<AbilitiesIndex> abilitiesSet, Set<AbilitiesIndex> abilityValues, float walkSpeed, float flySpeed, float verticalFlySpeed) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 1283ab106e35e8fcd09b191874f0be0433f5a7bc..cf922dbd3a84b8fc6e52b78cb09b667f94dd4f95 100644
+index 1283ab106e35e8fcd09b191874f0be0433f5a7bc..d5f576c5041287a23803e13737276818a42ca41e 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -57,6 +57,7 @@ import net.raphimc.viabedrock.protocol.data.enums.Direction;
@@ -210,9 +265,14 @@ index 1283ab106e35e8fcd09b191874f0be0433f5a7bc..cf922dbd3a84b8fc6e52b78cb09b667f
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.*;
  import net.raphimc.viabedrock.protocol.data.enums.java.*;
  import net.raphimc.viabedrock.protocol.data.enums.java.generated.*;
-@@ -910,7 +911,7 @@ public final class ClientPlayerPackets {
+@@ -909,8 +910,12 @@ public final class ClientPlayerPackets {
+             final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
              final byte flags = wrapper.read(Types.BYTE); // flags
              final boolean flying = (flags & AbilitiesFlag.FLYING.getBit()) != 0;
++            // The Java client can stop flight on landing before the next simulation tick.
++            if (!flying && clientPlayer.correctGroundedFlight()) {
++                return;
++            }
              if (flying != clientPlayer.abilities().getBooleanValue(AbilitiesIndex.Flying)) {
 -                clientPlayer.abilities().getOrCreateCacheLayer().setAbility(AbilitiesIndex.Flying, flying);
 +                clientPlayer.abilities().getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base).setAbility(AbilitiesIndex.Flying, flying);
@@ -420,10 +480,10 @@ index 0000000000000000000000000000000000000000..4637126776bc1886c836453f64210044
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/PlayerAbilitiesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/PlayerAbilitiesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e0315a785f7988fa88eaf60bd85a53919b47b92c
+index 0000000000000000000000000000000000000000..af0912a488f2582fb2041f25f070b042cb806bee
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/model/PlayerAbilitiesTest.java
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,271 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -458,6 +518,7 @@ index 0000000000000000000000000000000000000000..e0315a785f7988fa88eaf60bd85a5391
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.SerializedAbilitiesData_SerializedAbilitiesLayer;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GameType;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerAuthInputData;
 +import net.raphimc.viabedrock.protocol.packet.ClientPlayerPackets;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
@@ -548,6 +609,27 @@ index 0000000000000000000000000000000000000000..e0315a785f7988fa88eaf60bd85a5391
 +        assertEquals((byte) 0, packet.get(Types.BYTE, 0));
 +        assertEquals(0, Float.floatToRawIntBits(packet.get(Types.FLOAT, 0)));
 +        assertEquals(0x3DCCCCCD, Float.floatToRawIntBits(packet.get(Types.FLOAT, 1)));
++    }
++
++    @Test
++    void landingStopsStaleFlightOnceButKeepsPermittedCreativeAndSpectatorFlight() {
++        final var abilities = new PlayerAbilities(7, (byte) 1, (byte) 0);
++        final var base = abilities.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base);
++        base.setAbility(AbilitiesIndex.Flying, true);
++        assertFalse(abilities.stopGroundedFlight(false, GameType.Survival, GameType.Survival));
++        assertTrue(abilities.getBooleanValue(AbilitiesIndex.Flying));
++        assertTrue(abilities.stopGroundedFlight(true, GameType.Survival, GameType.Survival));
++        assertFalse(abilities.getBooleanValue(AbilitiesIndex.Flying));
++        assertFalse(abilities.stopGroundedFlight(true, GameType.Survival, GameType.Survival));
++
++        base.setAbility(AbilitiesIndex.Flying, true);
++        base.setAbility(AbilitiesIndex.MayFly, true);
++        assertFalse(abilities.stopGroundedFlight(true, GameType.Default, GameType.Creative));
++        base.setAbility(AbilitiesIndex.MayFly, false);
++        assertTrue(abilities.stopGroundedFlight(true, GameType.Creative, GameType.Survival));
++        abilities.applyGameType(GameType.Spectator, GameType.Survival);
++        assertFalse(abilities.stopGroundedFlight(true, GameType.Spectator, GameType.Survival));
++        assertTrue(abilities.getBooleanValue(AbilitiesIndex.Flying));
 +    }
 +
 +    @Test
