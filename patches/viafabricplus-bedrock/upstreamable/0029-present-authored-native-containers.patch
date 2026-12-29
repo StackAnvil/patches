@@ -159,6 +159,17 @@ the Bedrock grid after rounding the clip. Each difference fell exactly
 on a texel boundary. Bias those ties toward the higher texel, as in
 the native 14 by 28 masks. All 42 captured masks then matched.
 
+On Bedrock 1.26.70.3 with BDS 1.26.71.1, shift-clicking four dyed
+banners sends one CraftLoom and shows one flight into one stack of
+four. Java 26.4.1 LoomMenu.quickMoveStack repeatedly takes a preview,
+rebuilding it with Java components. After the first take it no longer
+stacks with the preview that carries Bedrock data. Send the click to
+core without also predicting Java placements, as for drag input.
+
+Refresh changed slots before drawing live menu items so the scene's
+counts and motion do not lag until the next tick. Measure flights
+from the inventory icon inside the padded collection cell.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 212801ae787bebfb8ad3cdf2f7dd11282b3ff0a7..837f1db7a3fb6a293eddef2b0393aa7c32e2cb7b 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -1566,10 +1577,10 @@ index 0000000000000000000000000000000000000000..985b2c9849d77600b0ca6fc2fcf79976
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e77237678099ad89e9a238475e02fbec658cb52
+index 0000000000000000000000000000000000000000..220401d99073236c2aeb4c8c0953ac939bcf96b4
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
-@@ -0,0 +1,2951 @@
+@@ -0,0 +1,2974 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1962,6 +1973,7 @@ index 0000000000000000000000000000000000000000..4e77237678099ad89e9a238475e02fbe
 +        return this.ordinary instanceof BedrockCartographyScreen cartography ? cartography : null;
 +    }
 +    private List<ItemStack> previous = List.of();
++    private boolean slotsReceived;
 +    private ItemStack previousCarried = ItemStack.EMPTY;
 +    private boolean fallingBack;
 +    private NativeContainerScroll scroll = new NativeContainerScroll();
@@ -2329,7 +2341,8 @@ index 0000000000000000000000000000000000000000..4e77237678099ad89e9a238475e02fbe
 +        }
 +        final var current = this.sceneSlots.stream().map(slot -> slot.getItem().copy()).toList();
 +        if (!this.previous.isEmpty()) this.flights.update(this.previous, current, this.anchors(), this.clock.getAsLong());
-+        this.previous = this.sceneSlots.stream().map(slot -> slot.getItem().copy()).toList();
++        this.previous = current;
++        this.slotsReceived = false;
 +        this.previousCarried = this.menu.getCarried().copy();
 +        this.previousPresentationRevision = this.presentation.revision();
 +        this.imageRevision = this.images.revision();
@@ -3039,11 +3052,15 @@ index 0000000000000000000000000000000000000000..4e77237678099ad89e9a238475e02fbe
 +    public void slotReceived(final ClientPacketListener owner, final int menuId, final int index, final ItemStack received) {
 +        if (owner != this.owner || !this.current() || this.menu.containerId != menuId || index < 0 || index >= this.menu.slots.size()) return;
 +        final Slot slot = this.menu.getSlot(index);
-+        if (slot.getItem() == received) this.pickups.received(slot, this.clock.getAsLong());
++        if (slot.getItem() == received) {
++            this.slotsReceived = true;
++            this.pickups.received(slot, this.clock.getAsLong());
++        }
 +    }
 +
 +    public void contentsReceived(final ClientPacketListener owner, final int menuId, final List<ItemStack> received) {
 +        if (owner != this.owner || !this.current() || this.menu.containerId != menuId || this.logical != null) return;
++        this.slotsReceived = true;
 +        // A full Java refresh also includes unchanged slots copied from other Bedrock inventories.
 +        final long now = this.clock.getAsLong();
 +        for (int i = 0; i < Math.min(received.size(), this.menu.slots.size()); i++) {
@@ -3071,6 +3088,12 @@ index 0000000000000000000000000000000000000000..4e77237678099ad89e9a238475e02fbe
 +        this.pointerX = mouseX;
 +        this.pointerY = mouseY;
 +        try {
++            // Slots render directly from the menu. Update counts and flights in the same frame, after all
++            // pending slot packets have landed, even when the next container tick is still several frames away.
++            if (this.slotsReceived) {
++                this.slotsReceived = false;
++                if (!this.closing() && this.stale()) this.refresh();
++            }
 +            this.advanceCookingInput();
 +            this.advanceSourceInput(mouseX, mouseY);
 +            this.tooltipSources.frame(this.clock.getAsLong());
@@ -3387,10 +3410,11 @@ index 0000000000000000000000000000000000000000..4e77237678099ad89e9a238475e02fbe
 +        final var node = box.node();
 +        if (this.flightOwner == null && node.string("renderer", "").equals("flying_item_renderer"))
 +            this.flightOwner = node;
-+        if (node.has("inventory_slot") && node.has("collection")
-+            && box.bounds().width() > 0 && box.bounds().height() > 0)
++        // A cell also owns the padded button, count and progress controls. Only its icon defines flight geometry.
++        if (node.has("inventory_slot") && NativeUiItem.RENDERER.equals(node.string("renderer", ""))
++                && box.bounds().width() > 0 && box.bounds().height() > 0)
 +            this.anchors.putIfAbsent(node.get("inventory_slot").getAsInt(),
-+                new NativeInventoryFlights.Anchor(box.bounds().x(), box.bounds().y(), box.bounds().width() / 16));
++                    new NativeInventoryFlights.Anchor(box.bounds().x(), box.bounds().y(), box.bounds().width() / 16));
 +        for (final var child : box.children()) this.anchors(child);
 +    }
 +
@@ -3420,6 +3444,12 @@ index 0000000000000000000000000000000000000000..4e77237678099ad89e9a238475e02fbe
 +                BedrockNativePlayerInventory.action(this.owner, this.menu, index, NativePlayerInventoryAction.Kind.AUTO_DESTROY);
 +                this.refreshSafely();
 +            }
++            return;
++        }
++        if (this.loom() && index == 3 && input == ContainerInput.QUICK_MOVE) {
++            // LoomMenu recreates each banner locally, losing the preview's Bedrock components after the first.
++            // Core already places the whole CraftLoom batch, including splits across partial stacks.
++            this.sendCoreInput(index, button, input);
 +            return;
 +        }
 +        super.slotClicked(this.widget(slot), index, button, input);
@@ -3649,8 +3679,12 @@ index 0000000000000000000000000000000000000000..4e77237678099ad89e9a238475e02fbe
 +
 +    private void sendDragInput(final int slot, final int button) {
 +        // Core predicts every visit. Vanilla menu quick craft would redistribute again on release.
++        this.sendCoreInput(slot, button, ContainerInput.QUICK_CRAFT);
++    }
++
++    private void sendCoreInput(final int slot, final int button, final ContainerInput input) {
 +        this.owner.send(new ServerboundContainerClickPacket(this.menu.containerId, this.menu.getStateId(),
-+                (short) slot, (byte) button, ContainerInput.QUICK_CRAFT, Int2ObjectMaps.emptyMap(),
++                (short) slot, (byte) button, input, Int2ObjectMaps.emptyMap(),
 +                HashedStack.create(this.menu.getCarried(), this.owner.decoratedHashOpsGenenerator())));
 +    }
 +
@@ -8707,10 +8741,10 @@ index 0000000000000000000000000000000000000000..a895c410e86b721267d90612fd596184
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..50e7ab56f0d571b6988aba99ae067f9f14bf497c
+index 0000000000000000000000000000000000000000..cd34f5765b2677957277bf58a5e4ed342bfaa540
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java
-@@ -0,0 +1,1449 @@
+@@ -0,0 +1,1474 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -8794,6 +8828,7 @@ index 0000000000000000000000000000000000000000..50e7ab56f0d571b6988aba99ae067f9f
 +import net.minecraft.client.gui.screens.inventory.ContainerScreen;
 +import net.minecraft.client.gui.screens.inventory.DispenserScreen;
 +import net.minecraft.client.gui.screens.inventory.HopperScreen;
++import net.minecraft.client.gui.screens.inventory.LoomScreen;
 +import net.minecraft.client.gui.screens.inventory.ShulkerBoxScreen;
 +import net.minecraft.client.input.KeyEvent;
 +import net.minecraft.client.input.MouseButtonEvent;
@@ -8812,6 +8847,7 @@ index 0000000000000000000000000000000000000000..50e7ab56f0d571b6988aba99ae067f9f
 +import net.minecraft.world.inventory.DispenserMenu;
 +import net.minecraft.world.inventory.HopperMenu;
 +import net.minecraft.world.inventory.ShulkerBoxMenu;
++import net.minecraft.world.inventory.LoomMenu;
 +import net.minecraft.world.inventory.Slot;
 +import net.minecraft.world.item.ItemStack;
 +import net.minecraft.world.item.Items;
@@ -8827,6 +8863,7 @@ index 0000000000000000000000000000000000000000..50e7ab56f0d571b6988aba99ae067f9f
 +import java.util.stream.IntStream;
 +import net.minecraft.network.chat.FormattedText;
 +import net.minecraft.network.chat.Style;
++import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 +import net.minecraft.util.FormattedCharSequence;
 +import net.minecraft.world.item.crafting.RecipeAccess;
 +import org.mockito.ArgumentCaptor;
@@ -8837,6 +8874,28 @@ index 0000000000000000000000000000000000000000..50e7ab56f0d571b6988aba99ae067f9f
 +    private enum ExitOwner { CURRENT, REPLACED_SCREEN, RETIRED_MENU }
 +
 +    private enum ReplacementFailure { DECODE, PREPARE, INSTALLED }
++
++    @Test
++    void shiftClickingLoomOutputRequestsOneBatchWithoutPredictingJavaPlacements() throws Exception {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++        final var player = mock(LocalPlayer.class, RETURNS_DEEP_STUBS);
++        final var inventory = new Inventory(player, new EntityEquipment());
++        final var owner = mock(ClientPacketListener.class);
++        try (final var singleton = MinecraftFixture.use(mock(Minecraft.class))) {
++            final var menu = new LoomMenu(7, inventory);
++            final var screen = new BedrockNativeContainerScreen(owner, new LoomScreen(menu, inventory, Component.empty()),
++                    inventory, Component.empty(), new NativeContainerPresentation(program(null, true), ContainerUi.Kind.LOOM, ContainerUi.Kind.LOOM.initialData()),
++                    false, 1, System::nanoTime, () -> true);
++            screen.slotClicked(menu.getSlot(3), 3, 0, ContainerInput.QUICK_MOVE);
++            final var click = ArgumentCaptor.forClass(ServerboundContainerClickPacket.class);
++            verify(owner).send(click.capture());
++            assertEquals(7, click.getValue().containerId());
++            assertEquals(3, click.getValue().slotNum());
++            assertEquals(ContainerInput.QUICK_MOVE, click.getValue().containerInput());
++            assertTrue(click.getValue().changedSlots().isEmpty());
++        }
++    }
 +
 +    @Test
 +    void invalidReplacementRestoresOrdinaryStorageWithoutChangingMenuOrCursor() throws Exception {
