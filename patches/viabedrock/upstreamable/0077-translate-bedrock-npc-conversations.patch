@@ -53,6 +53,17 @@ Validate command wire text separately from editable text: native action
 serialization appends a terminal LF. Permit that terminator after 1,024
 editable characters without accepting oversized command or URL content.
 
+Bedrock 1.26.70.3 sends the chosen action first. On a matching
+Close or replacement Open it runs the original scene's closing
+commands before acknowledging the new scene. A local branching
+dialogue showed this ordering even on a repeated Open for the
+same actor and scene. Removing the actor instead retired the view
+without a final command.
+
+Retain the submitted identity separately from the interactive
+screen. Reject repeated input, preserve the original scene name
+and forget a removed actor without closing an unrelated screen.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index 55391db032fb85300404ab3f3cc3a14356706745..f51cfe9a729e1755be1f0c336e08bc35240aaa5a 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
@@ -98,10 +109,10 @@ index b1e308b5ce6c0d6ce18235c1c1eb0829d8ab91d9..c7a6c1a364e332707de4009d38694cfa
                  wrapper.cancel();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..de880df04e30d3a67b7b88d2896bb4889e0096d4
+index 0000000000000000000000000000000000000000..0feae8b533c591b2dc3aaaf17a6f76470a594e5b
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePackets.java
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,205 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -169,7 +180,11 @@ index 0000000000000000000000000000000000000000..de880df04e30d3a67b7b88d2896bb488
 +            final String packetName = wrapper.read(BedrockTypes.STRING);
 +            final String packetActions = wrapper.read(BedrockTypes.STRING);
 +            final NpcDialogueStorage storage = wrapper.user().get(NpcDialogueStorage.class);
++            final var previous = storage.conversation();
 +            if (action == NpcDialogueActionType.Close) {
++                if (previous != null && previous.uniqueId() == uniqueId && !previous.editor()) {
++                    sendRequest(wrapper, previous.closingRequest());
++                }
 +                if (storage.close(uniqueId)) {
 +                    wrapper.setPacketType(ClientboundPackets26_4.CLEAR_DIALOG);
 +                } else {
@@ -197,6 +212,9 @@ index 0000000000000000000000000000000000000000..de880df04e30d3a67b7b88d2896bb488
 +                ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Invalid NPC dialogue actions", e);
 +                wrapper.cancel();
 +                return;
++            }
++            if (previous != null && !previous.editor()) {
++                sendRequest(wrapper, previous.closingRequest());
 +            }
 +            final var texts = wrapper.user().get(ResourcePackStorage.class).getTexts();
 +            final Identifier responseId = Identifier.of(session.responseIdentifier());
@@ -332,10 +350,10 @@ index 5f13d76168d791f2c28ca33ce5e78407d29f9808..8fa38f2077c5f22734d921072a803888
      public InventoryContainer getInventoryContainer() {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NpcDialogueStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NpcDialogueStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..dd2a903b7adb9f6fa16e0d2732ea61142fec14e3
+index 0000000000000000000000000000000000000000..6ae76c6b40265ae3d243e6baec71ce66ad07869b
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NpcDialogueStorage.java
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,224 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -369,6 +387,8 @@ index 0000000000000000000000000000000000000000..dd2a903b7adb9f6fa16e0d2732ea6114
 +public final class NpcDialogueStorage implements StorableObject {
 +
 +    private Session current;
++    // A selected command dismisses the Java controls before the server replaces or closes its scene.
++    private Session submitted;
 +    private long sequence;
 +
 +    public Session open(
@@ -408,6 +428,7 @@ index 0000000000000000000000000000000000000000..dd2a903b7adb9f6fa16e0d2732ea6114
 +                buttons.add(new Button(index, action.get("button_name").getAsString(), url));
 +            }
 +        }
++        this.submitted = null;
 +        return this.current =
 +                new Session(
 +                        uniqueId,
@@ -422,7 +443,15 @@ index 0000000000000000000000000000000000000000..dd2a903b7adb9f6fa16e0d2732ea6114
 +        return this.current;
 +    }
 +
++    public Session conversation() {
++        return this.current != null ? this.current : this.submitted;
++    }
++
++    /** Retire the matching scene and report whether it still has a visible screen. */
 +    public boolean close(final long uniqueId) {
++        if (this.submitted != null && this.submitted.uniqueId() == uniqueId) {
++            this.submitted = null;
++        }
 +        if (this.current == null || this.current.uniqueId() != uniqueId) {
 +            return false;
 +        }
@@ -445,23 +474,16 @@ index 0000000000000000000000000000000000000000..dd2a903b7adb9f6fa16e0d2732ea6114
 +            return List.of();
 +        }
 +        this.current = null;
-+        final List<Request> requests = new ArrayList<>(2);
-+        if (buttonIndex != null) {
-+            requests.add(
-+                    new Request(
-+                            session.runtimeId(),
-+                            NpcRequestPacketPayload_RequestType.ExecuteAction,
-+                            buttonIndex,
-+                            session.scene()));
++        if (buttonIndex == null) {
++            return List.of(session.closingRequest());
 +        }
-+        // Closing a dialogue is a protocol interaction even when it has no exit commands.
-+        requests.add(
++        this.submitted = session;
++        return List.of(
 +                new Request(
 +                        session.runtimeId(),
-+                        NpcRequestPacketPayload_RequestType.ExecuteClosingCommands,
-+                        0,
++                        NpcRequestPacketPayload_RequestType.ExecuteAction,
++                        buttonIndex,
 +                        session.scene()));
-+        return List.copyOf(requests);
 +    }
 +
 +    /**
@@ -534,6 +556,10 @@ index 0000000000000000000000000000000000000000..dd2a903b7adb9f6fa16e0d2732ea6114
 +            String responseIdentifier,
 +            List<Button> buttons,
 +            boolean editor) {
++        public Request closingRequest() {
++            return new Request(
++                    this.runtimeId, NpcRequestPacketPayload_RequestType.ExecuteClosingCommands, 0, this.scene);
++        }
 +    }
 +
 +    public record Request(
@@ -731,10 +757,10 @@ index 0000000000000000000000000000000000000000..790799f5db26f181b82b14eb1c31c711
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..591ae40f8156668bddad31494afedfe23f759bcd
+index 0000000000000000000000000000000000000000..ffe1c7608ecd941fbd11c0a2e1b0dc69885d7865
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePacketTest.java
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,235 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -856,6 +882,23 @@ index 0000000000000000000000000000000000000000..591ae40f8156668bddad31494afedfe2
 +        } finally {
 +            input.release();
 +        }
++        sent.clear();
++        final var prior = storage.current();
++        storage.respond(prior.responseIdentifier(), 0);
++        final ByteBuf replacement = dialogue(npc.uniqueId(), 0, "[]", "next_scene");
++        try {
++            protocol.translate(new PacketWrapperImpl(ClientboundBedrockPackets.NPC_DIALOGUE, replacement, user));
++            assertEquals(
++                    List.of(
++                            NpcRequestPacketPayload_RequestType.ExecuteClosingCommands,
++                            NpcRequestPacketPayload_RequestType.ExecuteOpeningCommands),
++                    sent.stream().map(NpcDialogueStorage.Request::type).toList());
++            assertEquals(prior.scene(), sent.get(0).scene());
++            assertEquals("next_scene", sent.get(1).scene());
++            sent.clear();
++        } finally {
++            replacement.release();
++        }
 +        final ByteBuf unrelated = dialogue(99, 1, "[]");
 +        final ByteBuf closing = dialogue(npc.uniqueId(), 1, "[]");
 +        try {
@@ -866,6 +909,9 @@ index 0000000000000000000000000000000000000000..591ae40f8156668bddad31494afedfe2
 +            final PacketWrapper packet = new PacketWrapperImpl(ClientboundBedrockPackets.NPC_DIALOGUE, closing, user);
 +            protocol.translate(packet);
 +            assertEquals(ClientboundPackets26_4.CLEAR_DIALOG, packet.getPacketType());
++            assertEquals(
++                    List.of(NpcRequestPacketPayload_RequestType.ExecuteClosingCommands),
++                    sent.stream().map(NpcDialogueStorage.Request::type).toList());
 +            assertNull(storage.current());
 +            assertFalse(user.get(InventoryTracker.class).isAnyScreenOpen());
 +            assertEquals(0, closing.readableBytes());
@@ -919,11 +965,17 @@ index 0000000000000000000000000000000000000000..591ae40f8156668bddad31494afedfe2
 +    }
 +
 +    private static ByteBuf dialogue(final long uniqueId, final int action, final String buttons) throws Exception {
++        return dialogue(uniqueId, action, buttons, "probe_scene");
++    }
++
++    private static ByteBuf dialogue(
++            final long uniqueId, final int action, final String buttons, final String scene)
++            throws Exception {
 +        final ByteBuf input = Unpooled.buffer();
 +        BedrockTypes.LONG_LE.write(input, uniqueId);
 +        BedrockTypes.VAR_INT.write(input, action);
 +        BedrockTypes.STRING.write(input, "First line\nSecond line");
-+        BedrockTypes.STRING.write(input, "probe_scene");
++        BedrockTypes.STRING.write(input, scene);
 +        BedrockTypes.STRING.write(input, "Core NPC probe");
 +        BedrockTypes.STRING.write(input, buttons);
 +        return input;
@@ -946,10 +998,10 @@ index 0000000000000000000000000000000000000000..591ae40f8156668bddad31494afedfe2
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/NpcDialogueStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/NpcDialogueStorageTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e27d4b420b89d78651a3b30fd6cb9fba3fea7ff
+index 0000000000000000000000000000000000000000..4f0229e1dbb0f736d85c2ccdb49b3bcf0f1220ed
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/NpcDialogueStorageTest.java
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,262 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -984,7 +1036,7 @@ index 0000000000000000000000000000000000000000..4e27d4b420b89d78651a3b30fd6cb9fb
 +class NpcDialogueStorageTest {
 +
 +    @Test
-+    void preservesServerIndicesAndOrdersButtonThenClosingRequests() {
++    void commandSelectionSendsOnlyTheOriginalServerIndex() {
 +        final NpcDialogueStorage storage = new NpcDialogueStorage();
 +        final var session =
 +                storage.open(
@@ -1005,15 +1057,17 @@ index 0000000000000000000000000000000000000000..4e27d4b420b89d78651a3b30fd6cb9fb
 +
 +        final var requests = storage.respond(session.responseIdentifier(), 3);
 +        assertEquals(
-+                List.of(
-+                        NpcRequestPacketPayload_RequestType.ExecuteAction,
-+                        NpcRequestPacketPayload_RequestType.ExecuteClosingCommands),
++                List.of(NpcRequestPacketPayload_RequestType.ExecuteAction),
 +                requests.stream().map(NpcDialogueStorage.Request::type).toList());
 +        assertEquals(3, requests.get(0).actionIndex());
 +        assertEquals(session.runtimeId(), requests.get(0).runtimeId());
-+        assertEquals(session.scene(), requests.get(requests.size() - 1).scene());
++        assertEquals(session.scene(), requests.get(0).scene());
 +        assertNull(storage.current());
 +        assertTrue(storage.respond(session.responseIdentifier(), 3).isEmpty());
++        assertFalse(storage.close(99));
++        assertSame(session, storage.conversation());
++        assertFalse(storage.close(session.uniqueId()));
++        assertNull(storage.conversation());
 +    }
 +
 +    @Test
