@@ -1,7 +1,9 @@
-## Suggested verification
+## Purpose
 
-Shape a line that combines Latin and right-to-left text. Compare glyph order and advances before and after wrapping.
+Use the published [OreUI](https://github.com/StackAnvil/oreui) core and Minecraft libraries for layout, text and GPU drawing.
+The add-on supplies GUI access and the local asset bundle. It embeds both JARs without duplicating Minecraft's dependencies.
 
-## Local regression coverage
+## Verification
 
-`OreUiAnimationTest`, `OreUiAssetsTest`, `OreUiBoxTest`
+Run the text and GPU tests in the library. In the add-on, test data-driven forms and the death screen.
+Check the built mod for both embedded OreUI JARs and the platform shaping resources.
