@@ -1,8 +1,8 @@
 # OreUI shaping engine
 
-The add-on uses the published [OreUI](https://github.com/StackAnvil/oreui) core and Minecraft JARs.
-The stack build downloads the matching native JAR from StackAnvil Maven.
-It checks the JAR digest before extraction, then verifies each engine's architecture,
+StackAnvil builds both Java modules from [OreUI](../../libs/oreui/README.md).
+Local builds use the pinned native JAR from StackAnvil Maven.
+The installer checks the JAR digest before extraction, then verifies each engine's architecture,
 HarfBuzz source and patch digests, binary checksum and license.
 
 Run `bun run shaper install` to populate the local cache and print the resource directory.
@@ -15,7 +15,6 @@ Set `STACKANVIL_OREUI_SHAPER_RESOURCES` to use an existing installation with the
 A local override must include the host engine. CI and releases require all six.
 The finished add-on must contain the exact verified resources.
 
-When upgrading, update the Maven URL and version in [source.json](source.json)
-and the [add-on patch](../../patches/viafabricplus-bedrock/upstreamable/shape-ore-ui-text-and-glyphs.patch) together.
-Update the pinned native JAR digest and check the HarfBuzz identity and [license](COPYING).
-Build changes belong in [oreui-native](https://github.com/StackAnvil/oreui/tree/main/oreui-native).
+CI and releases build the [native module](../../libs/oreui/oreui-native/README.md) for all six platforms.
+To test native changes locally, set the override to the CMake installation directory.
+When you refresh the local cache pin, update [source.json](source.json) with the published native JAR version and digest.

@@ -29,6 +29,7 @@ export function affectedProjects(files: readonly string[], ids: readonly string[
       .flatMap((file) => /^patches\/([^/]+)(?:\/|$)/u.exec(file)?.[1] ?? [])
       .filter((id) => ids.includes(id)),
   );
+  if (files.some((file) => file.startsWith("libs/oreui/"))) changed.add("viafabricplus-bedrock");
   return ids.filter((id) => changed.has(id));
 }
 
@@ -149,6 +150,7 @@ export async function extractSnapshot(
             "assets/bedrock",
             "bedrock-assets.json",
             "native/oreui-shaper",
+            "libs/oreui",
             "libdatachannel.json",
             "viafabricplus.json",
           ]
