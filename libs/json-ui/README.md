@@ -1,0 +1,51 @@
+# json-ui
+
+Parse resolved Bedrock UI scenes, lay out controls and track focus and input.
+
+## Gradle setup
+
+Use Java 25. Add these entries to `build.gradle.kts`.
+
+```kotlin
+repositories {
+    mavenCentral()
+    maven("https://stackanvil-maven.pistonmaster.net/") {
+        content { includeModule("net.pistonmaster.stackanvil", "json-ui") }
+    }
+}
+
+dependencies {
+    implementation("net.pistonmaster.stackanvil:json-ui:0.1.0")
+}
+```
+
+## Lay out a panel in a 640 × 360 viewport
+
+```java
+import java.util.Map;
+import java.util.Set;
+import net.pistonmaster.stackanvil.jsonui.NativeUiLayout;
+import net.pistonmaster.stackanvil.jsonui.UiScene;
+
+class PanelLayout {
+    static NativeUiLayout.Box panel() {
+        var scene = UiScene.parse("""
+                {"format":1,"root":{"type":"panel","name":"content"}}
+                """, Set.of());
+        var layout = new NativeUiLayout(node -> new NativeUiLayout.Size(0, 0));
+        return layout.layout(scene.root(), 640, 360, Map.of());
+    }
+}
+```
+
+## Host responsibilities
+
+Resolve resource-pack declarations and bindings into a format 1 or 2 scene. Register the supported custom renderers. The empty panel needs no content measurements. For labels and images, supply text and sprite metrics. Draw the resulting boxes in your client.
+
+## Run the tests
+
+From the repository root, run
+
+```sh
+bash libs/json-ui/gradlew -p libs/json-ui check
+```
