@@ -8,8 +8,90 @@ Bedrock 1.26.70.3 applies the extra vector before the primary one at 0x147a00a50
 
 Apply each change to the tracker, but publish only the final state per position after resolving neighbors. Keep a pending block entity across duplicate states and drop it when another state replaces it. This prevents a temporary chest update reaching a block that no longer has a chest.
 
+For BDS 1.26.71.1 (protocol 2259), resolve each of the 1,507 stock
+BlockTypes with BlockPermutation.resolve. Record the 687 default
+permutations for which isLiquidBlocking(Water) is true and
+canContainLiquid(Water) is false. Use the Bedrock identity because
+Java carriers do not describe the native fluid layer.
+
+In a 1.26.70.3 client trial, a temporary stone, glass or gold block
+displaced the extra water before the final fence. Air and stairs kept
+it. Preserve water arriving over snapshot air during pending subchunk
+replay and apply displacement in the same order as live updates.
+
+When a primary water update precedes a waterloggable replacement
+at the same position, retain that water in extra storage. In the
+1.26.70.3 fence trial the server first cleared the extra layer,
+then sent primary water and a fence in one 2259 batch. The fence
+remained visibly wet. Intervening solid replacements stayed dry.
+Limit this carry to consecutive primary updates at that position
+within one batch and to mapped states that accept water.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSectionImpl.java b/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSectionImpl.java
+index 83a3b29a26ea81cebd9e0be4d0bd86dd2f8196c4..99ba90e998887a468c99adb439065a0f92f23713 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSectionImpl.java
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSectionImpl.java
+@@ -95,6 +95,10 @@ public class BedrockChunkSectionImpl implements BedrockChunkSection {
+         if (this.hasPendingBlockUpdates()) {
+             for (int[] blockUpdate : this.pendingBlockUpdates) {
+                 final int layer = blockUpdate[0];
++                final int blockState = blockUpdate[4];
++                if (layer == 1 && this.blockPalettes.size() == 1 && blockState == airId) {
++                    continue;
++                }
+                 while (this.blockPalettes.size() <= layer) {
+                     final BedrockDataPalette palette = new BedrockDataPalette();
+                     palette.addId(airId);
+@@ -103,15 +107,8 @@ public class BedrockChunkSectionImpl implements BedrockChunkSection {
+ 
+                 final DataPalette palette = this.blockPalettes.get(layer);
+                 final int sectionIndex = palette.index(blockUpdate[1], blockUpdate[2], blockUpdate[3]);
+-                final int blockState = blockUpdate[4];
+-
+-                if (layer > 0) {
+-                    final int prevBlockState = this.blockPalettes.get(layer - 1).idAt(sectionIndex);
+-                    if (prevBlockState == airId) {
+-                        continue;
+-                    }
+-                }
+ 
++                // Extra storage can arrive before the primary block replacing snapshot air.
+                 palette.setIdAt(sectionIndex, blockState);
+             }
+             this.pendingBlockUpdates = null;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java b/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
+index 5b71fd9d97f57332b9747914d071ca60adcb5b22..2c174cfd4dbb1530675155707673e3594bea76c9 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
+@@ -117,6 +117,7 @@ public class BedrockMappingData extends MappingDataBase {
+     private Map<String, Map<String, Map<String, Set<String>>>> bedrockBlockTraits;
+     private BiMap<String, Integer> bedrockLegacyBlocks;
+     private Int2ObjectMap<BedrockBlockState> bedrockLegacyBlockStates;
++    private Set<String> waterDisplacingBlocks;
+     private IntSet javaPreWaterloggedBlockStates;
+     private IntSet javaFluidBlockStates;
+     private Int2IntMap javaPottedBlockStates;
+@@ -338,6 +339,7 @@ public class BedrockMappingData extends MappingDataBase {
+ 
+             this.buildLegacyBlockStateMappings();
+ 
++            this.waterDisplacingBlocks = Set.of(this.readJson("custom/water_displacing_blocks.json", String[].class));
+             final JsonArray javaPreWaterloggedBlockStatesJson = this.readJson("custom/pre_waterlogged_blockstates.json", JsonArray.class);
+             this.javaPreWaterloggedBlockStates = new IntOpenHashSet(javaPreWaterloggedBlockStatesJson.size());
+             for (JsonElement stateJson : javaPreWaterloggedBlockStatesJson) {
+@@ -1379,6 +1381,10 @@ public class BedrockMappingData extends MappingDataBase {
+         return this.bedrockLegacyBlockStates;
+     }
+ 
++    public boolean displacesWater(final String identifier) {
++        return this.waterDisplacingBlocks.contains(identifier);
++    }
++
+     public IntSet getJavaPreWaterloggedBlockStates() {
+         return this.javaPreWaterloggedBlockStates;
+     }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index 10df789a60f357a40f16a469a9ac43131362dad0..a2f02386c678796d6eae754cd7e1ce61b1ecf651 100644
+index 10df789a60f357a40f16a469a9ac43131362dad0..27ebd2112d86bb07db6ad5301b6f3343d13d6d90 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 @@ -81,6 +81,7 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
@@ -20,7 +102,7 @@ index 10df789a60f357a40f16a469a9ac43131362dad0..a2f02386c678796d6eae754cd7e1ce61
  import java.util.List;
  import java.util.OptionalLong;
  import java.util.Map;
-@@ -478,10 +479,9 @@ public final class WorldPackets {
+@@ -478,11 +479,26 @@ public final class WorldPackets {
              blockUpdatesArray[0] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // standard blocks
              blockUpdatesArray[1] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // extra blocks
  
@@ -29,12 +111,29 @@ index 10df789a60f357a40f16a469a9ac43131362dad0..a2f02386c678796d6eae754cd7e1ce61
 -            final List<BlockPosition> changedPositions = new ArrayList<>();
 -            for (int layer = 0; layer < blockUpdatesArray.length; layer++) {
 +            // Bedrock applies extras before standard blocks. Java needs one final state per position.
++            final BlockStateRewriter rewriter = wrapper.user().get(BlockStateRewriter.class);
++            final Map<BlockPosition, Integer> primaryWater = new HashMap<>();
 +            final Map<BlockPosition, IntObjectPair<BlockEntity>> updates = new LinkedHashMap<>();
 +            for (int layer = blockUpdatesArray.length - 1; layer >= 0; layer--) {
                  for (BlockChangeEntry entry : blockUpdatesArray[layer]) {
++                    if (layer == 0) {
++                        // A fence placed into primary water retains it even after an explicit extra-layer clear.
++                        if (CustomBlockTags.WATER.equals(rewriter.tag(entry.blockState()))) {
++                            primaryWater.put(entry.position(), entry.blockState());
++                        } else {
++                            final Integer water = primaryWater.remove(entry.position());
++                            if (water != null) {
++                                final int javaId = rewriter.javaId(entry.blockState());
++                                if (javaId != -1 && rewriter.waterlog(javaId) != -1) {
++                                    chunkTracker.handleBlockChange(entry.position(), 1, water);
++                                }
++                            }
++                        }
++                    }
                      final boolean removedJukebox = layer == 0 && isJukebox(chunkTracker.getJavaBlockState(entry.position()));
                      final IntObjectPair<BlockEntity> remappedBlock = chunkTracker.handleBlockChange(entry.position(), layer, entry.blockState());
-@@ -491,29 +491,21 @@ public final class WorldPackets {
+                     if (remappedBlock == null) {
+@@ -491,29 +507,21 @@ public final class WorldPackets {
                      if (removedJukebox && !isJukebox(remappedBlock.keyInt())) {
                          WorldEffectPackets.stopJukeboxSong(wrapper.user(), entry.position());
                      }
@@ -75,7 +174,7 @@ index 10df789a60f357a40f16a469a9ac43131362dad0..a2f02386c678796d6eae754cd7e1ce61
  
              for (Map.Entry<BlockPosition, List<BlockChangeRecord>> entry : blockChanges.entrySet()) {
                  final BlockPosition chunkPosition = entry.getKey();
-@@ -525,12 +517,15 @@ public final class WorldPackets {
+@@ -525,12 +533,15 @@ public final class WorldPackets {
                  multiBlockChange.write(Types.VAR_LONG_BLOCK_CHANGE_ARRAY, changes.toArray(new BlockChangeRecord[0])); // block change records
                  multiBlockChange.send(BedrockProtocol.class);
              }
@@ -96,12 +195,744 @@ index 10df789a60f357a40f16a469a9ac43131362dad0..a2f02386c678796d6eae754cd7e1ce61
          });
          protocol.registerClientbound(ClientboundBedrockPackets.BLOCK_ENTITY_DATA, ClientboundPackets26_4.BLOCK_ENTITY_DATA, new PacketHandlers() {
              @Override
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
+index f2aa7c9d6d847dfaadd62335f6bafff3f8f969dc..15a4d66159e55dee2284590fcbd3305273a60374 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
+@@ -414,6 +414,11 @@ public class BlockStateRewriter implements StorableObject {
+         storage.setCustomBlockStateMappings(Map.of());
+     }
+ 
++    public boolean displacesWater(final int runtimeId) {
++        final BlockState state = this.blockState(runtimeId);
++        return state != null && BedrockProtocol.MAPPINGS.displacesWater(state.namespacedIdentifier());
++    }
++
+     public int waterlog(final int javaBlockStateId) {
+         if (BedrockProtocol.MAPPINGS.getJavaPreWaterloggedBlockStates().contains(javaBlockStateId)) {
+             return javaBlockStateId;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+index 33f4bab59205a57bb4a2675a0fcd94945019ab8f..ae8169be4d0b0568989b4aca1711d8b06072550f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+@@ -607,6 +607,16 @@ public class ChunkTracker extends StoredObject {
+         final int sectionY = blockPosition.y() & 15;
+         final int sectionZ = blockPosition.z() & 15;
+ 
++        // A temporary solid can displace water even if another primary update replaces it.
++        if (layer == 0 && (section.hasPendingBlockUpdates() || section.palettesCount(PaletteType.BLOCKS) > 1)
++                && blockStateRewriter.displacesWater(blockState)) {
++            if (section.hasPendingBlockUpdates()) {
++                section.addPendingBlockUpdate(sectionX, sectionY, sectionZ, 1, this.bedrockAirId());
++            } else if (CustomBlockTags.WATER.equals(blockStateRewriter.tag(this.getBlockState(1, blockPosition)))) {
++                this.handleBlockChange(blockPosition, 1, this.bedrockAirId());
++            }
++        }
++
+         if (section.hasPendingBlockUpdates()) {
+             section.addPendingBlockUpdate(sectionX, sectionY, sectionZ, layer, blockState);
+             return null;
+diff --git a/src/main/resources/assets/viabedrock/data/custom/water_displacing_blocks.json b/src/main/resources/assets/viabedrock/data/custom/water_displacing_blocks.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..e323032d6c0a4fb01a1acd04631ec51151804232
+--- /dev/null
++++ b/src/main/resources/assets/viabedrock/data/custom/water_displacing_blocks.json
+@@ -0,0 +1,689 @@
++[
++  "minecraft:acacia_double_slab",
++  "minecraft:acacia_log",
++  "minecraft:acacia_planks",
++  "minecraft:acacia_wood",
++  "minecraft:allow",
++  "minecraft:amethyst_block",
++  "minecraft:ancient_debris",
++  "minecraft:andesite",
++  "minecraft:andesite_double_slab",
++  "minecraft:bamboo",
++  "minecraft:bamboo_block",
++  "minecraft:bamboo_double_slab",
++  "minecraft:bamboo_mosaic",
++  "minecraft:bamboo_mosaic_double_slab",
++  "minecraft:bamboo_planks",
++  "minecraft:barrel",
++  "minecraft:basalt",
++  "minecraft:bedrock",
++  "minecraft:bee_nest",
++  "minecraft:beehive",
++  "minecraft:birch_double_slab",
++  "minecraft:birch_log",
++  "minecraft:birch_planks",
++  "minecraft:birch_wood",
++  "minecraft:black_concrete",
++  "minecraft:black_concrete_double_slab",
++  "minecraft:black_concrete_powder",
++  "minecraft:black_glazed_terracotta",
++  "minecraft:black_stained_glass",
++  "minecraft:black_terracotta",
++  "minecraft:black_wool",
++  "minecraft:black_wool_double_slab",
++  "minecraft:blackstone",
++  "minecraft:blackstone_double_slab",
++  "minecraft:blast_furnace",
++  "minecraft:blue_concrete",
++  "minecraft:blue_concrete_double_slab",
++  "minecraft:blue_concrete_powder",
++  "minecraft:blue_glazed_terracotta",
++  "minecraft:blue_ice",
++  "minecraft:blue_stained_glass",
++  "minecraft:blue_terracotta",
++  "minecraft:blue_wool",
++  "minecraft:blue_wool_double_slab",
++  "minecraft:bone_block",
++  "minecraft:bookshelf",
++  "minecraft:brain_coral_block",
++  "minecraft:brick_block",
++  "minecraft:brick_double_slab",
++  "minecraft:brittle_ice",
++  "minecraft:brown_concrete",
++  "minecraft:brown_concrete_double_slab",
++  "minecraft:brown_concrete_powder",
++  "minecraft:brown_glazed_terracotta",
++  "minecraft:brown_mushroom_block",
++  "minecraft:brown_stained_glass",
++  "minecraft:brown_terracotta",
++  "minecraft:brown_wool",
++  "minecraft:brown_wool_double_slab",
++  "minecraft:bubble_coral_block",
++  "minecraft:budding_amethyst",
++  "minecraft:calcite",
++  "minecraft:calcite_double_slab",
++  "minecraft:calcite_pillar",
++  "minecraft:cartography_table",
++  "minecraft:carved_pumpkin",
++  "minecraft:cauldron",
++  "minecraft:chain_command_block",
++  "minecraft:chemical_heat",
++  "minecraft:cherry_double_slab",
++  "minecraft:cherry_log",
++  "minecraft:cherry_planks",
++  "minecraft:cherry_wood",
++  "minecraft:chiseled_bookshelf",
++  "minecraft:chiseled_cinnabar",
++  "minecraft:chiseled_copper",
++  "minecraft:chiseled_deepslate",
++  "minecraft:chiseled_nether_bricks",
++  "minecraft:chiseled_packed_ice",
++  "minecraft:chiseled_polished_blackstone",
++  "minecraft:chiseled_quartz_block",
++  "minecraft:chiseled_red_sandstone",
++  "minecraft:chiseled_resin_bricks",
++  "minecraft:chiseled_sandstone",
++  "minecraft:chiseled_soulshale",
++  "minecraft:chiseled_stone_bricks",
++  "minecraft:chiseled_sulfur",
++  "minecraft:chiseled_tuff",
++  "minecraft:chiseled_tuff_bricks",
++  "minecraft:cinnabar",
++  "minecraft:cinnabar_brick_double_slab",
++  "minecraft:cinnabar_bricks",
++  "minecraft:cinnabar_double_slab",
++  "minecraft:clay",
++  "minecraft:client_request_placeholder_block",
++  "minecraft:coal_block",
++  "minecraft:coal_ore",
++  "minecraft:coarse_dirt",
++  "minecraft:cobbled_deepslate",
++  "minecraft:cobbled_deepslate_double_slab",
++  "minecraft:cobblestone",
++  "minecraft:cobblestone_double_slab",
++  "minecraft:command_block",
++  "minecraft:copper_block",
++  "minecraft:copper_bulb",
++  "minecraft:copper_ore",
++  "minecraft:cracked_deepslate_bricks",
++  "minecraft:cracked_deepslate_tiles",
++  "minecraft:cracked_nether_bricks",
++  "minecraft:cracked_polished_blackstone_bricks",
++  "minecraft:cracked_stone_bricks",
++  "minecraft:crafter",
++  "minecraft:crafting_table",
++  "minecraft:creaking_heart",
++  "minecraft:crimson_double_slab",
++  "minecraft:crimson_hyphae",
++  "minecraft:crimson_nylium",
++  "minecraft:crimson_planks",
++  "minecraft:crimson_stem",
++  "minecraft:crying_obsidian",
++  "minecraft:cut_copper",
++  "minecraft:cut_red_sandstone",
++  "minecraft:cut_red_sandstone_double_slab",
++  "minecraft:cut_sandstone",
++  "minecraft:cut_sandstone_double_slab",
++  "minecraft:cyan_concrete",
++  "minecraft:cyan_concrete_double_slab",
++  "minecraft:cyan_concrete_powder",
++  "minecraft:cyan_glazed_terracotta",
++  "minecraft:cyan_stained_glass",
++  "minecraft:cyan_terracotta",
++  "minecraft:cyan_wool",
++  "minecraft:cyan_wool_double_slab",
++  "minecraft:dark_oak_double_slab",
++  "minecraft:dark_oak_log",
++  "minecraft:dark_oak_planks",
++  "minecraft:dark_oak_wood",
++  "minecraft:dark_prismarine",
++  "minecraft:dark_prismarine_double_slab",
++  "minecraft:dead_brain_coral_block",
++  "minecraft:dead_bubble_coral_block",
++  "minecraft:dead_fire_coral_block",
++  "minecraft:dead_horn_coral_block",
++  "minecraft:dead_tube_coral_block",
++  "minecraft:deepslate",
++  "minecraft:deepslate_brick_double_slab",
++  "minecraft:deepslate_bricks",
++  "minecraft:deepslate_coal_ore",
++  "minecraft:deepslate_copper_ore",
++  "minecraft:deepslate_diamond_ore",
++  "minecraft:deepslate_emerald_ore",
++  "minecraft:deepslate_gold_ore",
++  "minecraft:deepslate_iron_ore",
++  "minecraft:deepslate_lapis_ore",
++  "minecraft:deepslate_redstone_ore",
++  "minecraft:deepslate_tile_double_slab",
++  "minecraft:deepslate_tiles",
++  "minecraft:deny",
++  "minecraft:deprecated_purpur_block_1",
++  "minecraft:deprecated_purpur_block_2",
++  "minecraft:diamond_block",
++  "minecraft:diamond_ore",
++  "minecraft:diorite",
++  "minecraft:diorite_double_slab",
++  "minecraft:dirt",
++  "minecraft:dirt_with_roots",
++  "minecraft:dispenser",
++  "minecraft:double_cut_copper_slab",
++  "minecraft:dried_kelp_block",
++  "minecraft:dripstone_block",
++  "minecraft:dropper",
++  "minecraft:element_0",
++  "minecraft:element_1",
++  "minecraft:element_10",
++  "minecraft:element_100",
++  "minecraft:element_101",
++  "minecraft:element_102",
++  "minecraft:element_103",
++  "minecraft:element_104",
++  "minecraft:element_105",
++  "minecraft:element_106",
++  "minecraft:element_107",
++  "minecraft:element_108",
++  "minecraft:element_109",
++  "minecraft:element_11",
++  "minecraft:element_110",
++  "minecraft:element_111",
++  "minecraft:element_112",
++  "minecraft:element_113",
++  "minecraft:element_114",
++  "minecraft:element_115",
++  "minecraft:element_116",
++  "minecraft:element_117",
++  "minecraft:element_118",
++  "minecraft:element_12",
++  "minecraft:element_13",
++  "minecraft:element_14",
++  "minecraft:element_15",
++  "minecraft:element_16",
++  "minecraft:element_17",
++  "minecraft:element_18",
++  "minecraft:element_19",
++  "minecraft:element_2",
++  "minecraft:element_20",
++  "minecraft:element_21",
++  "minecraft:element_22",
++  "minecraft:element_23",
++  "minecraft:element_24",
++  "minecraft:element_25",
++  "minecraft:element_26",
++  "minecraft:element_27",
++  "minecraft:element_28",
++  "minecraft:element_29",
++  "minecraft:element_3",
++  "minecraft:element_30",
++  "minecraft:element_31",
++  "minecraft:element_32",
++  "minecraft:element_33",
++  "minecraft:element_34",
++  "minecraft:element_35",
++  "minecraft:element_36",
++  "minecraft:element_37",
++  "minecraft:element_38",
++  "minecraft:element_39",
++  "minecraft:element_4",
++  "minecraft:element_40",
++  "minecraft:element_41",
++  "minecraft:element_42",
++  "minecraft:element_43",
++  "minecraft:element_44",
++  "minecraft:element_45",
++  "minecraft:element_46",
++  "minecraft:element_47",
++  "minecraft:element_48",
++  "minecraft:element_49",
++  "minecraft:element_5",
++  "minecraft:element_50",
++  "minecraft:element_51",
++  "minecraft:element_52",
++  "minecraft:element_53",
++  "minecraft:element_54",
++  "minecraft:element_55",
++  "minecraft:element_56",
++  "minecraft:element_57",
++  "minecraft:element_58",
++  "minecraft:element_59",
++  "minecraft:element_6",
++  "minecraft:element_60",
++  "minecraft:element_61",
++  "minecraft:element_62",
++  "minecraft:element_63",
++  "minecraft:element_64",
++  "minecraft:element_65",
++  "minecraft:element_66",
++  "minecraft:element_67",
++  "minecraft:element_68",
++  "minecraft:element_69",
++  "minecraft:element_7",
++  "minecraft:element_70",
++  "minecraft:element_71",
++  "minecraft:element_72",
++  "minecraft:element_73",
++  "minecraft:element_74",
++  "minecraft:element_75",
++  "minecraft:element_76",
++  "minecraft:element_77",
++  "minecraft:element_78",
++  "minecraft:element_79",
++  "minecraft:element_8",
++  "minecraft:element_80",
++  "minecraft:element_81",
++  "minecraft:element_82",
++  "minecraft:element_83",
++  "minecraft:element_84",
++  "minecraft:element_85",
++  "minecraft:element_86",
++  "minecraft:element_87",
++  "minecraft:element_88",
++  "minecraft:element_89",
++  "minecraft:element_9",
++  "minecraft:element_90",
++  "minecraft:element_91",
++  "minecraft:element_92",
++  "minecraft:element_93",
++  "minecraft:element_94",
++  "minecraft:element_95",
++  "minecraft:element_96",
++  "minecraft:element_97",
++  "minecraft:element_98",
++  "minecraft:element_99",
++  "minecraft:emerald_block",
++  "minecraft:emerald_ore",
++  "minecraft:end_bricks",
++  "minecraft:end_gateway",
++  "minecraft:end_portal",
++  "minecraft:end_stone",
++  "minecraft:end_stone_brick_double_slab",
++  "minecraft:exposed_chiseled_copper",
++  "minecraft:exposed_copper",
++  "minecraft:exposed_copper_bulb",
++  "minecraft:exposed_cut_copper",
++  "minecraft:exposed_double_cut_copper_slab",
++  "minecraft:farmland",
++  "minecraft:fire_coral_block",
++  "minecraft:fletching_table",
++  "minecraft:frosted_ice",
++  "minecraft:furnace",
++  "minecraft:gilded_blackstone",
++  "minecraft:glass",
++  "minecraft:glowingobsidian",
++  "minecraft:glowstone",
++  "minecraft:gold_block",
++  "minecraft:gold_ore",
++  "minecraft:granite",
++  "minecraft:granite_double_slab",
++  "minecraft:grass_block",
++  "minecraft:grass_path",
++  "minecraft:gravel",
++  "minecraft:gray_concrete",
++  "minecraft:gray_concrete_double_slab",
++  "minecraft:gray_concrete_powder",
++  "minecraft:gray_glazed_terracotta",
++  "minecraft:gray_stained_glass",
++  "minecraft:gray_terracotta",
++  "minecraft:gray_wool",
++  "minecraft:gray_wool_double_slab",
++  "minecraft:green_concrete",
++  "minecraft:green_concrete_double_slab",
++  "minecraft:green_concrete_powder",
++  "minecraft:green_glazed_terracotta",
++  "minecraft:green_stained_glass",
++  "minecraft:green_terracotta",
++  "minecraft:green_wool",
++  "minecraft:green_wool_double_slab",
++  "minecraft:hard_black_stained_glass",
++  "minecraft:hard_blue_stained_glass",
++  "minecraft:hard_brown_stained_glass",
++  "minecraft:hard_cyan_stained_glass",
++  "minecraft:hard_glass",
++  "minecraft:hard_gray_stained_glass",
++  "minecraft:hard_green_stained_glass",
++  "minecraft:hard_light_blue_stained_glass",
++  "minecraft:hard_light_gray_stained_glass",
++  "minecraft:hard_lime_stained_glass",
++  "minecraft:hard_magenta_stained_glass",
++  "minecraft:hard_orange_stained_glass",
++  "minecraft:hard_pink_stained_glass",
++  "minecraft:hard_purple_stained_glass",
++  "minecraft:hard_red_stained_glass",
++  "minecraft:hard_white_stained_glass",
++  "minecraft:hard_yellow_stained_glass",
++  "minecraft:hardened_clay",
++  "minecraft:hay_block",
++  "minecraft:honey_block",
++  "minecraft:honeycomb_block",
++  "minecraft:horn_coral_block",
++  "minecraft:ice",
++  "minecraft:infested_chiseled_stone_bricks",
++  "minecraft:infested_cobblestone",
++  "minecraft:infested_cracked_stone_bricks",
++  "minecraft:infested_deepslate",
++  "minecraft:infested_mossy_stone_bricks",
++  "minecraft:infested_stone",
++  "minecraft:infested_stone_bricks",
++  "minecraft:info_update",
++  "minecraft:info_update2",
++  "minecraft:invisible_bedrock",
++  "minecraft:iron_block",
++  "minecraft:iron_ore",
++  "minecraft:jukebox",
++  "minecraft:jungle_double_slab",
++  "minecraft:jungle_log",
++  "minecraft:jungle_planks",
++  "minecraft:jungle_wood",
++  "minecraft:lapis_block",
++  "minecraft:lapis_ore",
++  "minecraft:light_blue_concrete",
++  "minecraft:light_blue_concrete_double_slab",
++  "minecraft:light_blue_concrete_powder",
++  "minecraft:light_blue_glazed_terracotta",
++  "minecraft:light_blue_stained_glass",
++  "minecraft:light_blue_terracotta",
++  "minecraft:light_blue_wool",
++  "minecraft:light_blue_wool_double_slab",
++  "minecraft:light_gray_concrete",
++  "minecraft:light_gray_concrete_double_slab",
++  "minecraft:light_gray_concrete_powder",
++  "minecraft:light_gray_stained_glass",
++  "minecraft:light_gray_terracotta",
++  "minecraft:light_gray_wool",
++  "minecraft:light_gray_wool_double_slab",
++  "minecraft:lime_concrete",
++  "minecraft:lime_concrete_double_slab",
++  "minecraft:lime_concrete_powder",
++  "minecraft:lime_glazed_terracotta",
++  "minecraft:lime_stained_glass",
++  "minecraft:lime_terracotta",
++  "minecraft:lime_wool",
++  "minecraft:lime_wool_double_slab",
++  "minecraft:lit_blast_furnace",
++  "minecraft:lit_deepslate_redstone_ore",
++  "minecraft:lit_furnace",
++  "minecraft:lit_pumpkin",
++  "minecraft:lit_redstone_lamp",
++  "minecraft:lit_redstone_ore",
++  "minecraft:lit_smoker",
++  "minecraft:lodestone",
++  "minecraft:loom",
++  "minecraft:magenta_concrete",
++  "minecraft:magenta_concrete_double_slab",
++  "minecraft:magenta_concrete_powder",
++  "minecraft:magenta_glazed_terracotta",
++  "minecraft:magenta_stained_glass",
++  "minecraft:magenta_terracotta",
++  "minecraft:magenta_wool",
++  "minecraft:magenta_wool_double_slab",
++  "minecraft:magma",
++  "minecraft:mangrove_double_slab",
++  "minecraft:mangrove_log",
++  "minecraft:mangrove_planks",
++  "minecraft:mangrove_wood",
++  "minecraft:melon_block",
++  "minecraft:moss_block",
++  "minecraft:mossy_cobblestone",
++  "minecraft:mossy_cobblestone_double_slab",
++  "minecraft:mossy_stone_brick_double_slab",
++  "minecraft:mossy_stone_bricks",
++  "minecraft:mud",
++  "minecraft:mud_brick_double_slab",
++  "minecraft:mud_bricks",
++  "minecraft:muddy_mangrove_roots",
++  "minecraft:mushroom_stem",
++  "minecraft:mycelium",
++  "minecraft:nether_brick",
++  "minecraft:nether_brick_double_slab",
++  "minecraft:nether_gold_ore",
++  "minecraft:nether_wart_block",
++  "minecraft:netherite_block",
++  "minecraft:netherrack",
++  "minecraft:netherreactor",
++  "minecraft:normal_stone_double_slab",
++  "minecraft:noteblock",
++  "minecraft:oak_double_slab",
++  "minecraft:oak_log",
++  "minecraft:oak_planks",
++  "minecraft:oak_wood",
++  "minecraft:observer",
++  "minecraft:obsidian",
++  "minecraft:ochre_froglight",
++  "minecraft:orange_concrete",
++  "minecraft:orange_concrete_double_slab",
++  "minecraft:orange_concrete_powder",
++  "minecraft:orange_glazed_terracotta",
++  "minecraft:orange_stained_glass",
++  "minecraft:orange_terracotta",
++  "minecraft:orange_wool",
++  "minecraft:orange_wool_double_slab",
++  "minecraft:oxidized_chiseled_copper",
++  "minecraft:oxidized_copper",
++  "minecraft:oxidized_copper_bulb",
++  "minecraft:oxidized_cut_copper",
++  "minecraft:oxidized_double_cut_copper_slab",
++  "minecraft:packed_ice",
++  "minecraft:packed_ice_brick_double_slab",
++  "minecraft:packed_ice_bricks",
++  "minecraft:packed_mud",
++  "minecraft:pale_moss_block",
++  "minecraft:pale_oak_double_slab",
++  "minecraft:pale_oak_log",
++  "minecraft:pale_oak_planks",
++  "minecraft:pale_oak_wood",
++  "minecraft:pearlescent_froglight",
++  "minecraft:petrified_oak_double_slab",
++  "minecraft:pink_concrete",
++  "minecraft:pink_concrete_double_slab",
++  "minecraft:pink_concrete_powder",
++  "minecraft:pink_glazed_terracotta",
++  "minecraft:pink_stained_glass",
++  "minecraft:pink_terracotta",
++  "minecraft:pink_wool",
++  "minecraft:pink_wool_double_slab",
++  "minecraft:podzol",
++  "minecraft:polished_andesite",
++  "minecraft:polished_andesite_double_slab",
++  "minecraft:polished_basalt",
++  "minecraft:polished_blackstone",
++  "minecraft:polished_blackstone_brick_double_slab",
++  "minecraft:polished_blackstone_bricks",
++  "minecraft:polished_blackstone_double_slab",
++  "minecraft:polished_calcite",
++  "minecraft:polished_calcite_brick_double_slab",
++  "minecraft:polished_calcite_bricks",
++  "minecraft:polished_calcite_double_slab",
++  "minecraft:polished_cinnabar",
++  "minecraft:polished_cinnabar_double_slab",
++  "minecraft:polished_deepslate",
++  "minecraft:polished_deepslate_double_slab",
++  "minecraft:polished_diorite",
++  "minecraft:polished_diorite_double_slab",
++  "minecraft:polished_granite",
++  "minecraft:polished_granite_double_slab",
++  "minecraft:polished_sulfur",
++  "minecraft:polished_sulfur_double_slab",
++  "minecraft:polished_tuff",
++  "minecraft:polished_tuff_double_slab",
++  "minecraft:poplar_double_slab",
++  "minecraft:poplar_log",
++  "minecraft:poplar_planks",
++  "minecraft:poplar_wood",
++  "minecraft:portal",
++  "minecraft:potent_sulfur",
++  "minecraft:prismarine",
++  "minecraft:prismarine_brick_double_slab",
++  "minecraft:prismarine_bricks",
++  "minecraft:prismarine_double_slab",
++  "minecraft:pumpkin",
++  "minecraft:purple_concrete",
++  "minecraft:purple_concrete_double_slab",
++  "minecraft:purple_concrete_powder",
++  "minecraft:purple_glazed_terracotta",
++  "minecraft:purple_stained_glass",
++  "minecraft:purple_terracotta",
++  "minecraft:purple_wool",
++  "minecraft:purple_wool_double_slab",
++  "minecraft:purpur_block",
++  "minecraft:purpur_double_slab",
++  "minecraft:purpur_pillar",
++  "minecraft:quartz_block",
++  "minecraft:quartz_bricks",
++  "minecraft:quartz_double_slab",
++  "minecraft:quartz_ore",
++  "minecraft:quartz_pillar",
++  "minecraft:raw_copper_block",
++  "minecraft:raw_gold_block",
++  "minecraft:raw_iron_block",
++  "minecraft:red_concrete",
++  "minecraft:red_concrete_double_slab",
++  "minecraft:red_concrete_powder",
++  "minecraft:red_glazed_terracotta",
++  "minecraft:red_mushroom_block",
++  "minecraft:red_nether_brick",
++  "minecraft:red_nether_brick_double_slab",
++  "minecraft:red_sand",
++  "minecraft:red_sandstone",
++  "minecraft:red_sandstone_double_slab",
++  "minecraft:red_stained_glass",
++  "minecraft:red_terracotta",
++  "minecraft:red_wool",
++  "minecraft:red_wool_double_slab",
++  "minecraft:redstone_block",
++  "minecraft:redstone_lamp",
++  "minecraft:redstone_ore",
++  "minecraft:reinforced_deepslate",
++  "minecraft:repeating_command_block",
++  "minecraft:reserved6",
++  "minecraft:resin_block",
++  "minecraft:resin_brick_double_slab",
++  "minecraft:resin_bricks",
++  "minecraft:respawn_anchor",
++  "minecraft:sand",
++  "minecraft:sandstone",
++  "minecraft:sandstone_double_slab",
++  "minecraft:sculk",
++  "minecraft:sculk_catalyst",
++  "minecraft:sea_lantern",
++  "minecraft:shroomlight",
++  "minecraft:silver_glazed_terracotta",
++  "minecraft:slime",
++  "minecraft:smithing_table",
++  "minecraft:smoker",
++  "minecraft:smooth_basalt",
++  "minecraft:smooth_quartz",
++  "minecraft:smooth_quartz_double_slab",
++  "minecraft:smooth_red_sandstone",
++  "minecraft:smooth_red_sandstone_double_slab",
++  "minecraft:smooth_sandstone",
++  "minecraft:smooth_sandstone_double_slab",
++  "minecraft:smooth_stone",
++  "minecraft:smooth_stone_double_slab",
++  "minecraft:sniffer_egg",
++  "minecraft:snow",
++  "minecraft:snow_brick_double_slab",
++  "minecraft:snow_bricks",
++  "minecraft:soul_sand",
++  "minecraft:soul_soil",
++  "minecraft:sponge",
++  "minecraft:spruce_double_slab",
++  "minecraft:spruce_log",
++  "minecraft:spruce_planks",
++  "minecraft:spruce_wood",
++  "minecraft:stone",
++  "minecraft:stone_brick_double_slab",
++  "minecraft:stone_bricks",
++  "minecraft:stonecutter",
++  "minecraft:stripped_acacia_log",
++  "minecraft:stripped_acacia_wood",
++  "minecraft:stripped_bamboo_block",
++  "minecraft:stripped_birch_log",
++  "minecraft:stripped_birch_wood",
++  "minecraft:stripped_cherry_log",
++  "minecraft:stripped_cherry_wood",
++  "minecraft:stripped_crimson_hyphae",
++  "minecraft:stripped_crimson_stem",
++  "minecraft:stripped_dark_oak_log",
++  "minecraft:stripped_dark_oak_wood",
++  "minecraft:stripped_jungle_log",
++  "minecraft:stripped_jungle_wood",
++  "minecraft:stripped_mangrove_log",
++  "minecraft:stripped_mangrove_wood",
++  "minecraft:stripped_oak_log",
++  "minecraft:stripped_oak_wood",
++  "minecraft:stripped_pale_oak_log",
++  "minecraft:stripped_pale_oak_wood",
++  "minecraft:stripped_poplar_log",
++  "minecraft:stripped_poplar_wood",
++  "minecraft:stripped_spruce_log",
++  "minecraft:stripped_spruce_wood",
++  "minecraft:stripped_warped_hyphae",
++  "minecraft:stripped_warped_stem",
++  "minecraft:structure_block",
++  "minecraft:structure_void",
++  "minecraft:sulfur",
++  "minecraft:sulfur_brick_double_slab",
++  "minecraft:sulfur_bricks",
++  "minecraft:sulfur_double_slab",
++  "minecraft:suspicious_gravel",
++  "minecraft:suspicious_sand",
++  "minecraft:target",
++  "minecraft:tinted_glass",
++  "minecraft:tnt",
++  "minecraft:tube_coral_block",
++  "minecraft:tuff",
++  "minecraft:tuff_brick_double_slab",
++  "minecraft:tuff_bricks",
++  "minecraft:tuff_double_slab",
++  "minecraft:underwater_tnt",
++  "minecraft:unknown",
++  "minecraft:vault",
++  "minecraft:verdant_froglight",
++  "minecraft:warped_double_slab",
++  "minecraft:warped_hyphae",
++  "minecraft:warped_nylium",
++  "minecraft:warped_planks",
++  "minecraft:warped_stem",
++  "minecraft:warped_wart_block",
++  "minecraft:waxed_chiseled_copper",
++  "minecraft:waxed_copper",
++  "minecraft:waxed_copper_bulb",
++  "minecraft:waxed_cut_copper",
++  "minecraft:waxed_double_cut_copper_slab",
++  "minecraft:waxed_exposed_chiseled_copper",
++  "minecraft:waxed_exposed_copper",
++  "minecraft:waxed_exposed_copper_bulb",
++  "minecraft:waxed_exposed_cut_copper",
++  "minecraft:waxed_exposed_double_cut_copper_slab",
++  "minecraft:waxed_oxidized_chiseled_copper",
++  "minecraft:waxed_oxidized_copper",
++  "minecraft:waxed_oxidized_copper_bulb",
++  "minecraft:waxed_oxidized_cut_copper",
++  "minecraft:waxed_oxidized_double_cut_copper_slab",
++  "minecraft:waxed_weathered_chiseled_copper",
++  "minecraft:waxed_weathered_copper",
++  "minecraft:waxed_weathered_copper_bulb",
++  "minecraft:waxed_weathered_cut_copper",
++  "minecraft:waxed_weathered_double_cut_copper_slab",
++  "minecraft:weathered_chiseled_copper",
++  "minecraft:weathered_copper",
++  "minecraft:weathered_copper_bulb",
++  "minecraft:weathered_cut_copper",
++  "minecraft:weathered_double_cut_copper_slab",
++  "minecraft:wet_sponge",
++  "minecraft:white_concrete",
++  "minecraft:white_concrete_double_slab",
++  "minecraft:white_concrete_powder",
++  "minecraft:white_glazed_terracotta",
++  "minecraft:white_stained_glass",
++  "minecraft:white_terracotta",
++  "minecraft:white_wool",
++  "minecraft:white_wool_double_slab",
++  "minecraft:yellow_concrete",
++  "minecraft:yellow_concrete_double_slab",
++  "minecraft:yellow_concrete_powder",
++  "minecraft:yellow_glazed_terracotta",
++  "minecraft:yellow_stained_glass",
++  "minecraft:yellow_terracotta",
++  "minecraft:yellow_wool",
++  "minecraft:yellow_wool_double_slab"
++]
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a595f560d767c06efd3bc4a64064264ec60a3a2
+index 0000000000000000000000000000000000000000..6e798b30f0b720723bc6f34b528ac3b69d54a3b4
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,108 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -135,10 +966,13 @@ index 0000000000000000000000000000000000000000..5a595f560d767c06efd3bc4a64064264
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
 +import net.raphimc.viabedrock.protocol.model.BlockChangeEntry;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
 +import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
-+import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
 +import org.mockito.ArgumentCaptor;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -152,8 +986,9 @@ index 0000000000000000000000000000000000000000..5a595f560d767c06efd3bc4a64064264
 +
 +class SubChunkBlockUpdatesTest {
 +
-+    @Test
-+    void replacesWaterAndTemporaryBlockEntityWithOneFinalSectionChange() throws Exception {
++    @ParameterizedTest
++    @ValueSource(booleans = {false, true})
++    void publishesOneFinalSectionChangeAfterTemporaryWaterOrBlockEntity(final boolean water) throws Exception {
 +        final var protocol = mock(BedrockProtocol.class);
 +        WorldPackets.register(protocol);
 +        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
@@ -163,6 +998,13 @@ index 0000000000000000000000000000000000000000..5a595f560d767c06efd3bc4a64064264
 +        final var tracker = mock(ChunkTracker.class);
 +        final var input = mock(PacketWrapper.class);
 +        final var output = mock(PacketWrapper.class);
++        final var rewriter = mock(BlockStateRewriter.class);
++        when(user.get(BlockStateRewriter.class)).thenReturn(rewriter);
++        if (water) {
++            when(rewriter.tag(5)).thenReturn(CustomBlockTags.WATER);
++            when(rewriter.javaId(6)).thenReturn(14);
++            when(rewriter.waterlog(14)).thenReturn(15);
++        }
 +        when(input.user()).thenReturn(user);
 +        when(user.get(ChunkTracker.class)).thenReturn(tracker);
 +        when(input.create(ClientboundPackets26_4.SECTION_BLOCKS_UPDATE)).thenReturn(output);
@@ -171,7 +1013,7 @@ index 0000000000000000000000000000000000000000..5a595f560d767c06efd3bc4a64064264
 +        final BlockChangeEntry[] extra = {new BlockChangeEntry(pos, 7, 3, -1, 0)};
 +        when(input.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY)).thenReturn(primary, extra);
 +        when(tracker.handleBlockChange(pos, 1, 7)).thenReturn(new IntObjectImmutablePair<>(12, null));
-+        when(tracker.handleBlockChange(pos, 0, 5)).thenReturn(new IntObjectImmutablePair<>(13, mock(BlockEntity.class)));
++        when(tracker.handleBlockChange(pos, 0, 5)).thenReturn(new IntObjectImmutablePair<>(13, water ? null : mock(BlockEntity.class)));
 +        when(tracker.handleBlockChange(pos, 0, 6)).thenReturn(new IntObjectImmutablePair<>(14, null));
 +
 +        try (var mappings = new MappingOverrides();
@@ -183,6 +1025,9 @@ index 0000000000000000000000000000000000000000..5a595f560d767c06efd3bc4a64064264
 +        final var order = inOrder(tracker);
 +        order.verify(tracker).handleBlockChange(pos, 1, 7);
 +        order.verify(tracker).handleBlockChange(pos, 0, 5);
++        if (water) {
++            order.verify(tracker).handleBlockChange(pos, 1, 5);
++        }
 +        order.verify(tracker).handleBlockChange(pos, 0, 6);
 +        final var records = ArgumentCaptor.forClass(BlockChangeRecord[].class);
 +        verify(output).write(eq(Types.VAR_LONG_BLOCK_CHANGE_ARRAY), records.capture());
@@ -196,3 +1041,52 @@ index 0000000000000000000000000000000000000000..5a595f560d767c06efd3bc4a64064264
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
+index 16379f730c250577f38086d99ad7be67e966fa20..3c25288556fbedfb6b05678bad32e4421b65e2fb 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
+@@ -58,6 +58,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertSame;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.ArgumentMatchers.eq;
+ import static org.mockito.Mockito.CALLS_REAL_METHODS;
+ import static org.mockito.Mockito.doCallRealMethod;
+ import static org.mockito.Mockito.mock;
+@@ -376,6 +378,35 @@ class ChunkTrackerTest {
+         assertTrue(dirty.isEmpty());
+     }
+ 
++    @Test
++    void pendingWaterSurvivesSnapshotAirButNotAnInterveningSolid() {
++        final var tracker = mock(ChunkTracker.class);
++        final var user = mock(UserConnection.class);
++        final var rewriter = mock(BlockStateRewriter.class);
++        when(tracker.user()).thenReturn(user);
++        when(user.get(BlockStateRewriter.class)).thenReturn(rewriter);
++        when(rewriter.displacesWater(STONE)).thenReturn(true);
++        final var section = new BedrockChunkSectionImpl();
++        final int fence = 12;
++        for (int x = 0; x < 2; x++) {
++            final var pos = new BlockPosition(x, 0, 0);
++            when(tracker.getChunkSection(pos)).thenReturn(section);
++            doCallRealMethod().when(tracker).handleBlockChange(eq(pos), anyInt(), anyInt());
++            tracker.handleBlockChange(pos, 1, WATER);
++            if (x == 1) {
++                tracker.handleBlockChange(pos, 0, STONE);
++            }
++            tracker.handleBlockChange(pos, 0, fence);
++        }
++
++        assertTrue(ChunkTracker.mergeSectionIfPending(section, sectionWithBlock(AIR), AIR));
++        final var layers = section.palettes(PaletteType.BLOCKS);
++        assertEquals(fence, layers.get(0).idAt(0, 0, 0));
++        assertEquals(fence, layers.get(0).idAt(1, 0, 0));
++        assertEquals(WATER, layers.get(1).idAt(0, 0, 0));
++        assertEquals(AIR, layers.get(1).idAt(1, 0, 0));
++    }
++
+     @Test
+     void ignoresRepeatedSubChunkAfterApplyingPendingUpdates() {
+         final BedrockChunkSectionImpl section = new BedrockChunkSectionImpl();
