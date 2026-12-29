@@ -11,14 +11,24 @@ Merge only the values that the Java editor exposes. Keep the other Bedrock
 fields intact and close the server window even though Java opens its editor
 locally.
 
+Protocol 2259 adds KeepStructureVoid after IsWaterlogged (ordinal 4 in
+StructureBlockUpdatePacketPayload.json). Bedrock 1.26.70.3 initializes
+it to false and stores it at packet offset +0x11a in 0x146b0a700.
+Always send that final byte, even for stock Java edits. The v3 editor
+channel carries both load toggles independently.
+
+The native 1.26.70.3 reader at 0x144e46360 reads keepStructureVoid
+from the block entity and defaults to false when the key is absent.
+Preserve the saved byte through the Java editor and merge.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java b/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6cb7fa59e6076919c5f91293da78bbccffe69d94
+index 0000000000000000000000000000000000000000..a830a94d488a1bdbd901e5ca0ec888c3aa0eed44
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,87 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -48,14 +58,13 @@ index 0000000000000000000000000000000000000000..6cb7fa59e6076919c5f91293da78bbcc
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureRedstoneSaveMode;
 +
 +/**
-+ * The native structure editor settings that Java's structure block packet cannot carry. The 1.26.60.5 editor shows remove
-+ * blocks and the redstone save mode in Save mode, and remove blocks, waterlog blocks, the animation mode and the animation
-+ * time in Load mode. The client sends them just before its structure block packet for the same position.
++ * Bedrock structure editor settings that Java's structure block packet cannot carry. The client sends them just
++ * before its structure block packet for the same position.
 + */
 +public record StructureBlockSettings(BlockPosition position, boolean removeBlocks, int redstoneSaveMode, int animationMode,
-+                                     float animationSeconds, boolean waterlog) {
++                                     float animationSeconds, boolean waterlog, boolean keepStructureVoid) {
 +
-+    public static final String CHANNEL = "viabedrock:structure_block_settings_v2";
++    public static final String CHANNEL = "viabedrock:structure_block_settings_v3";
 +    /**
 +     * The tracked-tag key for the waterlog toggle. The native block entity saves no waterlog value (its load and save
 +     * functions at 0x14776a594-0x14776ad01 read none), and the native editor shows the toggle off whenever it opens, so
@@ -69,7 +78,7 @@ index 0000000000000000000000000000000000000000..6cb7fa59e6076919c5f91293da78bbcc
 +                throw new IllegalArgumentException("Unsupported native structure block settings");
 +            }
 +            final var settings = new StructureBlockSettings(Types.BLOCK_POSITION1_14.read(buffer), buffer.readBoolean(),
-+                    Types.VAR_INT.readPrimitive(buffer), Types.VAR_INT.readPrimitive(buffer), buffer.readFloat(), buffer.readBoolean());
++                    Types.VAR_INT.readPrimitive(buffer), Types.VAR_INT.readPrimitive(buffer), buffer.readFloat(), buffer.readBoolean(), buffer.readBoolean());
 +            if (buffer.isReadable()) {
 +                throw new IllegalArgumentException("Unexpected structure block settings fields");
 +            }
@@ -85,6 +94,7 @@ index 0000000000000000000000000000000000000000..6cb7fa59e6076919c5f91293da78bbcc
 +            Types.VAR_INT.writePrimitive(buffer, settings.animationMode);
 +            buffer.writeFloat(settings.animationSeconds);
 +            buffer.writeBoolean(settings.waterlog);
++            buffer.writeBoolean(settings.keepStructureVoid);
 +        }
 +    };
 +
@@ -95,13 +105,14 @@ index 0000000000000000000000000000000000000000..6cb7fa59e6076919c5f91293da78bbcc
 +        }
 +    }
 +
-+    /** Writes the settings into a Bedrock StructureBlock tag with the keys of the native block entity and {@link #WATERLOG_KEY}. */
++    /** Writes the settings into a Bedrock StructureBlock tag with the keys of the native block entity and the two load toggles. */
 +    public void applyTo(final CompoundTag tag) {
 +        tag.putByte("removeBlocks", (byte) (this.removeBlocks ? 1 : 0));
 +        tag.putInt("redstoneSaveMode", this.redstoneSaveMode);
 +        tag.putByte("animationMode", (byte) this.animationMode);
 +        tag.putFloat("animationSeconds", this.animationSeconds);
 +        tag.putByte(WATERLOG_KEY, (byte) (this.waterlog ? 1 : 0));
++        tag.putByte("keepStructureVoid", (byte) (this.keepStructureVoid ? 1 : 0));
 +    }
 +
 +}
@@ -164,10 +175,10 @@ index 9eb19ab616aa97e2eddf102abe9741a71c2a93f1..d355da7181f4b44543bd8720250422d5
                  try {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf14597dc19e9093e10630bc3bc244d5f18a4a66
+index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffae3375676
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,373 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -395,7 +406,7 @@ index 0000000000000000000000000000000000000000..cf14597dc19e9093e10630bc3bc244d5
 +        }
 +    }
 +
-+    /** Writes the protocol 2225 StructureBlockUpdatePacket fields after the packet id. */
++    /** Writes the protocol 2259 StructureBlockUpdatePacket fields after the packet id. */
 +    static void writeUpdate(final PacketWrapper wrapper, final BlockPosition position, final CompoundTag state,
 +                            final long lastEditPlayer, final boolean trigger) {
 +        wrapper.write(BedrockTypes.BLOCK_POSITION, position); // block position
@@ -409,9 +420,10 @@ index 0000000000000000000000000000000000000000..cf14597dc19e9093e10630bc3bc244d5
 +        wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, intValue(state, "redstoneSaveMode", 0)); // redstone save mode
 +        wrapper.write(Types.BOOLEAN, trigger); // trigger
 +        wrapper.write(Types.BOOLEAN, intValue(state, StructureBlockSettings.WATERLOG_KEY, 0) != 0); // waterlogged
++        wrapper.write(Types.BOOLEAN, intValue(state, "keepStructureVoid", 0) != 0); // keep structure void
 +    }
 +
-+    /** Writes the protocol 2225 StructureTemplateDataRequestPacket fields after the packet id. */
++    /** Writes the protocol 2259 StructureTemplateDataRequestPacket fields after the packet id. */
 +    static void writeTemplateRequest(final PacketWrapper wrapper, final BlockPosition position, final CompoundTag state,
 +                                     final StructureTemplateRequestOperation operation) {
 +        wrapper.write(BedrockTypes.STRING, state.getString("structureName", "")); // structure name
@@ -563,7 +575,7 @@ index 09d960992829978c0edb18b8f7dab9dc734e49f2..dea0473fa8db8b62bd71e5377b6879b9
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriter.java
-index cc32e2ad491723a98dc448ac1559da56b7fa674f..38aa870043765364052b24ce20f8cfc71e236f75 100644
+index cc32e2ad491723a98dc448ac1559da56b7fa674f..ff42dedb29e44850f5175cbf6070262bf9bf489d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriter.java
 @@ -22,64 +22,34 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -645,7 +657,7 @@ index cc32e2ad491723a98dc448ac1559da56b7fa674f..38aa870043765364052b24ce20f8cfc7
          this.copy(bedrockTag, javaTag, "xStructureOffset", "posX", IntTag.class);
          this.copy(bedrockTag, javaTag, "yStructureOffset", "posY", IntTag.class);
          this.copy(bedrockTag, javaTag, "zStructureOffset", "posZ", IntTag.class);
-@@ -88,11 +58,52 @@ public class StructureBlockBlockEntityRewriter implements BlockEntityRewriter.Re
+@@ -88,11 +58,53 @@ public class StructureBlockBlockEntityRewriter implements BlockEntityRewriter.Re
          this.copy(bedrockTag, javaTag, "zStructureSize", "sizeZ", IntTag.class);
          this.copy(bedrockTag, javaTag, "ignoreEntities", ByteTag.class);
          this.copy(bedrockTag, javaTag, "isPowered", "powered", ByteTag.class);
@@ -654,6 +666,7 @@ index cc32e2ad491723a98dc448ac1559da56b7fa674f..38aa870043765364052b24ce20f8cfc7
          this.copy(bedrockTag, javaTag, "seed", LongTag.class);
 +        // Java has no counterpart for these native editor settings. Clients that edit them read them back under the Bedrock keys.
 +        javaTag.putByte("removeBlocks", (byte) (intValue(bedrockTag, "removeBlocks", 0) != 0 ? 1 : 0));
++        javaTag.putByte("keepStructureVoid", (byte) (intValue(bedrockTag, "keepStructureVoid", 0) != 0 ? 1 : 0));
 +        javaTag.putInt("redstoneSaveMode", intValue(bedrockTag, "redstoneSaveMode", 0));
 +        javaTag.putByte("animationMode", (byte) intValue(bedrockTag, "animationMode", 0));
 +        javaTag.putFloat("animationSeconds", bedrockTag.get("animationSeconds") instanceof NumberTag seconds ? seconds.asFloat() : 0F);
@@ -765,10 +778,10 @@ index 0000000000000000000000000000000000000000..3bbd18140d8131ac7c8570819c05cffc
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8bd0e0d0a937966a7a34fd21a82607c0c7814ee
+index 0000000000000000000000000000000000000000..53c13a3e9d78b1430e9878248214c3e8af0b85b1
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,316 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -805,6 +818,8 @@ index 0000000000000000000000000000000000000000..b8bd0e0d0a937966a7a34fd21a82607c
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.CsvSource;
 +
 +import java.util.List;
 +import java.util.Optional;
@@ -821,7 +836,7 @@ index 0000000000000000000000000000000000000000..b8bd0e0d0a937966a7a34fd21a82607c
 +    private static final BlockPosition ORIGIN = new BlockPosition(100, 64, -20);
 +
 +    @Test
-+    void writesTheProtocol2225StructureBlockUpdateLayout() throws Exception {
++    void writesTheProtocol2259StructureBlockUpdateLayout() throws Exception {
 +        final CompoundTag state = structureBlock(StructureBlockType.Save, "house");
 +        state.putString("dataField", "chest");
 +        state.putByte("includePlayers", (byte) 1);
@@ -859,6 +874,7 @@ index 0000000000000000000000000000000000000000..b8bd0e0d0a937966a7a34fd21a82607c
 +            assertEquals(1, BedrockTypes.UNSIGNED_VAR_INT.read(buffer)); // redstone save mode
 +            assertTrue(Types.BOOLEAN.read(buffer)); // trigger
 +            assertFalse(Types.BOOLEAN.read(buffer)); // waterlogged
++            assertFalse(Types.BOOLEAN.read(buffer)); // keep structure void
 +            assertEquals(0, buffer.readableBytes());
 +        } finally {
 +            buffer.release();
@@ -971,10 +987,11 @@ index 0000000000000000000000000000000000000000..b8bd0e0d0a937966a7a34fd21a82607c
 +        assertEquals(0, merged.getByte("ignoreEntities"));
 +    }
 +
-+    @Test
-+    void nativeEditorSettingsReachTheNextStructureUpdate() throws Exception {
++    @ParameterizedTest
++    @CsvSource({"false,true", "true,false"})
++    void nativeEditorSettingsReachTheNextStructureUpdate(final boolean waterlog, final boolean keepVoid) throws Exception {
 +        final ByteBuf wire = Unpooled.buffer();
-+        StructureBlockSettings.TYPE.write(wire, new StructureBlockSettings(ORIGIN, true, 1, 2, 3.5F, true));
++        StructureBlockSettings.TYPE.write(wire, new StructureBlockSettings(ORIGIN, true, 1, 2, 3.5F, waterlog, keepVoid));
 +        final CompoundTag tracked = structureBlock(StructureBlockType.Load, "tower");
 +
 +        StructureBlockSettings.TYPE.read(wire).applyTo(tracked);
@@ -985,13 +1002,13 @@ index 0000000000000000000000000000000000000000..b8bd0e0d0a937966a7a34fd21a82607c
 +        assertEquals(1, merged.getInt("redstoneSaveMode"));
 +        assertEquals(2, merged.getByte("animationMode"));
 +        assertEquals(3.5F, merged.getFloat("animationSeconds"));
-+        // The update packet ends with the waterlogged flag, which only the client's editor toggle supplies.
 +        final PacketWrapper update = new PacketWrapperImpl(ServerboundBedrockPackets.STRUCTURE_BLOCK_UPDATE, null, null);
 +        StructureBlockPackets.writeUpdate(update, ORIGIN, merged, -1L, true);
 +        final ByteBuf buffer = Unpooled.buffer();
 +        try {
 +            update.writeToBuffer(buffer);
-+            assertTrue(buffer.getBoolean(buffer.writerIndex() - 1));
++            assertEquals(waterlog, buffer.getBoolean(buffer.writerIndex() - 2));
++            assertEquals(keepVoid, buffer.getBoolean(buffer.writerIndex() - 1));
 +        } finally {
 +            buffer.release();
 +            wire.release();
@@ -1015,8 +1032,8 @@ index 0000000000000000000000000000000000000000..b8bd0e0d0a937966a7a34fd21a82607c
 +
 +    @Test
 +    void rejectsAnAnimationModeTheNativeEditorCannotSelect() {
-+        assertThrows(IllegalArgumentException.class, () -> new StructureBlockSettings(ORIGIN, false, 0, 3, 0F, false));
-+        assertThrows(IllegalArgumentException.class, () -> new StructureBlockSettings(ORIGIN, false, 0, 0, -1F, false));
++        assertThrows(IllegalArgumentException.class, () -> new StructureBlockSettings(ORIGIN, false, 0, 3, 0F, false, false));
++        assertThrows(IllegalArgumentException.class, () -> new StructureBlockSettings(ORIGIN, false, 0, 0, -1F, false, false));
 +    }
 +
 +    @Test
@@ -1083,10 +1100,10 @@ index 0000000000000000000000000000000000000000..b8bd0e0d0a937966a7a34fd21a82607c
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriterTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..479c6d6c3ad6cd02d5bb1458a90982243e3305f4
+index 0000000000000000000000000000000000000000..6d9feeaf55a8a747676ad1c1ec1c96fc50b672d3
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriterTest.java
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1127,6 +1144,7 @@ index 0000000000000000000000000000000000000000..479c6d6c3ad6cd02d5bb1458a9098224
 +        bedrock.putByte("mirror", (byte) 3);
 +        bedrock.putByte("rotation", (byte) 2);
 +        bedrock.putByte("removeBlocks", (byte) 1);
++        bedrock.putByte("keepStructureVoid", (byte) 1);
 +        bedrock.putFloat("integrity", 40F);
 +
 +        final CompoundTag java = new StructureBlockBlockEntityRewriter().toJava(null, new BedrockBlockEntity(new BlockPosition(1, 2, 3), bedrock)).tag();
@@ -1137,6 +1155,7 @@ index 0000000000000000000000000000000000000000..479c6d6c3ad6cd02d5bb1458a9098224
 +        assertEquals("NONE", java.getString("mirror"));
 +        assertEquals("CLOCKWISE_180", java.getString("rotation"));
 +        assertEquals(0.4F, java.getFloat("integrity"));
++        assertEquals(1, java.getByte("keepStructureVoid"));
 +        assertFalse(java.contains("showair"));
 +    }
 +
