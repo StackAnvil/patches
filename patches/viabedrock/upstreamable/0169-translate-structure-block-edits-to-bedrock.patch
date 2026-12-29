@@ -23,6 +23,20 @@ Preserve the saved byte through the Java editor and merge.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
+Protocol 2259 StructureTemplateDataResponse carries a name, optional
+NBT and operation, without a block position. Native 1.26.70.3 handles
+the name and tag before selecting query or export feedback at
+0x1479f06ad. Match each query reply in request order for that name.
+Consume failed queries too, and skip previews whose original chunk
+has unloaded or been replaced. Weak references avoid retaining chunks
+while waiting for a server that does not respond.
+
+All five structures in the 1.26.70.3 vanilla behavior pack store size
+as a list of three Int tags. Reject other types before conversion so
+a long value cannot wrap into a plausible preview size. A Java 26.4.1
+replay kept the original 4 by 5 by 6 dimensions through an export,
+accepted the queried 7 by 3 by 9 and ignored a duplicate reply.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java b/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..a830a94d488a1bdbd901e5ca0ec888c3aa0eed44
@@ -175,10 +189,10 @@ index 9eb19ab616aa97e2eddf102abe9741a71c2a93f1..d355da7181f4b44543bd8720250422d5
                  try {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffae3375676
+index 0000000000000000000000000000000000000000..d33e02ba0c990569cae4dac19d2f25a94b2da55a
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,375 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -199,6 +213,7 @@ index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffa
 +package net.raphimc.viabedrock.protocol.packet;
 +
 +import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.IntTag;
 +import com.viaversion.nbt.tag.ListTag;
 +import com.viaversion.nbt.tag.NumberTag;
 +import com.viaversion.nbt.tag.Tag;
@@ -236,7 +251,7 @@ index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffa
 +import static net.raphimc.viabedrock.protocol.rewriter.blockentity.StructureBlockBlockEntityRewriter.intValue;
 +
 +/**
-+ * Translates the Java structure block editor to the Bedrock 1.26.60.5 structure editor packets.
++ * Translates the Java structure block editor to the Bedrock structure editor packets.
 + * The native editor sends StructureBlockUpdate with trigger set from its Save and Load buttons and without it when the
 + * screen closes. Load also queries the saved template so the editor can show its size.
 + */
@@ -253,7 +268,7 @@ index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffa
 +            final JavaStructureEdit edit = readJavaEdit(wrapper);
 +            final ChunkTracker chunks = wrapper.user().get(ChunkTracker.class);
 +            final BedrockBlockEntity blockEntity = chunks.getBlockEntity(edit.position());
-+            if (blockEntity == null || !"StructureBlock".equals(blockEntity.tag().getString("id")) || edit.updateType() < UPDATE_DATA
++            if (blockEntity == null || blockEntity.tag() == null || !"StructureBlock".equals(blockEntity.tag().getString("id")) || edit.updateType() < UPDATE_DATA
 +                    || edit.updateType() > SCAN_AREA) {
 +                wrapper.cancel();
 +                return;
@@ -283,30 +298,32 @@ index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffa
 +            final String name = wrapper.read(BedrockTypes.STRING); // structure name
 +            final Tag structure = wrapper.read(Types.BOOLEAN) ? wrapper.read(BedrockTypes.NETWORK_TAG) : null; // structure nbt
 +            final short responseType = wrapper.read(Types.UNSIGNED_BYTE); // response type
-+            // Export responses open the native file save dialog (0x1470a9cf0), which Java has no counterpart for.
++            // Only query responses can complete a pending preview.
 +            if (responseType != StructureTemplateResponseType.Query.getValue()) {
 +                return;
 +            }
 +            final StructureTemplateQueries queries = StructureTemplateQueries.of(wrapper.user());
 +            final int[] size = structureSize(structure);
 +            final ChunkTracker chunks = wrapper.user().get(ChunkTracker.class);
-+            for (BlockPosition position : queries.complete(name)) {
-+                final BedrockBlockEntity blockEntity = chunks.getBlockEntity(position);
-+                if (size == null || blockEntity == null || !"StructureBlock".equals(blockEntity.tag().getString("id"))
-+                        || intValue(blockEntity.tag(), "data", -1) != StructureBlockType.Load.getValue()
-+                        || !name.equals(blockEntity.tag().getString("structureName", ""))) {
-+                    continue;
-+                }
-+                // The load box shows the saved template size; the authoritative block entity keeps its own values.
-+                final CompoundTag preview = blockEntity.tag().copy();
-+                preview.putInt("xStructureSize", size[0]);
-+                preview.putInt("yStructureSize", size[1]);
-+                preview.putInt("zStructureSize", size[2]);
-+                final BlockEntity javaBlockEntity = BlockEntityRewriter.toJava(wrapper.user(), chunks.getBlockState(position),
-+                        new BedrockBlockEntity(position, preview));
-+                if (javaBlockEntity != null && javaBlockEntity.tag() != null) {
-+                    PacketFactory.sendJavaBlockEntityData(wrapper.user(), position, javaBlockEntity);
-+                }
++            final BlockPosition position = queries.complete(name, chunks);
++            if (position == null || size == null) {
++                return;
++            }
++            final BedrockBlockEntity blockEntity = chunks.getBlockEntity(position);
++            if (blockEntity == null || blockEntity.tag() == null || !"StructureBlock".equals(blockEntity.tag().getString("id"))
++                    || intValue(blockEntity.tag(), "data", -1) != StructureBlockType.Load.getValue()
++                    || !name.equals(blockEntity.tag().getString("structureName", ""))) {
++                return;
++            }
++            // The load box shows the saved template size; the authoritative block entity keeps its own values.
++            final CompoundTag preview = blockEntity.tag().copy();
++            preview.putInt("xStructureSize", size[0]);
++            preview.putInt("yStructureSize", size[1]);
++            preview.putInt("zStructureSize", size[2]);
++            final BlockEntity javaBlockEntity = BlockEntityRewriter.toJava(wrapper.user(), chunks.getBlockState(position),
++                    new BedrockBlockEntity(position, preview));
++            if (javaBlockEntity != null && javaBlockEntity.tag() != null) {
++                PacketFactory.sendJavaBlockEntityData(wrapper.user(), position, javaBlockEntity);
 +            }
 +        });
 +    }
@@ -317,7 +334,7 @@ index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffa
 +     */
 +    static void handleNativeSettings(final UserConnection user, final StructureBlockSettings settings) {
 +        final BedrockBlockEntity blockEntity = user.get(ChunkTracker.class).getBlockEntity(settings.position());
-+        if (blockEntity != null && "StructureBlock".equals(blockEntity.tag().getString("id"))) {
++        if (blockEntity != null && blockEntity.tag() != null && "StructureBlock".equals(blockEntity.tag().getString("id"))) {
 +            settings.applyTo(blockEntity.tag());
 +        }
 +    }
@@ -336,10 +353,9 @@ index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffa
 +
 +    static void requestTemplateQuery(final UserConnection user, final BlockPosition position, final CompoundTag state) {
 +        final String name = state.getString("structureName", "");
-+        if (name.isEmpty()) {
++        if (name.isEmpty() || !StructureTemplateQueries.of(user).add(name, position, user.get(ChunkTracker.class))) {
 +            return;
 +        }
-+        StructureTemplateQueries.of(user).add(name, position);
 +        final PacketWrapper request = PacketWrapper.create(ServerboundBedrockPackets.STRUCTURE_TEMPLATE_DATA_REQUEST, user);
 +        writeTemplateRequest(request, position, state, StructureTemplateRequestOperation.QuerySavedStructure);
 +        request.sendToServer(BedrockProtocol.class);
@@ -520,7 +536,7 @@ index 0000000000000000000000000000000000000000..1faba048474e60d0f0211b077e7acffa
 +        if (structure instanceof CompoundTag tag && tag.get("size") instanceof ListTag<?> size && size.size() == 3) {
 +            final int[] values = new int[3];
 +            for (int i = 0; i < 3; i++) {
-+                if (!(size.get(i) instanceof NumberTag value) || value.asInt() < 0) {
++                if (!(size.get(i) instanceof IntTag value) || value.asInt() < 0) {
 +                    return null;
 +                }
 +                values[i] = value.asInt();
@@ -714,10 +730,10 @@ index cc32e2ad491723a98dc448ac1559da56b7fa674f..ff42dedb29e44850f5175cbf6070262b
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/StructureTemplateQueries.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/StructureTemplateQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3bbd18140d8131ac7c8570819c05cffc83a7a85a
+index 0000000000000000000000000000000000000000..45baa1cd557b2e784b05ff3ca8ac2948705f148a
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/StructureTemplateQueries.java
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,82 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -741,18 +757,20 @@ index 0000000000000000000000000000000000000000..3bbd18140d8131ac7c8570819c05cffc
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
 +
-+import java.util.ArrayList;
++import net.raphimc.viabedrock.api.chunk.BedrockChunk;
++
++import java.lang.ref.WeakReference;
++import java.util.ArrayDeque;
++import java.util.Deque;
 +import java.util.LinkedHashMap;
-+import java.util.LinkedHashSet;
-+import java.util.List;
 +import java.util.Map;
-+import java.util.Set;
 +
 +/** Structure blocks that wait for a saved template query, keyed by structure name. */
 +public final class StructureTemplateQueries implements StorableObject {
 +
-+    static final int MAX_PENDING_NAMES = 16;
-+    private final Map<String, Set<BlockPosition>> pending = new LinkedHashMap<>();
++    private static final int MAX_PENDING_PER_NAME = 16;
++    private static final int MAX_PENDING_NAMES = 16;
++    private final Map<String, Deque<Request>> pending = new LinkedHashMap<>();
 +
 +    public static StructureTemplateQueries of(final UserConnection user) {
 +        StructureTemplateQueries queries = user.get(StructureTemplateQueries.class);
@@ -763,25 +781,47 @@ index 0000000000000000000000000000000000000000..3bbd18140d8131ac7c8570819c05cffc
 +        return queries;
 +    }
 +
-+    public void add(final String name, final BlockPosition position) {
++    public boolean add(final String name, final BlockPosition position, final ChunkTracker chunks) {
++        final BedrockChunk chunk = chunks.getChunk(position.x() >> 4, position.z() >> 4);
++        if (chunk == null) {
++            return false;
++        }
 +        if (!this.pending.containsKey(name) && this.pending.size() >= MAX_PENDING_NAMES) {
 +            this.pending.remove(this.pending.keySet().iterator().next());
 +        }
-+        this.pending.computeIfAbsent(name, key -> new LinkedHashSet<>()).add(position);
++        final Deque<Request> requests = this.pending.computeIfAbsent(name, key -> new ArrayDeque<>());
++        if (requests.size() >= MAX_PENDING_PER_NAME) {
++            return false;
++        }
++        requests.addLast(new Request(position, new WeakReference<>(chunk)));
++        return true;
 +    }
 +
-+    public List<BlockPosition> complete(final String name) {
-+        final Set<BlockPosition> positions = this.pending.remove(name);
-+        return positions != null ? new ArrayList<>(positions) : List.of();
++    public BlockPosition complete(final String name, final ChunkTracker chunks) {
++        final Deque<Request> requests = this.pending.get(name);
++        if (requests == null) {
++            return null;
++        }
++        // Replies identify only the name. Consume one request even when its chunk has since unloaded.
++        final Request request = requests.removeFirst();
++        if (requests.isEmpty()) {
++            this.pending.remove(name);
++        }
++        final BlockPosition position = request.position();
++        final BedrockChunk chunk = chunks.getChunk(position.x() >> 4, position.z() >> 4);
++        return chunk != null && request.chunk().refersTo(chunk) ? position : null;
++    }
++
++    private record Request(BlockPosition position, WeakReference<BedrockChunk> chunk) {
 +    }
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..53c13a3e9d78b1430e9878248214c3e8af0b85b1
+index 0000000000000000000000000000000000000000..b32f72a8bd67b00054074ad0d27c3925674bd001
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,350 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -804,6 +844,7 @@ index 0000000000000000000000000000000000000000..53c13a3e9d78b1430e9878248214c3e8
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.IntTag;
 +import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.LongTag;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.type.Types;
@@ -811,11 +852,14 @@ index 0000000000000000000000000000000000000000..53c13a3e9d78b1430e9878248214c3e8
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import net.raphimc.viabedrock.api.chunk.BedrockChunk;
 +import net.raphimc.viabedrock.api.model.StructureBlockSettings;
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureBlockType;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureTemplateRequestOperation;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.storage.StructureTemplateQueries;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
 +import org.junit.jupiter.params.ParameterizedTest;
@@ -830,6 +874,8 @@ index 0000000000000000000000000000000000000000..53c13a3e9d78b1430e9878248214c3e8
 +import static org.junit.jupiter.api.Assertions.assertNull;
 +import static org.junit.jupiter.api.Assertions.assertThrows;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
 +
 +class StructureBlockPacketsTest {
 +
@@ -1076,6 +1122,34 @@ index 0000000000000000000000000000000000000000..53c13a3e9d78b1430e9878248214c3e8
 +        assertArrayEquals(new int[]{7, 3, 9}, StructureBlockPackets.structureSize(template));
 +        assertNull(StructureBlockPackets.structureSize(new CompoundTag()));
 +        assertNull(StructureBlockPackets.structureSize(null));
++    }
++
++    @Test
++    void delayedTemplateResponseCannotResizeTheReplacementChunk() {
++        final var queries = new StructureTemplateQueries();
++        final var chunks = mock(ChunkTracker.class);
++        final var original = mock(BedrockChunk.class);
++        final var replacement = mock(BedrockChunk.class);
++        when(chunks.getChunk(6, -2)).thenReturn(original);
++        assertTrue(queries.add("house", ORIGIN, chunks));
++        when(chunks.getChunk(6, -2)).thenReturn(replacement);
++        assertTrue(queries.add("house", ORIGIN, chunks));
++
++        assertNull(queries.complete("house", chunks));
++        assertEquals(ORIGIN, queries.complete("house", chunks));
++        assertNull(queries.complete("house", chunks));
++    }
++
++    @Test
++    void rejectsTemplateDimensionsThatWrapToPlausiblePreviewSizes() {
++        final CompoundTag template = new CompoundTag();
++        final ListTag<LongTag> size = new ListTag<>(LongTag.class);
++        size.add(new LongTag(0x1_0000_0007L));
++        size.add(new LongTag(3));
++        size.add(new LongTag(9));
++        template.put("size", size);
++
++        assertNull(StructureBlockPackets.structureSize(template));
 +    }
 +
 +    private static StructureBlockPackets.JavaStructureEdit edit(final int mode, final String name, final BlockPosition offset,
