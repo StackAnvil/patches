@@ -2,6 +2,7 @@ import { Schema } from "effect";
 import { parseJson } from "./guards.ts";
 
 interface FilteredLines {
+  offsets: number[];
   lines: string[];
   removed: string[];
 }
@@ -120,9 +121,13 @@ function stripTestConfiguration(
       for (const index of run) removed.add(index);
     start = end;
   }
+  // A synthetic block opener from the hunk header is never part of the hunk itself.
+  const kept = lines.flatMap((_, index) =>
+    removed.has(index) || (synthetic && index === 0) ? [] : [index],
+  );
   return {
-    // A synthetic block opener from the hunk header is never part of the hunk itself.
-    lines: lines.filter((_, index) => !removed.has(index) && !(synthetic && index === 0)),
+    offsets: kept.map((index) => index - Number(synthetic)),
+    lines: kept.map((index) => lines[index] ?? ""),
     removed: lines.filter((_, index) => removed.has(index)),
   };
 }
@@ -204,7 +209,10 @@ function withoutLocalVersionContext(section: string): string {
   return parts.join("").replace(/^index .*\n/mu, "") + hunk;
 }
 
-function filterGradleDiff(section: string): { diff: string; omittedTests: boolean } {
+function filterGradleDiff(
+  section: string,
+  ranges: [number, number][],
+): { diff: string; omittedTests: boolean } {
   const parts = section.split(/(?=^@@ )/mu);
   const header = parts.shift() ?? "";
   if (parts.length === 0) return { diff: section, omittedTests: false };
@@ -276,6 +284,13 @@ function filterGradleDiff(section: string): { diff: string; omittedTests: boolea
     )
       suffix++;
     const oldStart = Number(oldStartText);
+    // A projected hunk can skip test lines in the middle. Blame the original parent coordinates.
+    for (const lineOffset of before.offsets) {
+      const line = oldStart + lineOffset;
+      const previous = ranges.at(-1);
+      if (previous && previous[1] + 1 === line) previous[1] = line;
+      else ranges.push([line, line]);
+    }
     const newStart = oldStart === 0 ? 1 : oldStart + offset;
     const body = [
       ...before.lines.slice(0, prefix).map((line) => ` ${line}`),
@@ -295,7 +310,11 @@ function filterGradleDiff(section: string): { diff: string; omittedTests: boolea
 }
 
 /** CubeConverter publishes its complete feature; other projects retain tests locally. */
-export function projectPrPatch(patch: string, project?: string): PrPatch {
+export function projectPrPatch(
+  patch: string,
+  project?: string,
+  gradleRanges?: Map<string, [number, number][]>,
+): PrPatch {
   const normalized = patch.replaceAll("\r\n", "\n");
   const start = normalized.search(/^diff --git /mu);
   if (start < 0) throw new Error("Patch has no file changes");
@@ -321,7 +340,9 @@ export function projectPrPatch(patch: string, project?: string): PrPatch {
       continue;
     }
     if (paths.some((path) => /\.gradle(?:\.kts)?$/u.test(path))) {
-      const filtered = filterGradleDiff(section);
+      const ranges: [number, number][] = [];
+      const filtered = filterGradleDiff(section, ranges);
+      if (paths[0] && ranges.length > 0) gradleRanges?.set(paths[0], ranges);
       omittedTests ||= filtered.omittedTests;
       if (filtered.diff) retained.push(filtered.diff);
     } else if (paths.every((path) => path === "gradle.properties")) {

@@ -58,7 +58,7 @@ const lines = (prefix: string, changes: Record<number, string> = {}) =>
  * A Git repository of patches for one project. Patch 0001 changes note.txt, and patch 0002 adds
  * c.txt and changes note.txt further down, so editing 0001 rewrites 0002's blob hashes.
  */
-async function repositoryFixture({ deferred = false } = {}) {
+async function repositoryFixture({ deferred = false, gradle = "" } = {}) {
   const fixture = await mkdtemp(join(tmpdir(), "stackanvil-resolve-"));
   fixtures.push(fixture);
   const upstream = join(fixture, "upstream");
@@ -67,6 +67,7 @@ async function repositoryFixture({ deferred = false } = {}) {
   await git(["init", "-b", "main"], upstream);
   await identify(upstream);
   await commit(upstream, "note.txt", lines("n"), "chore(test): create base");
+  if (gradle) await commit(upstream, "build.gradle", gradle, "build: add dependencies");
   const baseSha = await git(["rev-parse", "HEAD"], upstream);
 
   const patches = join(project, "patches", "fixture");
@@ -268,6 +269,30 @@ test("pr deps ignores Gradle test setup removed from the upstream change", async
 
   expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
     "uses lines from 0 earlier patches",
+  );
+}, 600_000);
+
+test("pr deps keeps the last context owner after dropping a test dependency", async () => {
+  const gradle = [
+    "dependencies {",
+    '    testImplementation("fixture:1")',
+    '    implementation("library:1")',
+    "}",
+    "",
+    "// upstream",
+    "",
+  ].join("\n");
+  const { cli, editPatch } = await repositoryFixture({ gradle });
+  await cli(["stack", "sync", "fixture"]);
+  const first = gradle.replace("// upstream", "// feature");
+  await editPatch("0001-first.patch", "build.gradle", first);
+  await editPatch(
+    "0002-second.patch",
+    "build.gradle",
+    first.replace("fixture:1", "fixture:2").replace("library:1", "library:2"),
+  );
+  expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
+    "0001-first.patch (missing from prerequisites): build.gradle",
   );
 }, 600_000);
 

@@ -69,12 +69,14 @@ export const prDependencies = Effect.fn("prDependencies")(function* (
     false,
   );
   // Blame only the hunks that the upstream PR will actually use.
+  const gradleRanges = new Map<string, [number, number][]>();
   const projected = yield* Effect.try({
-    try: () => projectPrPatch(diff, id),
+    try: () => projectPrPatch(diff, id, gradleRanges),
     catch: (cause) => StackError.make({ message: String(cause), cause }),
   });
   const owners = new Map<string, Set<string>>();
-  for (const [path, ranges] of oldRanges(projected.patch)) {
+  for (const [path, projectedRanges] of oldRanges(projected.patch)) {
+    const ranges = gradleRanges.get(path) ?? projectedRanges;
     const blame = yield* git(
       [
         "blame",
