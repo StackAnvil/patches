@@ -2,7 +2,7 @@
 
 Negotiated receipts retain the original player mode, native inputs, and actor lifetime. The client pairs each receipt with its exact translated position or rotation packet. Admitted remote movement uses independent native counters for position, body rotation, and head rotation.
 
-A decorator retains the real host handler. Unpaired packets, known riding, and local authority use the host path. Normal and actor interpolation retain the existing ticking guard. Resets and head-only input apply without that normal-mode gate. Ordinary Java movement keeps its interpolation history. Connection, world, entity, lifetime, and mount changes retire pending native movement.
+A decorator retains the real host handler. Unpaired packets, seat mismatches and local authority use the host path. When the packet and client agree the player is riding, apply pitch, yaw and head yaw immediately. Leave seat placement to the vehicle. Normal and actor interpolation retain the existing ticking guard. Resets and head-only input apply without that normal-mode gate. Ordinary Java movement keeps its interpolation history. Connection, world, entity, lifetime, and mount changes retire pending native movement.
 
 Head-only updates apply raw pitch immediately. They preserve live yaw, pending position and body targets, and forced queues. The head target uses the maximum remaining position/body counter. Explicit packet pairing prevents Java's rotation-only path from cancelling movement. Raw inputs avoid the legacy packet's byte-angle quantization.
 
@@ -52,6 +52,8 @@ Targeted regressions cover respawn pitch, queued movement, and position-history 
 
 On Java 26.4.1, the player class overrides the interpolation factory. A protocol 2259 replay delivered matching 30-tick movement receipts to two remote players, but both used the standard Java handler and arrived early. After attaching the decorator to the player factory, both players were still moving at 0.9 seconds on the outbound and return paths. The ordinary damage flash appeared at the start and the positioned flash appeared at the destination. This fixture checks the add-on only. The earlier native comparisons above cover a different build.
 
-Full factory, readiness, region, scheduler, and ground-state admission remain unverified. Mounted movement, broader head/body transitions, complete trajectories, and skin parity remain open.
+A BDS 1.26.71.1 minecart replay on Java 26.4.1 matched all 70 pitch, yaw and head yaw samples of a seated turn, including the six distinct angle combinations at the start. The torso and held item still face a different direction in the native and Java captures.
+
+Full factory, readiness, region, scheduler, and ground-state admission remain unverified. Seat placement, body orientation after mounting and dismounting, complete trajectories and skin parity remain open.
 
 [Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0041-interpolate-native-remote-player-movement.patch#L7-L87)

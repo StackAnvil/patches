@@ -18,6 +18,16 @@ Protocol 2259 MoveActorDeltaData.Ticks controls position duration.
 A replay with a 30-tick delta delivered matching payloads and targets
 to two remote players while the standard handler finished early.
 
+For a resolved vehicle, Bedrock 1.26.70.3 HandleMovePlayer calls
+0x141bb9490 with pitch and yaw and 0x141be8fb0 with separate head yaw.
+It bypasses normal movement dispatch. BDS 1.26.71.1 sent a minecart
+rider turn from -180 to 135 with a distinct initial head angle.
+
+Apply the paired rotation immediately when both sides agree the actor
+is seated. Cancel stale walking targets and let the vehicle own seat
+placement. Keep the host fallback during seat mismatches and local
+authority, and preserve the world, lifetime and connection checks.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index d0968993479e77e25ab9542cfa3476ced37c559c..7af7231b134e96b24a59327f0287aa827795ddd8 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -538,10 +548,10 @@ index 0000000000000000000000000000000000000000..e97c7c8f188e26b58716adf22ac94cd1
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/RemotePlayerInterpolationHandler.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/RemotePlayerInterpolationHandler.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e2d3635be4f7cd57f6e84f3e1ee636beb19a7d39
+index 0000000000000000000000000000000000000000..e82f5b4f296903dcf89e081ef309978ace3641a4
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/RemotePlayerInterpolationHandler.java
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,263 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -606,7 +616,7 @@ index 0000000000000000000000000000000000000000..e2d3635be4f7cd57f6e84f3e1ee636be
 +    }
 +
 +    public boolean receive(final RemotePlayerMovement movement) {
-+        if (movement == null || movement.riding() || this.player.isPassenger()
++        if (movement == null || movement.riding() != this.player.isPassenger()
 +                || this.player.isLocalInstanceAuthoritative() || !BedrockInputPermissions.isBedrockConnection()
 +                || !movement.uuid().equals(this.player.getUUID()) || movement.entityId() != this.player.getId()
 +                || !movement.lifetime().equals(BedrockActorState.liveLifetime(this.player.getUUID()))) {
@@ -620,6 +630,14 @@ index 0000000000000000000000000000000000000000..e2d3635be4f7cd57f6e84f3e1ee636be
 +                || client.player == null || this.player.hasIndirectPassenger(client.player) || this.player.isRemoved()) {
 +            this.releaseNative();
 +            return false;
++        }
++        if (movement.riding()) {
++            // A resolved vehicle owns seat placement. MovePlayer writes the rider angles directly.
++            this.cancel();
++            this.applyRotation(movement.rotation().x(), movement.rotation().y());
++            this.player.setYHeadRot(movement.rotation().z());
++            this.player.lerpHeadTo(movement.rotation().z());
++            return true;
 +        }
 +        final boolean continuing = this.validContext() && movement.lifetime().equals(this.lifetime);
 +        if (!continuing) {
@@ -909,10 +927,10 @@ index 0000000000000000000000000000000000000000..f52c4f4dc97503d99a8088799215a9de
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/RemotePlayerInterpolationHandlerTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/RemotePlayerInterpolationHandlerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e4b3b28f262cea77e51aab4ac8a86933b639e834
+index 0000000000000000000000000000000000000000..33fce2ec9109093b2234a0e0ffd92693e66f0c5f
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/RemotePlayerInterpolationHandlerTest.java
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,462 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1246,7 +1264,26 @@ index 0000000000000000000000000000000000000000..e4b3b28f262cea77e51aab4ac8a86933
 +    }
 +
 +    @Test
-+    void mountedPlayersRetainTheHostFallback() {
++    void resolvedRiderTurnsImmediatelyWithoutMovingOffTheSeat() {
++        try (final var f = new Fixture()) {
++            assertTrue(f.handler.receive(f.movement(0, false)));
++            when(f.player.isPassenger()).thenReturn(true);
++            final var seated = f.movement(0, true);
++            final var turn = new RemotePlayerMovement(17, f.uuid, f.lifetime, 0, true,
++                    seated.position(), new Position3f(30F, 135F, -180F), 1.62001F, (short) 0, 3, false, seated.javaTarget());
++            assertTrue(f.handler.receive(turn));
++            assertEquals(30F, f.player.getXRot());
++            assertEquals(135F, f.player.getYRot());
++            assertEquals(-180F, f.player.getYHeadRot());
++            when(f.player.isPassenger()).thenReturn(false);
++            f.handler.interpolate();
++            verify(f.host).interpolate();
++            verify(f.player, never()).setPos(anyDouble(), anyDouble(), anyDouble());
++        }
++    }
++
++    @Test
++    void ridingReceiptWithoutASeatRetainsTheHostFallback() {
 +        try (final var f = new Fixture()) {
 +            assertTrue(f.handler.receive(f.movement(0, false)));
 +            assertFalse(f.handler.receive(f.movement(0, true)));
