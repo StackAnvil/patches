@@ -335,6 +335,14 @@ public final class ReplaySelfTest {
         require(SceneFeatures.selfIdentity(classicLocal).orElseThrow().equals(local));
         appearanceCounts(classicLocal, 2, 1, 0);
 
+        // A simulated player can join with the default appearance and no pixels to install.
+        SkinData defaultSkin = new SkinData("", "", null, List.of(), null, "", "", "", false, false, false, false,
+                "", "", "Wide", "#FFFFFFFF", List.of(), List.of(), false, "", "");
+        List<PacketJournal.Entry> defaults = List.of(startGame(999), playerList(remote, 1000, defaultSkin),
+                playerList(local, 999, true), playerSkin(remote, defaultSkin));
+        appearanceCounts(defaults, 1, 1, 1);
+        require(((Map<?, ?>) SceneFeatures.features(defaults).get("fullSkinRecords")).size() == 1);
+
         for (String geometry : List.of("null", "null\n", " \t null\r\n")) {
             appearanceCounts(List.of(startGame(999), playerList(local, 999, false), playerSkin(remote, geometry)), 2, 0, 0);
         }
@@ -368,6 +376,10 @@ public final class ReplaySelfTest {
     }
 
     private static PacketJournal.Entry playerList(UUID uuid, long uniqueId, boolean geometry) {
+        return playerList(uuid, uniqueId, appearance(geometry));
+    }
+
+    private static PacketJournal.Entry playerList(UUID uuid, long uniqueId, SkinData skin) {
         ByteBuf packet = Unpooled.buffer();
         try {
             Types.VAR_INT.writePrimitive(packet, 63); BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(packet, 1);
@@ -376,7 +388,7 @@ public final class ReplaySelfTest {
             for (String value : List.of("Replay player", "123456789", "playfab-player", "platform-player")) {
                 BedrockTypes.STRING.write(packet, value);
             }
-            packet.writeIntLE(0); BedrockTypes.SKIN.write(packet, appearance(geometry)); packet.writeZero(7);
+            packet.writeIntLE(0); BedrockTypes.SKIN.write(packet, skin); packet.writeZero(7);
             return new PacketJournal.Entry(true, 0, ReplayPackets.bytes(packet));
         } finally { packet.release(); }
     }
@@ -395,9 +407,13 @@ public final class ReplaySelfTest {
     }
 
     private static PacketJournal.Entry playerSkin(UUID uuid, String geometry) {
+        return playerSkin(uuid, appearance(geometry));
+    }
+
+    private static PacketJournal.Entry playerSkin(UUID uuid, SkinData skin) {
         ByteBuf packet = Unpooled.buffer();
         try {
-            Types.VAR_INT.writePrimitive(packet, 93); BedrockTypes.UUID.write(packet, uuid); BedrockTypes.SKIN.write(packet, appearance(geometry));
+            Types.VAR_INT.writePrimitive(packet, 93); BedrockTypes.UUID.write(packet, uuid); BedrockTypes.SKIN.write(packet, skin);
             BedrockTypes.STRING.write(packet, ""); BedrockTypes.STRING.write(packet, "");
             return new PacketJournal.Entry(true, 0, ReplayPackets.bytes(packet));
         } finally { packet.release(); }

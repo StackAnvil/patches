@@ -55,20 +55,25 @@ public final class SceneFeatures {
                     BedrockTypes.VAR_LONG.readPrimitive(input); BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(input);
                     String identifier = Key.namespaced(BedrockTypes.STRING.read(input));
                     if (!identifier.startsWith("minecraft:")) actors.add(identifier);
-                } else if (id == 93) {
-                    UUID uuid = BedrockTypes.UUID.read(input);
-                    int geometry = skin(textures, fullSkinRecords, BedrockTypes.SKIN.read(input));
-                    geometrySkins += geometry; skins++;
-                    if (local.filter(uuid::equals).isPresent()) localGeometrySkins += geometry;
                 } else {
-                    int count = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(input);
-                    if (count > 4096) throw new IllegalArgumentException("Unbounded player list");
+                    int count = id == 93 ? 1 : BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(input);
+                    if (count < 0 || count > 4096) throw new IllegalArgumentException("Unbounded player list");
                     for (int i = 0; i < count; i++) {
-                        int action = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(input);
-                        input.readUnsignedByte(); UUID uuid = BedrockTypes.UUID.read(input);
-                        if (action != 1) continue;
-                        BedrockTypes.VAR_LONG.readPrimitive(input);
-                        int geometry = skin(textures, fullSkinRecords, playerListSkin(input));
+                        UUID uuid;
+                        SkinData appearance;
+                        if (id == 93) {
+                            uuid = BedrockTypes.UUID.read(input);
+                            appearance = BedrockTypes.SKIN.read(input);
+                        } else {
+                            int action = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(input);
+                            input.readUnsignedByte(); uuid = BedrockTypes.UUID.read(input);
+                            if (action != 1) continue;
+                            BedrockTypes.VAR_LONG.readPrimitive(input);
+                            appearance = playerListSkin(input);
+                        }
+                        // Image-free skins restore the default appearance without installing a texture or geometry.
+                        if (appearance.skinData() == null) continue;
+                        int geometry = skin(textures, fullSkinRecords, appearance);
                         geometrySkins += geometry; skins++;
                         if (local.filter(uuid::equals).isPresent()) localGeometrySkins += geometry;
                     }
@@ -121,7 +126,6 @@ public final class SceneFeatures {
     }
 
     private static int skin(Set<String> textures, Map<String, Integer> records, SkinData skin) throws Exception {
-        if (skin.skinData() == null) throw new IllegalArgumentException("Missing recorded skin image");
         String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(ImageType.getImageData(skin.skinData())));
         textures.add(skin.skinData().getWidth() + "x" + skin.skinData().getHeight() + ":" + hash);
         records.merge(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(NativeSkinFragment.encode(skin))), 1, Integer::sum);
