@@ -10,6 +10,12 @@ A weaker effect can arrive first or second. Keep longer effects by amplifier, co
 
 Protocol 2259 controls on BDS 1.26.71.1 showed an indefinite Hunger effect surviving a short ambient replacement and Haste returning to its weaker nonambient state after a stronger effect ended.
 
+Apply 1.26.70.3's local clock rule at 0x14523af10 for updates outside
+the replay window. Leave retained events to prediction replay and
+preserve untimed, infinite, future and remote effects. In the BDS
+1.26.71.1 test an old tick-1 Hunger update with a 60-tick duration
+left the existing indefinite effect and its nonambient border intact.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
 index e130d0de5058a264b3331f51cca95d16d79145e2..9925dd284aea2f9b118e03ea5b2a0b7d3d4153ae 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
@@ -130,21 +136,34 @@ index e130d0de5058a264b3331f51cca95d16d79145e2..9925dd284aea2f9b118e03ea5b2a0b7d
  
      public boolean isDead() {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index faa1f2f9793be07796d1fe599fb260b454e3f0f8..6a2f3d66c216392fe693553cf487d3947a0af1ee 100644
+index faa1f2f9793be07796d1fe599fb260b454e3f0f8..469f02f59fd6a4a52205d45b529673270e3f36fc 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-@@ -1042,10 +1042,6 @@ public final class EntityPackets {
+@@ -1041,21 +1041,27 @@ public final class EntityPackets {
+                 wrapper.cancel();
                  return;
              }
-             final EntityEffect effect = new EntityEffect(bedrockIdentifier, amplifier, duration, showParticles, ambient);
+-            final EntityEffect effect = new EntityEffect(bedrockIdentifier, amplifier, duration, showParticles, ambient);
 -            if (event != MobEffectPacketPayload_Event.Invalid) {
 -                // Bind the Java update that follows to the packet tick.
 -                PlayerModeStorage.effectChanged(wrapper.user(), entityRuntimeId, tick);
 -            }
              switch (event) {
                  case Invalid -> wrapper.cancel();
-                 case Add -> livingEntity.updateEffect(effect, wrapper, true);
-@@ -1056,6 +1052,10 @@ public final class EntityPackets {
+-                case Add -> livingEntity.updateEffect(effect, wrapper, true);
+-                case Update -> livingEntity.updateEffect(effect, wrapper, false);
++                case Add, Update -> {
++                    final int remaining = remainingEffectDuration(wrapper.user(), entityRuntimeId, tick, duration);
++                    if (remaining == 0 && duration > 0) {
++                        wrapper.cancel();
++                        return;
++                    }
++                    final EntityEffect effect = new EntityEffect(bedrockIdentifier, amplifier, remaining, showParticles, ambient);
++                    livingEntity.updateEffect(effect, wrapper, event == MobEffectPacketPayload_Event.Add);
++                }
+                 case Remove -> {
+                     wrapper.setPacketType(ClientboundPackets26_4.REMOVE_MOB_EFFECT);
+                     livingEntity.removeEffect(bedrockIdentifier, wrapper);
                  }
                  default -> throw new IllegalStateException("Unhandled MobEffectPacketPayload_Event: " + event);
              }
@@ -155,11 +174,48 @@ index faa1f2f9793be07796d1fe599fb260b454e3f0f8..6a2f3d66c216392fe693553cf487d394
          });
          protocol.registerClientbound(ClientboundBedrockPackets.ANIMATE, ClientboundPackets26_4.ANIMATE, wrapper -> {
              final AnimatePacketPayload_Action action = AnimatePacketPayload_Action.getByValue(wrapper.read(Types.UNSIGNED_BYTE), AnimatePacketPayload_Action.NoAction); // action
+@@ -1375,6 +1381,22 @@ public final class EntityPackets {
+                 entity.nativeActorSnapshot().lifetime(), vehicleEpoch, timing, motion));
+     }
+ 
++    private static int remainingEffectDuration(final UserConnection user, final long runtimeId, final long tick, final int duration) {
++        if (tick == 0 || duration <= 0) {
++            return duration;
++        }
++        final var player = user.get(EntityTracker.class).getClientPlayer();
++        if (player == null || player.runtimeId() != runtimeId) {
++            return duration;
++        }
++        final PlayerPredictionStorage predictions = user.get(PlayerPredictionStorage.class);
++        // Retained changes already count down when the add-on replays subsequent inputs.
++        if (predictions == null || Long.compareUnsigned(tick, predictions.inputTick()) >= 0 || predictions.timing(tick) != null) {
++            return duration;
++        }
++        return Math.max(0, duration + (int) (tick - predictions.inputTick()));
++    }
++
+     private static void writeEntityMotion(final PacketWrapper wrapper, final long runtimeId, final Position3f motion) {
+         final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(runtimeId);
+         if (entity == null) {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MobEffectPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MobEffectPacketTest.java
-index 5b37f99d79491fc444e5761c9a8cb3690fe2d236..0d70962f2cfd673b32eccb77433235ecb6a62ac3 100644
+index 5b37f99d79491fc444e5761c9a8cb3690fe2d236..470c771d52b827ede744b5e9d57ec0fe7832d7e4 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/MobEffectPacketTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MobEffectPacketTest.java
-@@ -50,6 +50,59 @@ import static org.mockito.Mockito.*;
+@@ -29,11 +29,13 @@ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.LivingEntity;
+ import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+ import org.mockito.ArgumentCaptor;
+@@ -50,6 +52,85 @@ import static org.mockito.Mockito.*;
  
  class MobEffectPacketTest {
  
@@ -216,10 +272,44 @@ index 5b37f99d79491fc444e5761c9a8cb3690fe2d236..0d70962f2cfd673b32eccb77433235ec
 +        }
 +    }
 +
++    @Test
++    void lateLocalEffectsOutsideReplayHistoryLoseElapsedTicksWithoutReplacingLiveEffects() throws Exception {
++        try (var fixture = new Fixture()) {
++            final var predictions = new PlayerPredictionStorage();
++            predictions.remember(500, null);
++            when(fixture.user.get(PlayerPredictionStorage.class)).thenReturn(predictions);
++            final var local = mock(ClientPlayerEntity.class);
++            when(local.runtimeId()).thenReturn(2L);
++            when(fixture.user.get(EntityTracker.class).getClientPlayer()).thenReturn(local);
++
++            fixture.tick = 1;
++            assertFalse(fixture.receive(1, 1, 0, 0, -1, false).isCancelled());
++            assertTrue(fixture.receive(2, 1, 0, 2, 499, true).isCancelled());
++            final var speed = fixture.entity.effects().get("minecraft:speed");
++            assertNotNull(speed);
++            assertEquals(-1, speed.duration().get());
++            assertFalse(speed.ambient());
++            assertEquals(31, fixture.receive(2, 1, 0, 2, 530, true).get(Types.VAR_INT, 3));
++            fixture.tick = 501;
++            assertEquals(60, fixture.receive(2, 1, 0, 2, 60, false).get(Types.VAR_INT, 3));
++            when(local.runtimeId()).thenReturn(3L);
++            fixture.tick = 1;
++            assertEquals(80, fixture.receive(1, 1, 0, 3, 80, false).get(Types.VAR_INT, 3));
++        }
++    }
++
      @Test
      void malformedUpdatesAndRemovalsLeaveThePreviousEffectIntact() throws Exception {
          try (var fixture = new Fixture()) {
-@@ -163,16 +216,21 @@ class MobEffectPacketTest {
+@@ -114,6 +195,7 @@ class MobEffectPacketTest {
+         private final UserConnection user = mock(UserConnection.class);
+         private final LivingEntity entity = new LivingEntity(this.user, 1, 2, "minecraft:player", 3, null, EntityTypes26_4.PLAYER);
+         private final PacketHandler handler;
++        private long tick;
+ 
+         private Fixture() throws Exception {
+             this.mapping("bedrockEffects", registry("bedrock", 1));
+@@ -163,16 +245,21 @@ class MobEffectPacketTest {
          }
  
          private PacketWrapper receive(final int event, final int effect, final int extraBytes) throws Exception {
@@ -234,12 +324,13 @@ index 5b37f99d79491fc444e5761c9a8cb3690fe2d236..0d70962f2cfd673b32eccb77433235ec
                  input.writeByte(event);
                  BedrockTypes.VAR_INT.writePrimitive(input, effect);
 -                BedrockTypes.VAR_INT.writePrimitive(input, 1);
+-                input.writeBoolean(false);
+-                BedrockTypes.VAR_INT.writePrimitive(input, 1200);
+-                BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, 0);
 +                BedrockTypes.VAR_INT.writePrimitive(input, amplifier);
                  input.writeBoolean(false);
--                BedrockTypes.VAR_INT.writePrimitive(input, 1200);
 +                BedrockTypes.VAR_INT.writePrimitive(input, duration);
-                 BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, 0);
--                input.writeBoolean(false);
++                BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, this.tick);
 +                input.writeBoolean(ambient);
                  if (extraBytes > 0) {
                      input.writeByte(0);
