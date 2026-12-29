@@ -10,6 +10,18 @@ Delegate chunk verification and download limits to bedrock-resource-packs.
 
 Packet 82 in protocol 2259 supplies a file size and a chunk size. A zero-byte archive has no chunks to request and cannot finish through the chunk handler. Reject it before changing the tracker. Reserve only the increase when a descriptor repeats, so a failed replacement cannot discard accepted chunks or release their budget to a concurrent HTTP download.
 
+Protocol 2259 ends ResourcePackDataInfo at the pack type and
+ResourcePackChunkData at the length-prefixed data. Check those
+boundaries before replacing an active download, writing bytes or
+sending further requests. Fail malformed transfers as for invalid
+chunk lengths. A five-pack control contained 408 responses with
+no trailing bytes.
+
+The 1.26.70.3 client builds ranges at 0x14112a570 and starts
+requests at 0x14317f648. Exercise the packet handler with a
+conflicting advertised count and verify the actual request keys
+and indexes for a short final chunk.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
 index 001e7eaf96874faa181603bf4b5761b9591be321..6905a4e46794b341c37d3908baf38b0f55e1be72 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
@@ -76,6 +88,30 @@ index 001e7eaf96874faa181603bf4b5761b9591be321..6905a4e46794b341c37d3908baf38b0f
          connection.setRequestProperty("Accept", "*/*");
          connection.setRequestProperty("User-Agent", "libhttpclient/1.0.0.0");
          connection.setRequestProperty("Cache-Control", "no-cache");
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+index 71129009fac6c188851d7571d9bc947cb6b54726..aa90b49c01697b4d9db48131318402c3209dfc23 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+@@ -200,6 +200,9 @@ public final class ResourcePackPackets {
+             final byte[] hash = wrapper.read(BedrockTypes.BYTE_ARRAY); // file hash
+             final boolean premium = wrapper.read(Types.BOOLEAN); // is premium pack
+             final PackType type = PackType.getByValue(wrapper.read(Types.UNSIGNED_BYTE), PackType.Invalid); // pack type
++            if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                throw new IllegalStateException("Trailing data in resource pack description");
++            }
+ 
+             final ResourcePackDownloadTracker.Download download = wrapper.user().get(ResourcePackDownloadTracker.class).add(key, size, chunkSize, hash, premium, type);
+             requestChunks(wrapper, key, download);
+@@ -214,6 +217,9 @@ public final class ResourcePackPackets {
+             final long chunk = wrapper.read(BedrockTypes.UNSIGNED_INT_LE); // chunk id
+             wrapper.read(BedrockTypes.UNSIGNED_LONG_LE); // byte offset
+             final byte[] data = wrapper.read(BedrockTypes.BYTE_ARRAY); // chunk data
++            if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                throw new IllegalStateException("Trailing data in resource pack chunk");
++            }
+ 
+             final ResourcePackDownloadTracker downloadTracker = wrapper.user().get(ResourcePackDownloadTracker.class);
+             final ResourcePackDownloadTracker.Download download = downloadTracker.get(key);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
 index e7e13ad370e528e277bc298bfbed41e088e1391d..9a0917594367aa42f4926cde4eda373ac4e63c54 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
@@ -376,13 +412,99 @@ index 0000000000000000000000000000000000000000..92ce4490a3d337da8220a0cd70317420
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
-index 92ae240c68a19df3a974dbf02395083741b98dc3..37be8edfb15eebcdeacdd5cbcde30d17ffb1f035 100644
+index 92ae240c68a19df3a974dbf02395083741b98dc3..fff9af01508c7558992d0e03927777c373391446 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
-@@ -33,6 +33,21 @@ import static org.junit.jupiter.api.Assertions.*;
+@@ -17,8 +17,17 @@
+  */
+ package net.raphimc.viabedrock.protocol.storage;
+ 
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PackType;
++import net.raphimc.viabedrock.protocol.packet.ResourcePackPackets;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.security.MessageDigest;
+@@ -30,9 +39,89 @@ import java.util.Random;
+ import java.util.UUID;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
  
  class ResourcePackDownloadTrackerTest {
  
++    @Test
++    void trailingPackDataCannotReplaceTheDownloadOrConsumeAnOutstandingChunk() throws Exception {
++        final var protocol = new PackProtocol();
++        final var user = mock(UserConnection.class);
++        final var tracker = new ResourcePackDownloadTracker(8);
++        when(user.get(ResourcePackDownloadTracker.class)).thenReturn(tracker);
++        when(user.get(ResourcePackLoadStateTracker.class)).thenReturn(mock(ResourcePackLoadStateTracker.class));
++        final var original = tracker.add("pack", 4, 2, new byte[32], false, PackType.Resources);
++        assertEquals(0, original.nextChunkRequest());
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING.write(input, "pack");
++            input.writeIntLE(2).writeIntLE(2).writeLongLE(4);
++            BedrockTypes.BYTE_ARRAY.write(input, new byte[32]);
++            input.writeBoolean(false).writeByte(PackType.Resources.getValue()).writeByte(1);
++            final var descriptor = new PacketWrapperImpl(ClientboundBedrockPackets.RESOURCE_PACK_DATA_INFO, input, user);
++            assertThrows(IllegalStateException.class, () -> protocol.receive(descriptor));
++            assertSame(original, tracker.get("pack"));
++
++            input.clear();
++            BedrockTypes.STRING.write(input, "pack");
++            input.writeIntLE(0).writeLongLE(0);
++            BedrockTypes.BYTE_ARRAY.write(input, new byte[]{5, 6});
++            input.writeByte(1);
++            final var chunk = new PacketWrapperImpl(ClientboundBedrockPackets.RESOURCE_PACK_CHUNK_DATA, input, user);
++            assertThrows(IllegalStateException.class, () -> protocol.receive(chunk));
++            assertArrayEquals(new byte[4], original.data());
++            assertFalse(original.acceptDataChunk(0, new byte[]{1, 2}));
++            assertEquals(1, original.nextChunkRequest());
++        } finally {
++            input.release();
++        }
++    }
++
++    @Test
++    void requestsUseTheActualFileRangesEvenWhenTheAdvertisedCountIsWrong() throws Exception {
++        final var protocol = new PackProtocol();
++        final var user = mock(UserConnection.class);
++        when(user.get(ResourcePackDownloadTracker.class)).thenReturn(new ResourcePackDownloadTracker(8));
++        when(user.get(ResourcePackLoadStateTracker.class)).thenReturn(mock(ResourcePackLoadStateTracker.class));
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING.write(input, "pack");
++            input.writeIntLE(3).writeIntLE(99).writeLongLE(4);
++            BedrockTypes.BYTE_ARRAY.write(input, new byte[32]);
++            input.writeBoolean(true).writeByte(PackType.Resources.getValue());
++            final var descriptor = spy(new PacketWrapperImpl(ClientboundBedrockPackets.RESOURCE_PACK_DATA_INFO, input, user));
++            final var first = spy(new PacketWrapperImpl(ServerboundBedrockPackets.RESOURCE_PACK_CHUNK_REQUEST, null, user));
++            final var second = spy(new PacketWrapperImpl(ServerboundBedrockPackets.RESOURCE_PACK_CHUNK_REQUEST, null, user));
++            doNothing().when(first).sendToServer(BedrockProtocol.class);
++            doNothing().when(second).sendToServer(BedrockProtocol.class);
++            doReturn(first, second).when(descriptor).create(ServerboundBedrockPackets.RESOURCE_PACK_CHUNK_REQUEST);
++            protocol.receive(descriptor);
++            verify(first).sendToServer(BedrockProtocol.class);
++            verify(second).sendToServer(BedrockProtocol.class);
++            assertEquals("pack", first.get(BedrockTypes.STRING, 0));
++            assertEquals("pack", second.get(BedrockTypes.STRING, 0));
++            assertEquals(0L, first.get(BedrockTypes.UNSIGNED_INT_LE, 0));
++            assertEquals(1L, second.get(BedrockTypes.UNSIGNED_INT_LE, 0));
++        } finally {
++            input.release();
++        }
++    }
++
 +    @Test
 +    void failedHttpDownloadReleasesOnlyItsOwnBytesForTheProtocolRetry() {
 +        final var tracker = new ResourcePackDownloadTracker(10);
@@ -401,7 +523,7 @@ index 92ae240c68a19df3a974dbf02395083741b98dc3..37be8edfb15eebcdeacdd5cbcde30d17
      @Test
      void largeDownloadsRefillOneRequestPerAcceptedChunkEvenWhenRepliesArriveOutOfOrder() {
          final var tracker = new ResourcePackDownloadTracker();
-@@ -136,6 +151,38 @@ class ResourcePackDownloadTrackerTest {
+@@ -136,6 +225,38 @@ class ResourcePackDownloadTrackerTest {
          assertArrayEquals(new byte[]{1, 2, 3}, download.processDataChunk(0, archive).content().get("payload"));
      }
  
@@ -440,3 +562,18 @@ index 92ae240c68a19df3a974dbf02395083741b98dc3..37be8edfb15eebcdeacdd5cbcde30d17
      private static byte[] archive() throws Exception {
          final InMemoryContent content = new InMemoryContent();
          content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID()
+@@ -148,4 +269,14 @@ class ResourcePackDownloadTrackerTest {
+         return MessageDigest.getInstance("SHA-256").digest(data);
+     }
+ 
++    private static final class PackProtocol extends BedrockProtocol {
++        private PackProtocol() {
++            ResourcePackPackets.register(this);
++        }
++
++        private void receive(final PacketWrapperImpl packet) throws Exception {
++            this.clientboundMappings.mappedPacket(State.PLAY, packet.getId()).handler().handle(packet);
++        }
++    }
++
+ }
