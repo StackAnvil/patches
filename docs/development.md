@@ -10,8 +10,7 @@ Set `STACKANVIL_JAVA_17` and `STACKANVIL_JAVA_25` if the JDKs are not in the sta
 The build reads each JDK's `release` file and stops if a variable names a JDK with another version.
 Without a variable, it also accepts `JAVA_HOME` when that JDK has the required version.
 The add-on also needs the [OreUI shaping library](../native/oreui-shaper/README.md).
-With CMake 3.24 or newer and a C++ compiler installed, the build compiles it for your platform.
-CI and release builds embed the libraries for all six platforms from their workflow.
+The build downloads the pinned native JAR from StackAnvil Maven and verifies all six platform libraries.
 Before the first Gradle build, `bun run build` checks the JDKs and bundled resources of every selected target and lists all missing inputs.
 
 Install the [native Wayland lab dependencies](capture-lab.md#prepare-the-clients) for focus free local tests. Then run:
