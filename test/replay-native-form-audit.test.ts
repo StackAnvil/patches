@@ -16,7 +16,7 @@ test.skipIf(!built)("distinguishes presentations and retains bounded geometry an
   try {
     const jar = await artifact("viaproxy");
     await execute("javac", ["-cp", jar, "-d", directory,
-      join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
+      join(root, "libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
       join(root, "src/replay/fabric/net/pistonmaster/stackanvil/replay/fabric/NativeFormAudit.java"),
       join(root, "test/fixtures/NativeFormAuditSelfTest.java"),
       ...["NativeUiSceneScreen", "BedrockFormController", "BedrockFallbackFormScreen", "DialogScreen", "BedrockNativeContainerScreen"]

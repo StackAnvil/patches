@@ -4,4 +4,4 @@ Attach an emitter to a moving actor. Change its facing mode and compare the resu
 
 ## Local regression coverage
 
-`BedrockParticlePendingTest`, `BedrockParticleRenderTypesTest`
+`BedrockParticlePendingTest` in `libs/bedrock-particles`, `BedrockParticleRenderTypesTest`

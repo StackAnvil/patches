@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { archiveEntries } from "../src/bedrock-assets.ts";
 import { zipEntries } from "../src/zip.ts";
 import { inflateRawSync } from "node:zlib";
-import { assetZip, bundleBedrockAssets, readBedrockArchive } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip, bundleBedrockAssets, readBedrockArchive } from "../libs/bedrock-assets/bun/index.ts";
 
 function archive() {
   const bytes = Buffer.alloc(16 + 2 * 256 + 3);

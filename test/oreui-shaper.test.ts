@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip } from "../libs/bedrock-assets/bun/index.ts";
 import {
   hostOreUiShaperPlatform,
   installOreUiShaper,

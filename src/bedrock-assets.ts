@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Schema } from "effect";
-import { writeArchives } from "../scripts/bundle-bedrock-assets.ts";
+import { writeArchives } from "../libs/bedrock-assets/bun/index.ts";
 import { builtinUiResource } from "./bedrock-ui.ts";
-import { unxzArchive } from "./xz.ts";
+import { unxzArchive } from "../libs/bedrock-assets/bun/xz.ts";
 import { nestedJarLimit, zipEntries } from "./zip.ts";
 
 export const builtinAssetsResource = "assets/viafabricplus-bedrock/builtin";

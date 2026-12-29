@@ -2,7 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { Record, Schema } from "effect";
 import { builtinUiManifest } from "./bedrock-ui.ts";
 import { isRecord } from "./guards.ts";
-import { unxzArchive } from "./xz.ts";
+import { unxzArchive } from "../libs/bedrock-assets/bun/xz.ts";
 import { zipEntries } from "./zip.ts";
 
 export const builtinOreUiResource = "assets/viafabricplus-bedrock/builtin_oreui.zip.xz";

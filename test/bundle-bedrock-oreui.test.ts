@@ -5,11 +5,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { planBedrockOreUi } from "../scripts/bundle-bedrock-oreui.ts";
 import { applyBedrockUi } from "../scripts/bundle-bedrock-ui.ts";
-import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip } from "../libs/bedrock-assets/bun/index.ts";
 import { builtinUiManifest } from "../src/bedrock-ui.ts";
 import { builtinOreUiResource, verifyBuiltinOreUi, verifyBuiltinOreUiContents, verifyEmbeddedBuiltinOreUi } from "../src/bedrock-oreui.ts";
 import { archiveEntries } from "../src/bedrock-assets.ts";
-import { xzArchive } from "../src/xz.ts";
+import { xzArchive } from "../libs/bedrock-assets/bun/xz.ts";
 
 const temporary: string[] = [];
 afterEach(async () => { for (const path of temporary.splice(0)) await rm(path, { recursive: true, force: true }); });
