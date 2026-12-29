@@ -214,8 +214,8 @@ public final class BedrockSocialService {
                     final JsonObject profile = element.getAsJsonObject();
                     String displayName = "";
                     String gamertag = "";
-                    String picture = "";
-                    String appPicture = "";
+                    String picture = null;
+                    String appPicture = null;
                     for (final JsonElement settingElement : profile.getAsJsonArray("settings")) {
                         final JsonObject setting = settingElement.getAsJsonObject();
                         if ("GameDisplayName".equals(string(setting, "id"))) {
@@ -228,7 +228,12 @@ public final class BedrockSocialService {
                             appPicture = string(setting, "value");
                         }
                     }
-                    account.remember(string(profile, "id"), picture.isBlank() ? appPicture : picture);
+                    if (appPicture != null && (picture == null || picture.isBlank())) {
+                        picture = appPicture;
+                    }
+                    if (picture != null) {
+                        account.remember(string(profile, "id"), picture);
+                    }
                     final String name = displayName.isBlank() ? gamertag : displayName;
                     if (!name.isBlank()) {
                         account.rememberName(string(profile, "id"), gamertag.isBlank() ? name : gamertag);
@@ -296,7 +301,10 @@ public final class BedrockSocialService {
             if (xuid.isBlank()) {
                 continue;
             }
-            account.remember(xuid, string(user, "displayPicRaw"));
+            // Presence-only entries omit the picture. An explicit empty value removes it.
+            if (user.has("displayPicRaw")) {
+                account.remember(xuid, string(user, "displayPicRaw"));
+            }
             final String gamertag = string(user, "uniqueModernGamertag").isBlank()
                 ? string(user, "gamertag") : string(user, "uniqueModernGamertag");
             account.rememberName(xuid, gamertag);

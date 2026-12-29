@@ -31,6 +31,22 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SocialProfilesTest {
     @Test
+    void partialPresencePreservesPicturesUntilExplicitRemoval() throws IOException {
+        final var pictures = new HashMap<String, String>();
+        final var account = new SocialAccount() {
+            public String authorization() { throw new AssertionError("Unexpected network request"); }
+            public void remember(String id, String picture) { pictures.put(id, picture); }
+        };
+        final var data = JsonParser.parseString("""
+                {"people":[{"xuid":"42","displayPicRaw":"first"},{"xuid":"42","presenceState":"Online"},
+                  {"xuid":"43","displayPicRaw":"old"},{"xuid":"43","displayPicRaw":""}]}
+                """).getAsJsonObject();
+        BedrockSocialService.parsePeople(account, data);
+        assertEquals("first", pictures.get("42"));
+        assertEquals("", pictures.get("43"));
+    }
+
+    @Test
     void presenceAndProfileCacheUseTheModernNameAndIgnoreMissingIds() throws IOException {
         final var names = new HashMap<String, String>();
         final var account = new SocialAccount() {
