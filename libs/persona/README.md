@@ -2,6 +2,8 @@
 
 Convert a Bedrock Character Creator preview from binary glTF (GLB) to a texture atlas, geometry JSON and a resource patch. Assemble equipped pieces and animated layers without Minecraft or ViaBedrock.
 
+Parse account slots and prepare copy, selection and deletion requests with `CharacterProfiles`. Use `AppearanceFiles` to save PNGs. The host authenticates the account and submits changes.
+
 Use JDK 25 and add Persona to your Gradle build.
 
 ```kotlin
@@ -11,7 +13,7 @@ repositories {
         content { includeModule("net.pistonmaster.stackanvil", "persona") }
     }
 }
-dependencies { implementation("net.pistonmaster.stackanvil:persona:0.1.0") }
+dependencies { implementation("net.pistonmaster.stackanvil:persona:0.2.0") }
 ```
 
 ```java

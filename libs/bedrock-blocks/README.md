@@ -2,6 +2,8 @@
 
 Compute custom block bounds, position-based offsets, material shading and face lighting.
 
+Use `BlockPrimaryGeometry.forState` to look up native shapes by identifier and properties. `FaceCoverage.covers` checks whether neighboring rectangles hide a face.
+
 ## Gradle setup
 
 Use Java 25. Add these entries to `build.gradle.kts`.
@@ -15,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-blocks:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-blocks:0.2.0")
 }
 ```
 

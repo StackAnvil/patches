@@ -2,6 +2,8 @@
 
 Advance Bedrock emitters and compute particle transforms without a renderer.
 
+Use `ParticleCurves` for interpolation, `ParticleShapes` for sampling, `ParticleTimeline` for lifetime events and `ParticleCollision` for swept collisions. The host supplies expression inputs and candidate boxes.
+
 ## Gradle setup
 
 Use Java 25. Add these entries to `build.gradle.kts`.
@@ -15,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-particles:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-particles:0.2.0")
 }
 ```
 

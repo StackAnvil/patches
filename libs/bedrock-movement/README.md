@@ -2,6 +2,8 @@
 
 Calculate flight, gliding, swimming, friction, fluid currents and collision responses.
 
+Use `BoatPhysics` for paddle forces, `RidingPhysics` for jumping and steering, and `VehicleSession` to reject stale epochs and duplicate frames.
+
 ## Gradle setup
 
 Use Java 25. Add these entries to `build.gradle.kts`.
@@ -15,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-movement:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-movement:0.2.0")
 }
 ```
 

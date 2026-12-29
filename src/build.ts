@@ -246,6 +246,11 @@ export const sharedBedrockLibraries = [
   "bedrock-environment",
   "bedrock-blocks",
   "bedrock-inventory",
+  "bedrock-lighting",
+  "bedrock-fonts",
+  "bedrock-hud",
+  "bedrock-crafting",
+  "json-ui",
 ];
 
 function libraryArguments(repository: string, id: string): string[] {
@@ -256,10 +261,10 @@ function libraryArguments(repository: string, id: string): string[] {
           "bedrock-assets",
           "bedrock-realms",
           "bedrock-social",
+          "bedrock-party",
           "bedrock-emotes",
           "bedrock-marketplace",
           "bedrock-particles",
-          "json-ui",
           "persona",
           "bedrock-audio",
           "oreui",

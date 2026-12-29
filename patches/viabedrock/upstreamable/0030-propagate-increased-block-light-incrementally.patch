@@ -14,16 +14,15 @@ boundary.
 Co-authored-by: Miles Tech Studios <291174896+milesalexg-tech@users.noreply.github.com>
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java b/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java
-index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..cdfd99662304cb3b6260604393a91b8888c17388 100644
+index 5fd0de53165c6335251cbe032355179951de88b2..bf9c77154a86ae3ac7006f3a76df5de46d90f41a 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java
-@@ -18,13 +18,15 @@
- package net.raphimc.viabedrock.api.chunk.light;
+@@ -21,12 +21,14 @@ import net.pistonmaster.stackanvil.lighting.RegionLighting;
  
- import java.util.Arrays;
+ import net.pistonmaster.stackanvil.lighting.ChunkLight;
+ 
 +import java.util.BitSet;
-+import java.util.concurrent.ArrayBlockingQueue;
- 
++
  /**
   * Computes Minecraft style sky and block light for a chunk using the block data of the chunk and
   * its eight neighbors. The propagation algorithm is a breadth first flood fill, based on the light
@@ -34,341 +33,31 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..cdfd99662304cb3b6260604393a91b88
   * {@code max(1, opacity)} of that block. Sky light of level 15 travels downwards without losing
   * level as long as it does not enter a light filtering block. Blocks with an opacity of 15 or
   * above fully block light.
-@@ -39,6 +41,10 @@ public final class LightEngine {
-     private static final int[][] DIRECTIONS = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
-     private static final int DOWN = 2; // Index of the {0, -1, 0} direction in DIRECTIONS
- 
-+    // Two light workers and the connection thread can compute independent regions at once.
-+    // Bound retention to three ordinary Overworld regions, even with many proxy connections.
-+    private static final ArrayBlockingQueue<RegionBuffers> BUFFERS = new ArrayBlockingQueue<>(3);
-+
-     private LightEngine() {
+@@ -41,4 +43,27 @@ public final class LightEngine {
+         return RegionLighting.computeRegionLight(regionStates, sectionCount, skyLight, emissionTable, opacityTable);
      }
  
-@@ -51,6 +57,7 @@ public final class LightEngine {
-      *                      {@code chunkIndex = (chunkZOffset + 1) * 3 + (chunkXOffset + 1)} and
-      *                      {@code blockIndex = y * 256 | z * 16 | x}. Chunks and sections that have
-      *                      not been loaded are {@code null} and are treated as fully opaque.
-+     *                      Uniform sections may contain only their one block state.
-      * @param sectionCount  The amount of chunk sections of a chunk column
-      * @param skyLight      Whether the dimension has sky light
-      * @param emissionTable Light emission (0-15) per java block state id
-@@ -58,6 +65,143 @@ public final class LightEngine {
-      * @return The light data of all loaded chunks of the region; {@code null} for unloaded chunks
-      */
-     public static ChunkLight[] computeRegionLight(final int[][][] regionStates, final int sectionCount, final boolean skyLight, final byte[] emissionTable, final byte[] opacityTable) {
-+        return computeRegionLight(regionStates, null, sectionCount, skyLight, emissionTable, opacityTable);
-+    }
-+
-+    /** Computes only the center chunk's output without packing the eight neighboring chunks. */
 +    public static ChunkLight computeCenterLight(final int[][][] regionStates, final int sectionCount, final boolean skyLight, final byte[] emissionTable, final byte[] opacityTable) {
-+        return computeCenterLight(regionStates, null, sectionCount, skyLight, emissionTable, opacityTable);
++        return RegionLighting.computeCenterLight(regionStates, sectionCount, skyLight, emissionTable, opacityTable);
 +    }
 +
-+    /** Computes light with position-specific water in Bedrock's secondary block layer. */
 +    public static ChunkLight[] computeRegionLight(final int[][][] regionStates, final BitSet[][] secondaryWater,
 +                                                  final int sectionCount, final boolean skyLight,
 +                                                  final byte[] emissionTable, final byte[] opacityTable) {
-+        return computeRegionLight(regionStates, secondaryWater, sectionCount, skyLight, emissionTable, opacityTable, false);
++        return RegionLighting.computeRegionLight(regionStates, secondaryWater, sectionCount, skyLight, emissionTable, opacityTable);
 +    }
 +
-+    /** Computes only the center output with the same secondary-layer filtering. */
 +    public static ChunkLight computeCenterLight(final int[][][] regionStates, final BitSet[][] secondaryWater,
 +                                                final int sectionCount, final boolean skyLight,
 +                                                final byte[] emissionTable, final byte[] opacityTable) {
-+        return computeRegionLight(regionStates, secondaryWater, sectionCount, skyLight, emissionTable, opacityTable, true)[4];
++        return RegionLighting.computeCenterLight(regionStates, secondaryWater, sectionCount, skyLight, emissionTable, opacityTable);
 +    }
 +
-+    /**
-+     * Adds the light contributed by a newly brighter block in the center chunk. The cached light
-+     * must represent the region before this one emission increase; opacity must be unchanged.
-+     * Other edits, including removing a light source, require a full recomputation. Secondary
-+     * water raises zero opacity to one, which is already the minimum loss for block light.
-+     */
 +    public static ChunkLight[] brightenBlockLight(final int[][][] regionStates, final int sectionCount,
 +                                                   final int sourceX, final int sourceY, final int sourceZ,
 +                                                   final int emission, final byte[] opacityTable,
 +                                                   final ChunkLight[] previousLights) {
-+        if (regionStates.length != 9 || previousLights.length != 9) {
-+            throw new IllegalArgumentException("Region and light cache must contain exactly 9 chunks");
-+        }
-+        final int height = sectionCount << 4;
-+        if (height > MAX_HEIGHT || sourceX < 0 || sourceX >= 16 || sourceY < 0 || sourceY >= height
-+            || sourceZ < 0 || sourceZ >= 16 || emission < 1 || emission > 15) {
-+            throw new IllegalArgumentException("Invalid light source");
-+        }
-+
-+        // Every step loses at least one level, so only a 29-block-high window can be affected.
-+        final int minY = Math.max(0, sourceY - emission + 1);
-+        final int maxY = Math.min(height - 1, sourceY + emission - 1);
-+        final byte[] addedLight = new byte[(maxY - minY + 1) * REGION_SIZE_SQUARED];
-+        final int x = sourceX + 16;
-+        final int z = sourceZ + 16;
-+        addedLight[((sourceY - minY) * REGION_SIZE + z) * REGION_SIZE + x] = (byte) emission;
-+        final IntQueue queue = new IntQueue();
-+        queue.enqueue(pack(x, sourceY, z));
-+        while (!queue.isEmpty()) {
-+            final int packed = queue.dequeueInt();
-+            final int currentX = packed & 0x3F;
-+            final int currentZ = (packed >>> 6) & 0x3F;
-+            final int currentY = packed >>> 12;
-+            final int level = addedLight[((currentY - minY) * REGION_SIZE + currentZ) * REGION_SIZE + currentX] & 0xFF;
-+            if (level <= 1) {
-+                continue;
-+            }
-+            for (final int[] direction : DIRECTIONS) {
-+                final int nextX = currentX + direction[0];
-+                final int nextY = currentY + direction[1];
-+                final int nextZ = currentZ + direction[2];
-+                if (nextX < 0 || nextX >= REGION_SIZE || nextY < minY || nextY > maxY
-+                    || nextZ < 0 || nextZ >= REGION_SIZE) {
-+                    continue;
-+                }
-+                final int opacity = blockOpacity(regionStates, nextX, nextY, nextZ, opacityTable);
-+                if (opacity >= 15) {
-+                    continue;
-+                }
-+                final int nextLevel = level - Math.max(1, opacity);
-+                final int nextIndex = ((nextY - minY) * REGION_SIZE + nextZ) * REGION_SIZE + nextX;
-+                if (nextLevel > (addedLight[nextIndex] & 0xFF)) {
-+                    addedLight[nextIndex] = (byte) nextLevel;
-+                    if (nextLevel > 1) {
-+                        queue.enqueue(pack(nextX, nextY, nextZ));
-+                    }
-+                }
-+            }
-+        }
-+
-+        final ChunkLight[] result = previousLights.clone();
-+        final boolean[][] copiedSections = new boolean[9][];
-+        for (int y = minY; y <= maxY; y++) {
-+            for (int regionZ = 0; regionZ < REGION_SIZE; regionZ++) {
-+                for (int regionX = 0; regionX < REGION_SIZE; regionX++) {
-+                    final int level = addedLight[((y - minY) * REGION_SIZE + regionZ) * REGION_SIZE + regionX] & 0xFF;
-+                    if (level == 0) {
-+                        continue;
-+                    }
-+                    final int chunkIndex = (regionZ >> 4) * 3 + (regionX >> 4);
-+                    final ChunkLight previous = previousLights[chunkIndex];
-+                    if (previous == null) {
-+                        continue;
-+                    }
-+                    final int lightSection = (y >> 4) + 1;
-+                    final int localX = regionX & 15;
-+                    final int localZ = regionZ & 15;
-+                    final int byteIndex = ((y & 15) << 7) | (localZ << 3) | (localX >> 1);
-+                    final int shift = (localX & 1) << 2;
-+                    byte[] section = result[chunkIndex].blockLight(lightSection);
-+                    if (section != null && ((section[byteIndex] >>> shift) & 15) >= level) {
-+                        continue;
-+                    }
-+                    if (result[chunkIndex] == previous) {
-+                        final ChunkLight copy = new ChunkLight(sectionCount, false);
-+                        for (int i = 0; i < previous.skyLightLength(); i++) {
-+                            copy.setSkyLight(i, previous.skyLight(i));
-+                            copy.setBlockLight(i, previous.blockLight(i));
-+                        }
-+                        result[chunkIndex] = copy;
-+                        copiedSections[chunkIndex] = new boolean[sectionCount + 2];
-+                    }
-+                    if (!copiedSections[chunkIndex][lightSection]) {
-+                        section = section == null ? new byte[LIGHT_LENGTH] : section.clone();
-+                        result[chunkIndex].setBlockLight(lightSection, section);
-+                        copiedSections[chunkIndex][lightSection] = true;
-+                    }
-+                    section[byteIndex] = (byte) ((section[byteIndex] & ~(15 << shift)) | (level << shift));
-+                }
-+            }
-+        }
-+        return result;
-+    }
-+
-+    private static int blockOpacity(final int[][][] regionStates, final int x, final int y, final int z, final byte[] opacityTable) {
-+        final int[][] chunk = regionStates[(z >> 4) * 3 + (x >> 4)];
-+        if (chunk == null || chunk[y >> 4] == null) {
-+            return 15;
-+        }
-+        final int[] section = chunk[y >> 4];
-+        final int state = section[section.length == 1 ? 0 : ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)];
-+        return opacityTable[state] & 0xFF;
-+    }
-+
-+    private static ChunkLight[] computeRegionLight(final int[][][] regionStates, final BitSet[][] secondaryWater, final int sectionCount, final boolean skyLight, final byte[] emissionTable, final byte[] opacityTable, final boolean centerOnly) {
-         if (regionStates.length != 9) {
-             throw new IllegalArgumentException("Region must contain exactly 9 chunks");
-         }
-@@ -67,13 +211,16 @@ public final class LightEngine {
- 
-         final int height = sectionCount << 4;
-         // Block index scheme: (y * REGION_SIZE + z) * REGION_SIZE + x
--        final byte[] opacity = new byte[REGION_SIZE * REGION_SIZE * height];
--        final byte[] emission = new byte[opacity.length];
-+        final RegionBuffers buffers = RegionBuffers.acquire(REGION_SIZE_SQUARED * height, skyLight);
-+        final byte[] opacity = buffers.opacity;
-+        final byte[] blockLightData = buffers.block;
-         Arrays.fill(opacity, (byte) 15); // Unloaded chunks are treated as fully opaque
--        fillRegion(regionStates, opacity, emission, emissionTable, opacityTable, height);
-+        fillRegion(regionStates, opacity, blockLightData, emissionTable, opacityTable, height);
-+        if (secondaryWater != null) {
-+            applySecondaryWater(opacity, secondaryWater);
-+        }
- 
--        final byte[] skyLightData = skyLight ? new byte[opacity.length] : null;
--        final byte[] blockLightData = new byte[opacity.length];
-+        final byte[] skyLightData = buffers.sky;
- 
-         final IntQueue queue = new IntQueue();
-         if (skyLightData != null) {
-@@ -83,12 +230,12 @@ public final class LightEngine {
-             propagate(skyLightData, opacity, queue, height, true);
-             queue.clear();
-         }
--        seedBlockLight(blockLightData, emission, queue, height);
-+        enqueueBlockLightSources(blockLightData, queue);
-         propagate(blockLightData, opacity, queue, height, false);
- 
-         final ChunkLight[] results = new ChunkLight[9];
-         for (int chunkIndex = 0; chunkIndex < 9; chunkIndex++) {
--            if (regionStates[chunkIndex] == null) {
-+            if (regionStates[chunkIndex] == null || centerOnly && chunkIndex != 4) {
-                 continue;
-             }
- 
-@@ -102,9 +249,34 @@ public final class LightEngine {
-                 light.setBlockLight(sectionIndex + 1, extractSection(blockLightData, baseX, baseZ, sectionIndex, height));
-             }
-         }
-+        buffers.release();
-         return results;
-     }
- 
-+    private static void applySecondaryWater(final byte[] opacity, final BitSet[][] secondaryWater) {
-+        for (int chunkIndex = 0; chunkIndex < 9; chunkIndex++) {
-+            final BitSet[] sections = secondaryWater[chunkIndex];
-+            if (sections == null) {
-+                continue;
-+            }
-+            final int baseX = (chunkIndex % 3) << 4;
-+            final int baseZ = (chunkIndex / 3) << 4;
-+            for (int sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
-+                final BitSet water = sections[sectionIndex];
-+                if (water == null) {
-+                    continue;
-+                }
-+                for (int block = water.nextSetBit(0); block >= 0; block = water.nextSetBit(block + 1)) {
-+                    final int y = (sectionIndex << 4) + (block >> 8);
-+                    final int z = baseZ + ((block >> 4) & 15);
-+                    final int x = baseX + (block & 15);
-+                    final int index = (y * REGION_SIZE + z) * REGION_SIZE + x;
-+                    opacity[index] = (byte) Math.max(opacity[index] & 0xFF, 1);
-+                }
-+            }
-+        }
-+    }
-+
-     /**
-      * Fills the opacity and emission arrays of the 3x3 chunk region from the java block states.
-      */
-@@ -230,14 +402,13 @@ public final class LightEngine {
-         }
-     }
- 
--    private static void seedBlockLight(final byte[] blockLight, final byte[] emission, final IntQueue queue, final int height) {
--        for (int index = 0; index < emission.length; index++) {
--            final int level = emission[index] & 0xFF;
-+    private static void enqueueBlockLightSources(final byte[] blockLight, final IntQueue queue) {
-+        for (int index = 0; index < blockLight.length; index++) {
-+            final int level = blockLight[index] & 0xFF;
-             if (level == 0) {
-                 continue;
-             }
- 
--            blockLight[index] = (byte) level;
-             if (level > 1) {
-                 final int y = index / REGION_SIZE_SQUARED;
-                 final int remainder = index % REGION_SIZE_SQUARED;
-@@ -323,38 +494,34 @@ public final class LightEngine {
-      * returned for fully lit sections.
-      */
-     private static byte[] extractSection(final byte[] light, final int baseX, final int baseZ, final int sectionIndex, final int height) {
--        final byte[] data = new byte[LIGHT_LENGTH];
--        boolean allZero = true;
--        boolean allFifteen = true;
-+        final int firstLevel = light[(sectionIndex << 4) * REGION_SIZE_SQUARED + baseZ * REGION_SIZE + baseX] & 0xFF;
-+        boolean uniform = firstLevel == 0 || firstLevel == 15;
-+        for (int y = 0; y < 16 && uniform; y++) {
-+            final int layerBase = ((sectionIndex << 4) + y) * REGION_SIZE_SQUARED;
-+            for (int z = 0; z < 16 && uniform; z++) {
-+                final int rowBase = layerBase + (baseZ + z) * REGION_SIZE + baseX;
-+                for (int x = 0; x < 16; x++) {
-+                    if ((light[rowBase + x] & 0xFF) != firstLevel) {
-+                        uniform = false;
-+                        break;
-+                    }
-+                }
-+            }
-+        }
-+        if (uniform) {
-+            return firstLevel == 0 ? null : ChunkLight.FULL;
-+        }
- 
-+        final byte[] data = new byte[LIGHT_LENGTH];
-         for (int y = 0; y < 16; y++) {
-             final int layerBase = ((sectionIndex << 4) + y) * REGION_SIZE_SQUARED;
-             for (int z = 0; z < 16; z++) {
-                 int index = layerBase + (baseZ + z) * REGION_SIZE + baseX;
--                for (int x = 0; x < 16; x++, index++) {
--                    final int level = light[index] & 0xFF;
--                    final int byteIndex = (y << 7) | (z << 3) | (x >> 1);
--                    if ((x & 1) == 0) {
--                        data[byteIndex] |= (byte) level;
--                    } else {
--                        data[byteIndex] |= (byte) (level << 4);
--                    }
--                    if (level != 0) {
--                        allZero = false;
--                    }
--                    if (level != 15) {
--                        allFifteen = false;
--                    }
-+                for (int x = 0; x < 16; x += 2, index += 2) {
-+                    data[(y << 7) | (z << 3) | (x >> 1)] = (byte) (light[index] | light[index + 1] << 4);
-                 }
-             }
-         }
--
--        if (allZero) {
--            return null;
--        }
--        if (allFifteen) {
--            return ChunkLight.FULL;
--        }
-         return data;
-     }
- 
-@@ -400,4 +567,25 @@ public final class LightEngine {
- 
-     }
- 
-+    private record RegionBuffers(byte[] opacity, byte[] block, byte[] sky) {
-+
-+        private static RegionBuffers acquire(final int size, final boolean skyLight) {
-+            final RegionBuffers buffers = BUFFERS.poll();
-+            if (buffers != null && buffers.opacity.length == size && (buffers.sky != null) == skyLight) {
-+                Arrays.fill(buffers.block, (byte) 0);
-+                if (skyLight) {
-+                    Arrays.fill(buffers.sky, (byte) 0);
-+                }
-+                return buffers;
-+            }
-+            return new RegionBuffers(new byte[size], new byte[size], skyLight ? new byte[size] : null);
-+        }
-+
-+        private void release() {
-+            if (this.opacity.length <= REGION_SIZE_SQUARED * 384) {
-+                BUFFERS.offer(this);
-+            }
-+        }
++        return RegionLighting.brightenBlockLight(regionStates, sectionCount, sourceX, sourceY, sourceZ, emission, opacityTable, previousLights);
 +    }
 +
  }
@@ -584,7 +273,7 @@ index 57c1687c5586e389a8c16a3e8c42c6e18b421b4d..c735d4d18b061a79917d73c6b93dac52
 +
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index 2f3c129936e514a82040d0a45897fab968902943..94cb3434946d1b8b76b8136d55bc1981560d77df 100644
+index e5aef7de1d0c9f6709c0c829a171a5799d957e0e..b6a8c7745490e7d25e1d3c6535abc0063e51b81f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 @@ -68,12 +68,17 @@ import net.raphimc.viabedrock.api.model.NativeBlockIdentifiers;
@@ -1111,244 +800,9 @@ index 2f3c129936e514a82040d0a45897fab968902943..94cb3434946d1b8b76b8136d55bc1981
      private record SubChunkPosition(int chunkX, int subChunkY, int chunkZ) {
      }
  
-diff --git a/src/test/java/net/raphimc/viabedrock/api/chunk/light/LightEngineTest.java b/src/test/java/net/raphimc/viabedrock/api/chunk/light/LightEngineTest.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..159f19c3855423bc2c4f5731616e599407b72a22
---- /dev/null
-+++ b/src/test/java/net/raphimc/viabedrock/api/chunk/light/LightEngineTest.java
-@@ -0,0 +1,229 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.chunk.light;
-+
-+import com.sun.management.ThreadMXBean;
-+import org.junit.jupiter.api.Test;
-+
-+import java.util.Arrays;
-+import java.lang.management.ManagementFactory;
-+import java.util.BitSet;
-+import java.util.Random;
-+
-+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-+import static org.junit.jupiter.api.Assertions.assertEquals;
-+import static org.junit.jupiter.api.Assertions.assertSame;
-+import static org.junit.jupiter.api.Assertions.assertNull;
-+import static org.junit.jupiter.api.Assertions.assertTrue;
-+import static org.junit.jupiter.api.Assumptions.assumeTrue;
-+
-+class LightEngineTest {
-+
-+    @Test
-+    void fullHeightAirRegionsReuseWorkingBuffersAndUniformOutputs() {
-+        final var threadBean = ManagementFactory.getThreadMXBean();
-+        assumeTrue(threadBean instanceof ThreadMXBean);
-+        final var allocations = (ThreadMXBean) threadBean;
-+        assumeTrue(allocations.isThreadAllocatedMemorySupported());
-+        allocations.setThreadAllocatedMemoryEnabled(true);
-+        final int[][][] region = new int[9][24][];
-+        for (final int[][] chunk : region) {
-+            for (int section = 0; section < chunk.length; section++) {
-+                chunk[section] = new int[]{0};
-+            }
-+        }
-+        final byte[] emission = {0};
-+        final byte[] opacity = {0};
-+        final long thread = Thread.currentThread().threadId();
-+        for (int run = 0; run < 8; run++) {
-+            final long before = allocations.getThreadAllocatedBytes(thread);
-+            final ChunkLight light = LightEngine.computeCenterLight(region, 24, true, emission, opacity);
-+            final long allocated = allocations.getThreadAllocatedBytes(thread) - before;
-+            final long budget = run == 0 ? 3L * 48 * 48 * 384 + 256_000 : 256_000;
-+            assertTrue(allocated <= budget, () -> "Allocated " + allocated + " bytes");
-+            for (int section = 0; section < light.skyLightLength(); section++) {
-+                assertSame(ChunkLight.FULL, light.skyLight(section));
-+                assertNull(light.blockLight(section));
-+            }
-+        }
-+    }
-+
-+    @Test
-+    void darkRegionsDoNotInheritSkyOrEmittedLightFromPreviousCalculations() {
-+        final int[][][] region = new int[9][1][];
-+        final byte[] emission = {0, 15, 0};
-+        final byte[] opacity = {0, 0, 15};
-+        for (int pass = 0; pass < 4; pass++) {
-+            region[4][0] = new int[]{1};
-+            final ChunkLight bright = LightEngine.computeCenterLight(region, 1, true, emission, opacity);
-+            region[4][0] = new int[]{2};
-+            final ChunkLight dark = LightEngine.computeCenterLight(region, 1, true, emission, opacity);
-+            assertNull(dark.skyLight(1));
-+            assertNull(dark.blockLight(1));
-+            assertSame(ChunkLight.FULL, bright.skyLight(1));
-+            assertSame(ChunkLight.FULL, bright.blockLight(1));
-+        }
-+    }
-+
-+    @Test
-+    void compactUniformSectionsPreserveFullAndIncrementalLightAcrossBorders() {
-+        final byte[] emission = {0, 0, 14, 0};
-+        final byte[] opacity = {0, 15, 0, 2};
-+        final int[][][] expanded = new int[9][2][4096];
-+        final int[][][] compact = new int[9][2][];
-+        for (int chunk = 0; chunk < 9; chunk++) {
-+            final int state = chunk == 0 ? 1 : chunk == 1 ? 3 : 0;
-+            for (int section = 0; section < 2; section++) {
-+                Arrays.fill(expanded[chunk][section], state);
-+                compact[chunk][section] = new int[]{state};
-+            }
-+        }
-+        for (final boolean skyLight : new boolean[]{false, true}) {
-+            final ChunkLight[] expected = LightEngine.computeRegionLight(expanded, 2, skyLight, emission, opacity);
-+            final ChunkLight[] actual = LightEngine.computeRegionLight(compact, 2, skyLight, emission, opacity);
-+            assertLightEquals(expected, actual);
-+            expanded[4][0][(8 << 8) | (8 << 4) | 15] = 2;
-+            compact[4][0] = expanded[4][0].clone();
-+            final ChunkLight[] brightened = LightEngine.brightenBlockLight(compact, 2, 15, 8, 8, 14, opacity, actual);
-+            assertLightEquals(LightEngine.computeRegionLight(expanded, 2, skyLight, emission, opacity), brightened);
-+            assertEquals(13, nibble(brightened[5].blockLight(1), 0, 8, 8));
-+            expanded[4][0][(8 << 8) | (8 << 4) | 15] = 0;
-+            compact[4][0] = new int[]{0};
-+        }
-+    }
-+
-+    private static void assertLightEquals(final ChunkLight[] expected, final ChunkLight[] actual) {
-+        for (int chunk = 0; chunk < 9; chunk++) {
-+            for (int section = 0; section < expected[chunk].skyLightLength(); section++) {
-+                assertArrayEquals(expected[chunk].skyLight(section), actual[chunk].skyLight(section));
-+                assertArrayEquals(expected[chunk].blockLight(section), actual[chunk].blockLight(section));
-+            }
-+        }
-+    }
-+
-+    @Test
-+    void centerOnlyOutputMatchesFullRegionAcrossChunkBorders() {
-+        final int[][][] region = new int[9][][];
-+        for (int i = 0; i < region.length; i++) {
-+            region[i] = new int[][]{new int[4096], new int[4096]};
-+        }
-+        final int[] centerLower = region[4][0];
-+        final int[] eastLower = region[5][0];
-+        final int[] northUpper = region[1][1];
-+        centerLower[(8 << 8) | (8 << 4) | 8] = 1; // opaque obstacle
-+        eastLower[(8 << 8) | (8 << 4)] = 2; // emitted light crossing into center
-+        Arrays.fill(northUpper, 3); // partially filtering sky above a neighboring chunk
-+
-+        final byte[] emission = {0, 0, 14, 0};
-+        final byte[] opacity = {0, 15, 0, 2};
-+        for (boolean skyLight : new boolean[]{false, true}) {
-+            final ChunkLight expected = LightEngine.computeRegionLight(region, 2, skyLight, emission, opacity)[4];
-+            final ChunkLight actual = LightEngine.computeCenterLight(region, 2, skyLight, emission, opacity);
-+            for (int section = 0; section < expected.skyLightLength(); section++) {
-+                assertArrayEquals(expected.skyLight(section), actual.skyLight(section));
-+                assertArrayEquals(expected.blockLight(section), actual.blockLight(section));
-+            }
-+        }
-+    }
-+
-+    @Test
-+    void secondaryWaterCombinesWithPrimaryFilteringAndDoesNotMutateStates() {
-+        final byte[] emission = {0, 0, 0, 0};
-+        final byte[] opacity = {0, 15, 8, 15};
-+        for (int primary = 0; primary < opacity.length; primary++) {
-+            final int[][][] region = new int[9][2][4096];
-+            for (final int[][] chunk : region) {
-+                for (final int[] section : chunk) {
-+                    Arrays.fill(section, 1);
-+                }
-+            }
-+            for (int y = 1; y < 32; y++) {
-+                region[4][y >> 4][((y & 15) << 8) | (8 << 4) | 8] = 0;
-+                region[4][y >> 4][((y & 15) << 8) | (11 << 4) | 8] = 0;
-+            }
-+            final int wetIndex = (4 << 8) | (8 << 4) | 8;
-+            final int dryIndex = (4 << 8) | (11 << 4) | 8;
-+            region[4][1][wetIndex] = primary;
-+            region[4][1][dryIndex] = primary;
-+            final BitSet[][] water = new BitSet[9][];
-+            water[4] = new BitSet[]{null, new BitSet(4096)};
-+            water[4][1].set(wetIndex);
-+            final ChunkLight wet = LightEngine.computeCenterLight(region, water, 2, true, emission, opacity);
-+            final ChunkLight dry = LightEngine.computeCenterLight(region, 2, true, emission, opacity);
-+            assertEquals(Math.max(0, 15 - Math.max(opacity[primary], 1)), nibble(wet.skyLight(2), 8, 4, 8));
-+            assertEquals(Math.max(0, 15 - opacity[primary]), nibble(wet.skyLight(2), 8, 4, 11));
-+            assertEquals(primary, region[4][1][wetIndex]);
-+            assertEquals(1, water[4][1].cardinality());
-+            final ChunkLight restored = LightEngine.computeCenterLight(region, new BitSet[9][], 2, true, emission, opacity);
-+            for (int section = 0; section < dry.skyLightLength(); section++) {
-+                assertArrayEquals(dry.skyLight(section), restored.skyLight(section));
-+                assertArrayEquals(dry.blockLight(section), wet.blockLight(section));
-+            }
-+        }
-+    }
-+
-+    private static int nibble(final byte[] data, final int x, final int y, final int z) {
-+        return data == null ? 0 : (data[(y << 7) | (z << 3) | (x >> 1)] >>> ((x & 1) << 2)) & 15;
-+    }
-+
-+    @Test
-+    void incrementalEmissionIncreaseMatchesFullRecomputation() {
-+        final byte[] emission = {0, 0, 5, 13, 0};
-+        final byte[] opacity = {0, 15, 0, 0, 2};
-+        final Random random = new Random(0x51A7E);
-+        for (int scenario = 0; scenario < 24; scenario++) {
-+            final int[][][] region = new int[9][][];
-+            for (int chunk = 0; chunk < region.length; chunk++) {
-+                region[chunk] = new int[][]{new int[4096], new int[4096]};
-+                for (int section = 0; section < 2; section++) {
-+                    final int[] states = region[chunk][section];
-+                    for (int i = 0; i < 96; i++) {
-+                        states[random.nextInt(states.length)] = random.nextBoolean() ? 1 : 4;
-+                    }
-+                    states[random.nextInt(states.length)] = 2;
-+                }
-+            }
-+
-+            final int sourceX = scenario % 2 == 0 ? 0 : 15;
-+            final int sourceZ = scenario % 4 < 2 ? 0 : 15;
-+            final int sourceY = scenario % 3 == 0 ? 0 : scenario % 3 == 1 ? 15 : 31;
-+            final int sourceIndex = ((sourceY & 15) << 8) | (sourceZ << 4) | sourceX;
-+            final int previousSourceState = scenario % 2 == 0 ? 0 : 2;
-+            region[4][sourceY >> 4][sourceIndex] = previousSourceState;
-+
-+            for (boolean skyLight : new boolean[]{false, true}) {
-+                final ChunkLight[] before = LightEngine.computeRegionLight(region, 2, skyLight, emission, opacity);
-+                final byte[] original = before[4].blockLight((sourceY >> 4) + 1);
-+                final byte[] originalCopy = original == null ? null : original.clone();
-+                region[4][sourceY >> 4][sourceIndex] = 3;
-+
-+                final ChunkLight[] actual = LightEngine.brightenBlockLight(region, 2, sourceX, sourceY, sourceZ, 13, opacity, before);
-+                final ChunkLight[] expected = LightEngine.computeRegionLight(region, 2, skyLight, emission, opacity);
-+                for (int chunk = 0; chunk < 9; chunk++) {
-+                    for (int section = 0; section < expected[chunk].skyLightLength(); section++) {
-+                        assertArrayEquals(expected[chunk].skyLight(section), actual[chunk].skyLight(section));
-+                        assertArrayEquals(expected[chunk].blockLight(section), actual[chunk].blockLight(section));
-+                    }
-+                }
-+                assertArrayEquals(originalCopy, before[4].blockLight((sourceY >> 4) + 1));
-+                region[4][sourceY >> 4][sourceIndex] = previousSourceState;
-+            }
-+        }
-+    }
-+
-+}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/data/BlockLightEmissionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/data/BlockLightEmissionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a315ad30baae1398c1d7c58ffed2515df83bea7d
+index 0000000000000000000000000000000000000000..97391a5ecd7b416fd81717c2aa61e66448ecbdf1
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/data/BlockLightEmissionTest.java
 @@ -0,0 +1,103 @@
@@ -1371,7 +825,7 @@ index 0000000000000000000000000000000000000000..a315ad30baae1398c1d7c58ffed2515d
 + */
 +package net.raphimc.viabedrock.protocol.data;
 +
-+import net.raphimc.viabedrock.api.chunk.light.ChunkLight;
++import net.pistonmaster.stackanvil.lighting.ChunkLight;
 +import net.raphimc.viabedrock.api.chunk.light.LightEngine;
 +import net.raphimc.viabedrock.api.model.BlockState;
 +import org.junit.jupiter.api.Test;
@@ -1587,7 +1041,7 @@ index 0000000000000000000000000000000000000000..0350f3cb53676fc4e474b22de5e3abe1
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
-index 549e57bdd7030ada277f83eaee631c9d297c7d41..960d2e09bd132a8768c73ca6c025e72d1cce3f55 100644
+index 549e57bdd7030ada277f83eaee631c9d297c7d41..4d6e425b9ba9f132f41130234856197853449513 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
 @@ -17,17 +17,344 @@
@@ -1595,7 +1049,7 @@ index 549e57bdd7030ada277f83eaee631c9d297c7d41..960d2e09bd132a8768c73ca6c025e72d
  package net.raphimc.viabedrock.protocol.storage;
  
 +import com.viaversion.viaversion.api.connection.UserConnection;
-+import net.raphimc.viabedrock.api.chunk.light.ChunkLight;
++import net.pistonmaster.stackanvil.lighting.ChunkLight;
 +import net.raphimc.viabedrock.api.chunk.light.LightEngine;
 +import net.raphimc.viabedrock.api.model.BlockState;
 +import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;

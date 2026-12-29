@@ -2,6 +2,8 @@
 
 Parse resolved Bedrock UI scenes, lay out controls and track focus and input.
 
+Load ordered JSON layers with `UiCompiler`, evaluate expressions with `NativeUiExpressions` and preserve control state with `UiRetainedBindings`. The standalone compiler uses standard Gson. The protocol adapter keeps its shaded JSON parser.
+
 ## Gradle setup
 
 Use Java 25. Add these entries to `build.gradle.kts`.
@@ -15,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:json-ui:0.1.0")
+    implementation("net.pistonmaster.stackanvil:json-ui:0.2.0")
 }
 ```
 
