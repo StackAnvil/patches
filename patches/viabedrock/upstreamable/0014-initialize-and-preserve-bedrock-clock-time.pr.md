@@ -1,28 +1,8 @@
-# Native world clock semantics
+<!-- full-pr-body -->
+Bedrock servers can send `SyncWorldClocks` during configuration and play. ViaBedrock only translates `SetTime` and drops whole days from the tick count. A lobby set to dusk can also drift into night if the server disables daylight cycling after sending the time.
 
-## Purpose
+Translate both packets to Java’s `Set Time`. Keep the latest clock values through join, match clocks by registry name, and preserve the full tick count. The Overworld stays paused while either the server clock is paused or daylight cycling is disabled. Resuming skips the time spent paused.
 
-Initialize full clock counts and preserve paused time across legacy packets, explicit clock snapshots, and daylight-rule changes.
-Retain configuration snapshots through join and supplemental resource-pack loading.
+I built this patch on its own and ran the clock tests in StackAnvil. They cover join timing, repeated updates, pause and resume, and the values sent to Java. One case reproduces what BDS 1.26.60.6 sends at dusk with daylight cycling disabled. The Overworld reports tick 13000 and `IsPaused=false`, but the Bedrock client keeps the sky fixed.
 
-## Design constraints
-
-Keep game age independent from the day clock.
-A legacy update replaces the Overworld snapshot. An explicit update replaces legacy tracking.
-For the Overworld, combine the wire pause flag with the daylight-cycle rule.
-Keep the wire flag so a rule change cannot resume an explicitly paused clock.
-Re-anchor current time on pause and resume. Exclude ticks spent paused.
-Other named clocks retain their independent state.
-
-## Validation and remaining limits
-
-Native 1.26.51.1 controls establish legacy pause behavior in fixed-time lobbies.
-Native 1.26.60.5 and BDS 1.26.60.6 controls resolve the explicit-clock case:
-BDS reports time 13000 with `IsPaused=false` and daylight cycling disabled, while native remote fog stays fixed.
-The old Java clock advances between syncs and changes the twilight color.
-
-Packet-to-state regressions cover initialization, repeated syncs, rule changes, resume anchoring, wire pause, and unrelated clocks.
-Focused tests and the complete four-project build pass.
-Fresh direct and ViaProxy recordings hold the full clock count at dusk and resume without counting paused ticks.
-Arbitrary custom-clock transport and broader native clock commands still need comparisons.
-The [owning patch](0014-initialize-and-preserve-bedrock-clock-time.patch) retains protocol and implementation evidence.
+Created with GPT-6.3 Astra in Codex.

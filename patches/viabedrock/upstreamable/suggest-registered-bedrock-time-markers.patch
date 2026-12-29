@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:23:44 +0100
+Subject: [PATCH] feat(commands): suggest registered Bedrock time markers
+
+BDS 1.26.71.1 on protocol 2259 sends six periodic markers in the
+Overworld clock registry. Bedrock 1.26.70.3 suggests all six for
+/time set and resolves noon to minecraft:noon on Tab. Java previously
+offered only the argument syntax. Bind suggestions to the current
+registry, including updates from AddTimeMarkerData and
+RemoveTimeMarkerData, so replacing a world cannot leak marker names.
+
+Use the 2259 limits of 256 entries and 128 characters per name.
+Decode clock and marker changes before publishing them. An invalid
+replacement must leave both the old time and the suggestions intact.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CommandsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CommandsStorage.java
+index 694e7d316dce40696ce50aa0e3d1016d071c0914..4b2267b06d059a9e7fff23c8c9a5720ee6345266 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CommandsStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CommandsStorage.java
+@@ -296,7 +296,7 @@ public class CommandsStorage extends StoredObject {
+                                 argumentType = BlockStatesArgumentType.blockStates();
+                                 argument = argument(parameter.name() + ": block states", argumentType);
+                             }
+-                            case ClockTimeMarkerName -> argument = argument(parameter.name() + ": time marker", new ResourceLocationArgumentType());
++                            case ClockTimeMarkerName -> argument = timeMarker(parameter.name() + ": time marker");
+                             case PoiType -> argument = argument(parameter.name() + ": poi type", new ResourceLocationArgumentType());
+                             // Java's registry-backed tag parser cannot resolve Bedrock's POI tags.
+                             case PoiTag -> argument = argument(parameter.name() + ": poi tag", StringArgumentType.greedyString());
+@@ -441,6 +441,18 @@ public class CommandsStorage extends StoredObject {
+         return value.isEmpty() || value.chars().anyMatch(Character::isWhitespace) ? null : value;
+     }
+ 
++    static RequiredArgumentBuilder<UserConnection, String> timeMarker(final String name) {
++        return argument(name, new ResourceLocationArgumentType()).suggests((context, builder) -> {
++            final String prefix = builder.getRemainingLowerCase();
++            for (String marker : context.getSource().get(WorldClockTracker.class).markerNames()) {
++                if (marker.startsWith(prefix) || marker.startsWith(prefix, marker.indexOf(':') + 1)) {
++                    builder.suggest(marker);
++                }
++            }
++            return builder.buildFuture();
++        });
++    }
++
+     static ArgumentBuilder<UserConnection, ?> literalParameter(final String name, final Set<String> values) {
+         if (values.size() == 1) {
+             final String value = values.iterator().next();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldClockTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldClockTracker.java
+index 47a76fc249b512c843e73533d6ccca88253c1b75..2cdecc8c4a5dea73b5ffbed9984bd1364c49a6a6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldClockTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldClockTracker.java
+@@ -41,6 +41,7 @@ public class WorldClockTracker implements StorableObject {
+ 
+     private final Map<Long, String> clockNames = new HashMap<>();
+     private final Map<Long, ClockSample> clocks = new LinkedHashMap<>();
++    private final Map<Long, Map<Long, TimeMarker>> markers = new LinkedHashMap<>();
+     private LegacyClock legacyOverworld;
+     private boolean daylightCycle = true;
+ 
+@@ -84,7 +85,19 @@ public class WorldClockTracker implements StorableObject {
+     public List<ClockUpdate> readUpdates(final PacketWrapper wrapper, final int clientTick) throws InformativeException {
+         final int type = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
+         if (type == ADD_TIME_MARKERS || type == REMOVE_TIME_MARKERS) {
+-            // Marker changes do not affect the current time or rate.
++            final long id = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++            final Map<Long, TimeMarker> markers = new LinkedHashMap<>(this.markers.getOrDefault(id, Map.of()));
++            if (type == ADD_TIME_MARKERS) {
++                markers.putAll(readMarkers(wrapper));
++            } else {
++                final int count = readCount(wrapper);
++                for (int i = 0; i < count; i++) {
++                    markers.remove(wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG));
++                }
++            }
++            if (this.clockNames.containsKey(id)) {
++                this.markers.put(id, markers);
++            }
+             return List.of();
+         }
+         if (type != INITIALIZE_REGISTRY && type != SYNC_STATE) {
+@@ -94,6 +107,7 @@ public class WorldClockTracker implements StorableObject {
+         // A truncated registry or state list must not replace any part of the last usable sample.
+         final int count = readCount(wrapper);
+         final Map<Long, ClockSample> samples = new LinkedHashMap<>();
++        final Map<Long, Map<Long, TimeMarker>> markers = new LinkedHashMap<>();
+         final List<ClockUpdate> updates = new ArrayList<>();
+         for (int i = 0; i < count; i++) {
+             final long id = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
+@@ -101,7 +115,7 @@ public class WorldClockTracker implements StorableObject {
+             final int time = wrapper.read(BedrockTypes.VAR_INT);
+             final boolean paused = wrapper.read(Types.BOOLEAN);
+             if (type == INITIALIZE_REGISTRY) {
+-                readMarkers(wrapper);
++                markers.put(id, readMarkers(wrapper));
+             }
+             if (name != null) {
+                 final ClockUpdate update = new ClockUpdate(name, time, paused);
+@@ -113,6 +127,8 @@ public class WorldClockTracker implements StorableObject {
+             this.clockNames.clear();
+             samples.forEach((id, sample) -> this.clockNames.put(id, sample.wireUpdate().name()));
+             this.clocks.clear();
++            this.markers.clear();
++            this.markers.putAll(markers);
+         }
+         this.clocks.putAll(samples);
+         if (updates.stream().anyMatch(update -> Key.namespaced(update.name()).equals("minecraft:overworld"))) {
+@@ -135,16 +151,21 @@ public class WorldClockTracker implements StorableObject {
+         return new ClockUpdate(update.name(), update.time() + (paused ? 0L : elapsed), paused);
+     }
+ 
+-    private static void readMarkers(final PacketWrapper wrapper) throws InformativeException {
++    public List<String> markerNames() {
++        return this.markers.values().stream().flatMap(markers -> markers.values().stream()).map(TimeMarker::name).distinct().toList();
++    }
++
++    private static Map<Long, TimeMarker> readMarkers(final PacketWrapper wrapper) throws InformativeException {
++        final Map<Long, TimeMarker> markers = new LinkedHashMap<>();
+         final int count = readCount(wrapper);
+         for (int i = 0; i < count; i++) {
+-            wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // marker id
+-            readName(wrapper);
+-            wrapper.read(BedrockTypes.VAR_INT); // time
+-            if (wrapper.read(Types.BOOLEAN)) {
+-                wrapper.read(BedrockTypes.INT_LE); // period
+-            }
++            final long id = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++            final String name = readName(wrapper);
++            final int time = wrapper.read(BedrockTypes.VAR_INT);
++            final Integer period = wrapper.read(Types.BOOLEAN) ? wrapper.read(BedrockTypes.INT_LE) : null;
++            markers.put(id, new TimeMarker(name, time, period));
+         }
++        return markers;
+     }
+ 
+     private static String readName(final PacketWrapper wrapper) throws InformativeException {
+@@ -163,6 +184,9 @@ public class WorldClockTracker implements StorableObject {
+         return count;
+     }
+ 
++    private record TimeMarker(String name, int time, Integer period) {
++    }
++
+     public record ClockUpdate(String name, long time, boolean paused) {
+     }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/WorldClockTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/WorldClockTrackerTest.java
+index e8c1eacd43df9c84a0019903d403e6bf5f05b88d..c42622170211917de597ef800c4f6e390387c151 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/WorldClockTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/WorldClockTrackerTest.java
+@@ -17,6 +17,9 @@
+  */
+ package net.raphimc.viabedrock.protocol.storage;
+ 
++import com.mojang.brigadier.CommandDispatcher;
++import com.mojang.brigadier.builder.LiteralArgumentBuilder;
++import com.mojang.brigadier.suggestion.Suggestion;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.exception.InformativeException;
+@@ -34,9 +37,43 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+ import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
+ 
+ class WorldClockTrackerTest {
+ 
++    @Test
++    void commandSuggestionsFollowRegistryAndMarkerChangesWithoutMovingTheClock() throws Exception {
++        final var tracker = new WorldClockTracker();
++        final var user = mock(UserConnection.class);
++        when(user.get(WorldClockTracker.class)).thenReturn(tracker);
++        final var dispatcher = new CommandDispatcher<UserConnection>();
++        dispatcher.register(LiteralArgumentBuilder.<UserConnection>literal("set").then(CommandsStorage.timeMarker("marker")));
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            bytes.writeByte(1).writeByte(1).writeByte(7);
++            BedrockTypes.STRING.write(bytes, "minecraft:overworld");
++            BedrockTypes.VAR_INT.write(bytes, 6000);
++            bytes.writeBoolean(false).writeByte(1);
++            marker(bytes, 3, "minecraft:noon", true);
++            update(tracker, bytes);
++            assertEquals(List.of("minecraft:noon"), suggestions(dispatcher, user, "set noon"));
++            bytes.writeByte(2).writeByte(7).writeByte(2);
++            marker(bytes, 4, "custom:dusk", false);
++            marker(bytes, 5, "minecraft:day", true);
++            update(tracker, bytes);
++            assertEquals(List.of("minecraft:day", "minecraft:noon"), suggestions(dispatcher, user, "set mine"));
++            bytes.writeByte(3).writeByte(7).writeByte(1).writeByte(3);
++            update(tracker, bytes);
++            assertEquals(List.of("custom:dusk", "minecraft:day"), suggestions(dispatcher, user, "set "));
++            assertEquals(6020L, tracker.currentClocks(20).get(0).time());
++            bytes.writeByte(1).writeByte(0);
++            update(tracker, bytes);
++            assertTrue(suggestions(dispatcher, user, "set ").isEmpty());
++        } finally {
++            bytes.release();
++        }
++    }
++
+     @Test
+     void malformedUpdatesCannotReplaceTheLastCompleteClock() throws Exception {
+         final var tracker = new WorldClockTracker();
+@@ -60,12 +97,26 @@ class WorldClockTrackerTest {
+         }
+     }
+ 
++    private static void marker(final ByteBuf bytes, final int id, final String name, final boolean periodic) {
++        bytes.writeByte(id);
++        BedrockTypes.STRING.write(bytes, name);
++        BedrockTypes.VAR_INT.write(bytes, 6000);
++        bytes.writeBoolean(periodic);
++        if (periodic) {
++            bytes.writeIntLE(24000);
++        }
++    }
++
+     private static void update(final WorldClockTracker tracker, final ByteBuf bytes) throws Exception {
+         tracker.readUpdates(new PacketWrapperImpl(ClientboundBedrockPackets.SYNC_WORLD_CLOCKS, bytes, mock(UserConnection.class, RETURNS_DEEP_STUBS)));
+         assertEquals(0, bytes.readableBytes());
+         bytes.clear();
+     }
+ 
++    private static List<String> suggestions(final CommandDispatcher<UserConnection> dispatcher, final UserConnection user, final String input) {
++        return dispatcher.getCompletionSuggestions(dispatcher.parse(input, user)).join().getList().stream().map(Suggestion::getText).toList();
++    }
++
+     @Test
+     void daylightRuleFreezesExplicitOverworldAcrossSyncsAndResumesWithoutPausedElapsedTicks() throws Exception {
+         final var tracker = new WorldClockTracker();
