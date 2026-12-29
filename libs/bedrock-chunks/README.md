@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-chunks:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-chunks:0.3.0")
 }
 ```
 

@@ -30,7 +30,11 @@ export function affectedProjects(files: readonly string[], ids: readonly string[
       .filter((id) => ids.includes(id)),
   );
   if (
-    files.some((file) => sharedBedrockLibraries.some((name) => file.startsWith(`libs/${name}/`)))
+    files.some(
+      (file) =>
+        /^libs\/[^/]+\.(?:gradle|properties)$/u.test(file) ||
+        sharedBedrockLibraries.some((name) => file.startsWith(`libs/${name}/`)),
+    )
   ) {
     changed.add("viabedrock");
     changed.add("viaproxy");

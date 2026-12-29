@@ -10,12 +10,12 @@ Use Java 25. Add these entries to `build.gradle.kts`.
 repositories {
     mavenCentral()
     maven("https://stackanvil-maven.pistonmaster.net/") {
-        content { includeModule("net.pistonmaster.stackanvil", "bedrock-containers") }
+        content { includeGroup("net.pistonmaster.stackanvil") }
     }
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-containers:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-containers:0.3.0")
 }
 ```
 

@@ -54,6 +54,11 @@ tasks.register('releaseManifest') {
         }
         def manifest = layout.buildDirectory.file('releases.properties').get().asFile
         manifest.parentFile.mkdirs()
+        def revision = providers.environmentVariable('GITHUB_SHA').orNull
+        if (revision) {
+            if (!(revision ==~ /[0-9a-f]{40}/)) throw new GradleException('Invalid source revision')
+            lines.add('sourceRevision=' + revision)
+        }
         manifest.text = lines.join('\n') + '\n'
     }
 }
@@ -76,6 +81,7 @@ repositories {
     maven { url = 'https://repo.opencollab.dev/maven-snapshots'; content { includeGroup 'org.cloudburstmc.netty'; includeGroup 'dev.opencollab' } }
 }
 configurations { managed; japicmp; baseline; previousBom }
+configurations.previousBom.resolutionStrategy.cacheDynamicVersionsFor 0, "seconds"
 dependencies {
     previousBom "$groupId:bedrock-bom:latest.release@pom"
     japicmp 'com.github.siom79.japicmp:japicmp:0.23.1:jar-with-dependencies'
@@ -137,13 +143,134 @@ tasks.register('binaryCompatibility') {
         if (pom.dependencyManagement.dependencies.dependency.isEmpty()) throw new GradleException("The released BOM has no constraints")
         def current = configurations.managed.files.collectEntries { [(it.name.replaceFirst(/-\d+\.\d+\.\d+\.jar$/, '')): it] }
         def previous = configurations.baseline.incoming.artifacts.artifacts.toList().sort { it.id.componentIdentifier.module }
-        def oldJars = previous.collect { it.file.absolutePath }
-        def newJars = previous.collect { current[it.id.componentIdentifier.module].absolutePath }
-        javaExec.javaexec {
-            classpath = configurations.japicmp
-            mainClass = 'japicmp.JApiCmp'
-            args '--old', oldJars.join(';'), '--new', newJars.join(';'), '--only-incompatible',
-                    '--ignore-missing-classes', '--error-on-binary-incompatibility'
+        def recommendations = []
+        def incompatible = []
+        def releases = previous.collectEntries { [(it.id.componentIdentifier.module): it] }
+        modules.each { name ->
+            def before = releases[name]
+            if (!before) {
+                recommendations.add("$name initial 0.1.0")
+                return
+            }
+            def after = current[name]
+            def dependenciesChanged = publicDependencies[name]?.any { target ->
+                releases[target]?.id?.componentIdentifier?.version != versions[target]
+            }
+            if (!dependenciesChanged && MessageDigest.isEqual(before.file.bytes, after.bytes)) return
+            def report = layout.buildDirectory.file("compatibility/${name}.xml").get().asFile
+            report.parentFile.mkdirs()
+            javaExec.javaexec {
+                classpath = configurations.japicmp
+                mainClass = 'japicmp.JApiCmp'
+                args '--old', before.file, '--new', after, '--only-modified',
+                        '--ignore-missing-classes', '--xml-file', report
+                standardOutput = OutputStream.nullOutputStream()
+            }
+            def changes = new groovy.xml.XmlSlurper().parse(report).classes.'class'
+            def breaking = changes.any { it.@binaryCompatible == 'false' || it.@sourceCompatible == 'false' }
+            def (major, minor, patch) = before.id.componentIdentifier.version.tokenize('.').collect { it.toInteger() }
+            if (breaking) {
+                recommendations.add("$name major ${major + 1}.0.0")
+            } else if (changes.size()) {
+                recommendations.add("$name minor ${major}.${minor + 1}.0")
+            } else {
+                recommendations.add("$name patch ${major}.${minor}.${patch + 1}")
+            }
+            if (changes.any { it.@binaryCompatible == 'false' }) incompatible.add(name)
         }
+        def summary = layout.buildDirectory.file('recommendations.txt').get().asFile
+        summary.text = recommendations.join('\n') + '\n'
+        logger.lifecycle("Suggested releases:\n" + summary.text)
+        if (incompatible) throw new GradleException("Binary incompatible libraries: $incompatible")
+    }
+}
+
+repositories.maven {
+    url = 'https://libraries.minecraft.net/'
+    content { includeGroup 'org.lwjgl' }
+}
+configurations { documentationClasspath }
+dependencies {
+    documentationClasspath 'org.jetbrains:annotations:26.0.2'
+    documentationClasspath("org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0")
+}
+
+def docs = layout.buildDirectory.dir('library-docs')
+tasks.register('combinedJavadoc', Javadoc) {
+    source fileTree('.') {
+        include '*/src/main/java/**/*.java', 'oreui/oreui-core/src/main/java/**/*.java'
+    }
+    classpath = configurations.runtimeClasspath + configurations.documentationClasspath
+    destinationDir = docs.get().dir('api').asFile
+    title = 'StackAnvil standalone Java API'
+    options.encoding = 'UTF-8'
+    options.addBooleanOption('notimestamp', true)
+    options.addBooleanOption('Xdoclint:none', true)
+}
+
+tasks.register('libraryCatalog') {
+    dependsOn 'combinedJavadoc'
+    inputs.files(file('bedrock-bom/versions.properties'), file('dependencies.properties'), exampleFiles)
+    outputs.file(docs.map { it.file('index.html') })
+    doLast {
+        def rows = versions.stringPropertyNames().sort().collect { name ->
+            def folder = name.startsWith('oreui-') ? 'oreui' : name
+            def deps = publicDependencies[name] ?: []
+            if (name == 'oreui-minecraft') deps = ['oreui-core']
+            def details = name == 'bedrock-bom' ? 'Manages ' + modules.size() + ' versions' : deps.join(', ')
+            def link = "https://github.com/StackAnvil/patches/tree/main/libs/$folder"
+            "<tr><td><a href=\"$link\">$name</a></td><td>${versions[name]}</td><td>$details</td></tr>"
+        }
+        docs.get().file('index.html').asFile.text = '''<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>StackAnvil libraries</title>
+<style>body{font:1rem/1.6 system-ui;max-width:60rem;margin:3rem auto;padding:0 1rem}
+table{width:100%;text-align:left;border-collapse:collapse}td,th{padding:.5rem;border-bottom:1px solid #ccc}
+input{padding:.5rem;font:inherit;width:100%}a{color:#15499d}</style>
+<h1>StackAnvil libraries</h1>
+<p>Use the group <code>net.pistonmaster.stackanvil</code>. Select a library for setup and examples.
+<a href="api/index.html">Browse the standalone Java API</a>.</p>
+<label>Filter by library, version or dependency<input type="search"></label>
+<table><thead><tr><th>Artifact</th><th>Version</th><th>StackAnvil dependencies</th></tr></thead>
+<tbody>''' + rows.join('\n') + '''</tbody></table>
+<script>document.querySelector("input").oninput = event => {
+  for (const row of document.querySelectorAll("tbody tr"))
+    row.hidden = !row.textContent.toLowerCase().includes(event.target.value.toLowerCase())
+}</script></html>'''
+    }
+}
+
+tasks.register('libraryDocumentation', Zip) {
+    dependsOn 'libraryCatalog'
+    from docs
+    archiveFileName = "bedrock-bom-${versions['bedrock-bom']}-javadoc.jar"
+    destinationDirectory = layout.buildDirectory.dir('distributions')
+}
+
+tasks.register('affectedLibraries') {
+    def changed = providers.gradleProperty('changedPaths')
+    doLast {
+        // The build job stages these three with the native font resources.
+        def standalone = libraryOrder.findAll { !(it in ['oreui', 'persona', 'bedrock-audio']) }
+        def selected = new LinkedHashSet()
+        if (!changed.isPresent()) {
+            selected.addAll(standalone)
+        } else {
+            file(changed.get()).readLines().each { path ->
+                if (path == '.github/workflows/ci.yml' || path == 'scripts/libraries.ts') selected.addAll(standalone)
+                if (!path.startsWith('libs/')) return
+                def name = path.split('/')[1]
+                if (libraryOrder.contains(name)) selected.add(name)
+                else selected.addAll(standalone)
+            }
+            libraryOrder.each { name ->
+                if (publicDependencies[name]?.any { selected.contains(it) }) selected.add(name)
+            }
+            if (selected) selected.add('bedrock-bom')
+        }
+        def result = standalone.findAll { selected.contains(it) }
+        def output = layout.buildDirectory.file('affected.json').get().asFile
+        output.parentFile.mkdirs()
+        output.text = groovy.json.JsonOutput.toJson(result)
     }
 }

@@ -24,7 +24,7 @@ if (action === "check") {
         "stageAll",
         "releaseManifest",
       );
-      yield* gradle("check", "binaryCompatibility");
+      yield* gradle("check", "libraryDocumentation", "binaryCompatibility");
       yield* gradle("-PpomOnly", "check", "--rerun-tasks");
     }),
   );

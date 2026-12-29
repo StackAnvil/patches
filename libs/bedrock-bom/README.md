@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation(platform("net.pistonmaster.stackanvil:bedrock-bom:0.2.0"))
+    implementation(platform("net.pistonmaster.stackanvil:bedrock-bom:0.3.0"))
     implementation("net.pistonmaster.stackanvil:bedrock-actors")
     implementation("net.pistonmaster.stackanvil:bedrock-animation")
 }
@@ -31,7 +31,7 @@ Add the same repository URL to your Maven repositories. Import the BOM under `de
     <dependency>
       <groupId>net.pistonmaster.stackanvil</groupId>
       <artifactId>bedrock-bom</artifactId>
-      <version>0.2.0</version>
+      <version>0.3.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -48,3 +48,9 @@ From the repository root, run `bun run libs check`. It builds the libraries, che
 The check rejects dependency cycles and incompatible binary changes against the latest stable BOM. It also checks class references and resolved dependencies for host APIs. The OreUI Minecraft adapter requires the game and is exempt from the host API check.
 
 Run `bun run libs versions` to write `libs/build/releases.properties`. Each development version includes a fingerprint of production files and dependencies. A public dependency change also updates the libraries that expose it. Changes to tests and documentation alone keep the same version. The Maven importer skips versions that already exist.
+
+Review `libs/build/recommendations.txt` before you set versions. A new public API suggests a minor release. A source or binary incompatibility suggests a major release. Other JAR changes suggest a patch release. The report does not publish versions.
+
+Open `libs/build/library-docs/index.html` to search the local catalog. The [published catalog and Java API](https://stackanvil-maven.pistonmaster.net/libraries/) come from the Javadoc archive for the stable BOM.
+
+Pull requests run the standalone matrix for changed libraries and their dependents. Changes to shared build files run the full matrix. A push to main stages all modules. The Maven importer checks the source revision of each new publication against the workflow run.

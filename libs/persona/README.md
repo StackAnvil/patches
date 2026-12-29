@@ -15,7 +15,7 @@ repositories {
         content { includeModule("net.pistonmaster.stackanvil", "persona") }
     }
 }
-dependencies { implementation("net.pistonmaster.stackanvil:persona:0.3.0") }
+dependencies { implementation("net.pistonmaster.stackanvil:persona:0.4.0") }
 ```
 
 ```java

@@ -226,6 +226,11 @@ test.each([
   "bedrock-biomes",
   "bedrock-molang",
   "bedrock-items",
+  "bedrock-bridge",
+  "bedrock-creative",
+  "bedrock-cooking",
+  "bedrock-pack-conversion",
+  "bedrock-blob-cache",
   "bedrock-containers",
   "bedrock-resource-packs",
   "bedrock-actors",
@@ -248,4 +253,9 @@ test.each([
 ])("%s changes check both clients and the shared ViaBedrock adapter", (library) => {
   const targets = ["viabedrock", "viafabricplus-bedrock", "viaproxy"];
   expect(affectedProjects([`libs/${library}/build.gradle`], targets)).toEqual(targets);
+});
+
+test("shared library conventions check every Java consumer", () => {
+  const targets = ["cubeconverter", "viabedrock", "viafabricplus-bedrock", "viaproxy"];
+  expect(affectedProjects(["libs/java-library.gradle"], targets)).toEqual(targets.slice(1));
 });
