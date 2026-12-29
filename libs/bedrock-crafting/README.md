@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-crafting:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-crafting:0.2.0")
 }
 ```
 
@@ -34,6 +34,8 @@ class CraftingExample {
 ```
 
 ## Host responsibilities
+
+Use `RecipePlanning.Production` to allocate a shared stock of ingredients across recipes. Supply the counts needed for placement and the amounts each craft consumes.
 
 Provide localized names and choose the search mode for the active screen. For `IngredientRounds`, match stacks to ingredient indices and supply them in priority order. The server decides whether a craft succeeds.
 

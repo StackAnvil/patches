@@ -12,12 +12,12 @@ Use Java 25. Add these entries to `build.gradle.kts`.
 repositories {
     mavenCentral()
     maven("https://stackanvil-maven.pistonmaster.net/") {
-        content { includeModule("net.pistonmaster.stackanvil", "json-ui") }
+        content { includeGroup("net.pistonmaster.stackanvil") }
     }
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:json-ui:0.2.0")
+    implementation("net.pistonmaster.stackanvil:json-ui:0.3.0")
 }
 ```
 
@@ -41,6 +41,8 @@ class PanelLayout {
 ```
 
 ## Host responsibilities
+
+Use `UiAnimations` to advance tracks and collect moved and resized controls. Reconcile retained nodes when you replace the scene and dispatch completion events in the host.
 
 Resolve resource-pack declarations and bindings into a format 1 or 2 scene. Register the supported custom renderers. The empty panel needs no content measurements. For labels and images, supply text and sprite metrics. Draw the resulting boxes in your client.
 

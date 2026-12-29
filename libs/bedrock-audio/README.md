@@ -1,5 +1,7 @@
 # Bedrock Audio
 
+Use `Music.Queue` to decide when to start and fade tracks. Apply its effects to the music channel. Use `PlaybackClock` to track pauses and pitch changes while decoding a stream.
+
 Decode single-stream FSB5 banks (PCM16 or FADPCM) and StackAnvil Opus bundles (SAOP) without a Minecraft client or audio device.
 
 Use JDK 25 and add the library to your Gradle build.
@@ -13,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-audio:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-audio:0.3.0")
 }
 ```
 
@@ -37,7 +39,7 @@ Run `./gradlew check` in this directory or `bun run build viafabricplus-bedrock`
 The stack build uses the local Gradle project. The add-on handles WAV, Vorbis, resource selection and playback.
 
 Run `./gradlew publishToMavenLocal` for a standalone consumer. The local coordinate is
-`net.pistonmaster.stackanvil:bedrock-audio:0.2.0-local`. Gradle includes Concentus at runtime.
-CI stages tested builds with version `0.2.0-dev.<tree>`. Run `git rev-parse HEAD:libs/bedrock-audio` to get the tree ID.
+`net.pistonmaster.stackanvil:bedrock-audio:0.3.0-local`. Gradle includes Concentus at runtime.
+CI stages tested builds with version `0.3.0-dev.<tree>`. Run `git rev-parse HEAD:libs/bedrock-audio` to get the tree ID.
 
 See [LICENSE](LICENSE) and the [third-party notices](src/main/resources/META-INF/licenses/).

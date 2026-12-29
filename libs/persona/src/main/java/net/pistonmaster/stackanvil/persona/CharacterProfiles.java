@@ -218,4 +218,34 @@ public final class CharacterProfiles {
         request.add("appearanceObjects", objects);
         return request;
     }
+
+    public static JsonObject armSizeChangeRequest(final AccountWardrobe wardrobe, final int slotNumber,
+                                           final String armSize) throws IOException {
+        if (slotNumber < 1 || slotNumber > wardrobe.slots().size()
+            || !("wide".equals(armSize) || "slim".equals(armSize))) {
+            throw new IOException("Invalid arm size");
+        }
+        final Slot target = wardrobe.slots().get(slotNumber - 1);
+        if (!target.occupied() || !("wide".equals(target.arm()) || "slim".equals(target.arm()))) {
+            throw new IOException("This character has no editable arm size");
+        }
+        if (armSize.equals(target.arm())) {
+            throw new IOException("This arm size is already equipped");
+        }
+        final JsonObject edited = target.profile().deepCopy();
+        final JsonArray entries = array(object(edited, "personaCollection"), "universalApp");
+        if (entries.isEmpty() || !entries.get(0).isJsonObject() || !entries.get(0).getAsJsonObject().has("skin")) {
+            throw new IOException("This character has no base entry");
+        }
+        entries.get(0).getAsJsonObject().addProperty("arm", armSize);
+        return personaEditRequest(wardrobe, slotNumber, edited);
+    }
+
+    public static JsonObject personaEditRequest(final AccountWardrobe wardrobe, final int slotNumber,
+                                                 final JsonObject edited) throws IOException {
+        final JsonArray entries = array(object(edited, "personaCollection"), "universalApp");
+        if (entries.isEmpty() || !entries.get(0).isJsonObject()) throw new IOException("This character has no base entry");
+        entries.get(0).getAsJsonObject().addProperty("skin", false);
+        return editRequest(slotNumber, wardrobe.settingsProfile(), edited);
+    }
 }

@@ -17,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-particles:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-particles:0.3.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class ParticleTick {
 ```
 
 ## Host responsibilities
+
+Validate component names with `EmitterRates.validate` and supply expression evaluation to each emitter. Use `BillboardFrame` for UV coordinates and velocity facing.
 
 Keep one clock per emitter. Supply elapsed nanoseconds on each tick and durations in seconds. Bind expression variables in the sample callback. Your host evaluates Molang, queries world collisions and draws the particles.
 

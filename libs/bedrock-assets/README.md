@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-assets:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-assets:0.3.0")
 }
 ```
 
@@ -40,6 +40,8 @@ class LoadAssets {
 ```
 
 ## Host responsibilities
+
+Use `ConvertedPacks` for a bounded cache of converted packs. Supply stable cache keys and byte weights. Use `PackFiles` to evict old archives while retaining active paths.
 
 Filter names with `VanillaPacks.packName` before sorting by `PACK_ORDER`. Keep version views in a bounded `VanillaPacks.Cache` and resolve overrides from the last layer first.
 

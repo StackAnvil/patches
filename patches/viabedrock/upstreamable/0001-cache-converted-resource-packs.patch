@@ -31,6 +31,8 @@ through 0x14314c970. Advance the Java request window only after a
 successful copy. A second pack has its own window. This avoids
 sending every request at once on the network event loop.
 
+Share cache accounting and eviction with standalone pack converters.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
 index f0ecea83a6553b5b3f40b5e5e0f8ce203b84fdda..cf13f9ce2aed05f90fc0c1c55285f4476eb885e2 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
@@ -133,10 +135,10 @@ index 0000000000000000000000000000000000000000..8116e4658803148bd31bda8727e08aff
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..50ce17856345cc6666e39f86eb659a580e550425
+index 0000000000000000000000000000000000000000..87211f665e28180dc8ce4e4426c2311ac5b94128
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,308 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -155,6 +157,8 @@ index 0000000000000000000000000000000000000000..50ce17856345cc6666e39f86eb659a58
 + * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +package net.raphimc.viabedrock.api.resourcepack.http;
++
++import net.pistonmaster.stackanvil.assets.ConvertedPacks;
 +
 +import net.raphimc.viabedrock.ViaBedrock;
 +import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
@@ -180,7 +184,6 @@ index 0000000000000000000000000000000000000000..50ce17856345cc6666e39f86eb659a58
 +import java.util.HashMap;
 +import java.util.HashSet;
 +import java.util.HexFormat;
-+import java.util.LinkedHashMap;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.Set;
@@ -210,10 +213,7 @@ index 0000000000000000000000000000000000000000..50ce17856345cc6666e39f86eb659a58
 +
 +    private final ResourcePackExecutor executor = new ResourcePackExecutor(2, 64, "ViaBedrock Resource Pack Converter");
 +    private final Map<String, CompletableFuture<Pack>> pending = new HashMap<>();
-+    private final LinkedHashMap<String, Pack> completed = new LinkedHashMap<>(16, 0.75F, true);
-+    private final int maxCompletedPacks;
-+    private final long maxCompletedBytes;
-+    private long completedBytes;
++    private final ConvertedPacks<Pack> completed;
 +    private boolean stopped;
 +    long maxDiskBytes = MAX_DISK_BYTES;
 +
@@ -239,8 +239,7 @@ index 0000000000000000000000000000000000000000..50ce17856345cc6666e39f86eb659a58
 +        this.directory = directory;
 +        this.mode = mode;
 +        this.converter = converter;
-+        this.maxCompletedPacks = maxCompletedPacks;
-+        this.maxCompletedBytes = maxCompletedBytes;
++        this.completed = new ConvertedPacks<>(maxCompletedPacks, maxCompletedBytes, ConvertedResourcePackCache::retainedBytes);
 +    }
 +
 +    public CompletableFuture<Pack> prepare(final ResourcePackStorage storage) {
@@ -268,8 +267,8 @@ index 0000000000000000000000000000000000000000..50ce17856345cc6666e39f86eb659a58
 +        this.executor.submit(() -> this.mode == ViaBedrockConfig.PackCacheMode.DISK ? this.loadOrConvert(key, storage, cached) : this.convert(storage)).whenComplete((pack, error) -> {
 +            synchronized (this) {
 +                this.pending.remove(key, future);
-+                if (cached != null && this.completed.remove(key, cached)) {
-+                    this.completedBytes -= retainedBytes(cached);
++                if (cached != null) {
++                    this.completed.remove(key, cached);
 +                }
 +                if (error == null && !this.stopped) {
 +                    this.retain(key, pack);
@@ -286,36 +285,18 @@ index 0000000000000000000000000000000000000000..50ce17856345cc6666e39f86eb659a58
 +    }
 +
 +    private void retain(final String key, final Pack pack) {
-+        final long bytes = retainedBytes(pack);
-+        if (this.maxCompletedPacks <= 0 || bytes > this.maxCompletedBytes) {
-+            return;
-+        }
-+        this.completed.put(key, pack);
-+        this.completedBytes += bytes;
-+        final var entries = this.completed.entrySet().iterator();
-+        while (this.completed.size() > this.maxCompletedPacks || this.completedBytes > this.maxCompletedBytes) {
-+            this.completedBytes -= retainedBytes(entries.next().getValue());
-+            entries.remove();
-+        }
++        this.completed.retain(key, pack);
 +    }
 +
 +    // Include metadata in the budget even when the archive itself remains on disk.
 +    private static long retainedBytes(final Pack pack) {
-+        long bytes = 256L + (pack.bytes() == null ? 0 : pack.bytes().length);
-+        for (final Map.Entry<String, Object> entry : pack.converterData().entrySet()) {
-+            bytes += 128L + 2L * entry.getKey().length();
-+            if (entry.getValue() instanceof String text) {
-+                bytes += 2L * text.length();
-+            }
-+        }
-+        return bytes;
++        return ConvertedPacks.retainedBytes(pack.bytes(), pack.converterData());
 +    }
 +
 +    public void stop() {
 +        synchronized (this) {
 +            this.stopped = true;
 +            this.completed.clear();
-+            this.completedBytes = 0;
 +        }
 +        this.executor.stop();
 +    }
@@ -801,10 +782,17 @@ index dfadd172b4b8357df93fc4bd20fd42429cbd97ac..6b57ac925d2f125255a48f811510a6c3
              this.channelFuture.channel().close();
          }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/FileSystemUtil.java b/src/main/java/net/raphimc/viabedrock/api/util/FileSystemUtil.java
-index ac3b469c87ecf23526e4391eda1d4336dba45439..38f638e5a723b967bc9c5840f0604e4254ce9974 100644
+index ac3b469c87ecf23526e4391eda1d4336dba45439..5c16e2253f654c84a9790edb3501c3c0a9a46d31 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/FileSystemUtil.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/FileSystemUtil.java
-@@ -22,15 +22,68 @@ import java.io.UncheckedIOException;
+@@ -17,20 +17,60 @@
+  */
+ package net.raphimc.viabedrock.api.util;
+ 
++import net.pistonmaster.stackanvil.assets.PackFiles;
++
+ import java.io.IOException;
+ import java.io.UncheckedIOException;
  import java.net.URI;
  import java.net.URISyntaxException;
  import java.nio.file.*;
@@ -813,7 +801,6 @@ index ac3b469c87ecf23526e4391eda1d4336dba45439..38f638e5a723b967bc9c5840f0604e42
  import java.util.Collections;
  import java.util.Comparator;
  import java.util.LinkedHashMap;
-+import java.util.List;
  import java.util.Map;
 +import java.util.Set;
  import java.util.stream.Collectors;
@@ -853,42 +840,12 @@ index ac3b469c87ecf23526e4391eda1d4336dba45439..38f638e5a723b967bc9c5840f0604e42
 +     * modified at or after {@code keepModifiedSince} stay even above the budget. Eviction errors never fail the caller.
 +     */
 +    public static void evictLeastRecentlyUsed(final Collection<Path> files, final long maxBytes, final Set<Path> retained, final long keepModifiedSince) {
-+        final List<CacheFile> entries = files.stream().map(CacheFile::of).sorted(Comparator.comparingLong(CacheFile::modified)).toList();
-+        long bytes = entries.stream().mapToLong(CacheFile::bytes).sum();
-+        for (final CacheFile entry : entries) {
-+            if (bytes <= maxBytes) {
-+                break;
-+            }
-+            if (entry.modified() < keepModifiedSince && !retained.contains(entry.path())) {
-+                try {
-+                    Files.deleteIfExists(entry.path());
-+                    bytes -= entry.bytes();
-+                } catch (final IOException | RuntimeException unavailable) {
-+                    // Another process may hold or have removed the file.
-+                }
-+            }
-+        }
++        PackFiles.evictLeastRecentlyUsed(files, maxBytes, retained, keepModifiedSince);
 +    }
 +
      public static Map<Path, byte[]> getFilesInDirectory(final String assetPath) throws IOException, URISyntaxException {
          final Path path = getPath(FileSystemUtil.class.getClassLoader().getResource(assetPath).toURI());
          return getFilesInPath(path);
-@@ -66,4 +119,15 @@ public final class FileSystemUtil {
-     private FileSystemUtil() {
-     }
- 
-+    private record CacheFile(Path path, long bytes, long modified) {
-+
-+        private static CacheFile of(final Path path) {
-+            try {
-+                return new CacheFile(path, Files.size(path), Files.getLastModifiedTime(path).toMillis());
-+            } catch (final IOException missing) {
-+                return new CacheFile(path, 0, Long.MAX_VALUE);
-+            }
-+        }
-+    }
-+
- }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackDownloadCompletion.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackDownloadCompletion.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..4f5e40b14192cd5cfdec12a31dea0c137f88111f

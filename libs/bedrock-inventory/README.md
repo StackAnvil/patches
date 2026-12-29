@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-inventory:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-inventory:0.3.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class InventoryExample {
 ```
 
 ## Host responsibilities
+
+Use `PendingRequests` to validate and track one batch at a time. Feed authoritative refreshes to `RequestRecovery` after a rejection or timeout.
 
 Use `SlotReconciliation` to apply predictions or roll back unconfirmed slots. Supply the original and predicted snapshots and exclude slots with newer server revisions.
 

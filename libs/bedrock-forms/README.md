@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-forms:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-forms:0.3.0")
 }
 ```
 
@@ -37,6 +37,8 @@ class FormExample {
 ```
 
 ## Host responsibilities
+
+Pass the form and current values to `FormScene` for initial bindings and normalized input descriptions. Use button ordinals when sending responses.
 
 Initialize `CustomFormState` with the form and its resolved input scene. Apply edits by input index and call `responseValues()` before sending.
 

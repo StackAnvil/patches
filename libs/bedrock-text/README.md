@@ -13,7 +13,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-text:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-text:0.2.0")
 }
 ```
 
@@ -31,6 +31,8 @@ class RawTextExample {
 ```
 
 ## Host responsibilities
+
+Pass a font measurement callback to `StyledText` for wrapping and ellipsis. Use the color array from each formatted run when drawing glyphs.
 
 Supply the language lookup to `RawText.resolve`. For game-specific components, pass your own renderer to `resolveWith`. The library returns the original input on malformed JSON.
 
