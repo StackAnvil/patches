@@ -264,12 +264,8 @@ export async function prepareBuildInputs(
     const target = required(targets[id], `The ${id} target`);
     const environment = await buildEnvironment(target.java).catch(report);
     // Only the add-on's setup patch embeds the shaper, so PR builds do not need it.
-    // A local build compiles a missing host engine before the slower asset checks.
-    const shaperArguments = await prepareOreUiShaper(
-      id,
-      oreUiShaperDirectory(repository),
-      repository,
-    ).catch(report);
+    // The build installs missing Maven resources before the slower asset checks.
+    const shaperArguments = await prepareOreUiShaper(id, repository).catch(report);
     const assetArguments = await builtinAssetArguments(id, repository, {
       shareCoreResources: true,
     }).catch(report);
