@@ -1,0 +1,662 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 07:16:30 +0100
+Subject: [PATCH] feat(biomes): apply server biome definitions during
+ configuration
+
+Protocol 2259 sends a string table after the biome records. Bedrock 1.26.70.3 validates custom IDs at 0x1479f4450 and initializes the next free ID to 30000 at 0x144de5f62. Resolve names in index order and keep the stock Java registry prefix stable while mapping sparse world IDs to appended entries.
+
+The 90-entry list from BDS 1.26.71.1 followed START_GAME by 25 ms. Allow the list to arrive before publishing the registry even without a pack reload. Bound this wait for servers that omit it. Use the final registry size for chunk encoding. Retain stock definitions for client generation data outside the negotiated server-generation path.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java b/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
+index 4bb8c493a99054ee854ee268f976c1883f79cbd7..bcbba56bd96252926755a83d9fe30d0b0d819f43 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
+@@ -36,6 +36,7 @@ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+ import java.awt.*;
++import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.logging.Level;
+@@ -49,7 +50,7 @@ public final class JavaRegistries {
+         final CompoundTag registries = BedrockProtocol.MAPPINGS.getJavaRegistries().copy();
+ 
+         final ClientSettingsStorage settings = gameSession.user().get(ClientSettingsStorage.class);
+-        registries.put(RegistryKeys.WORLDGEN_BIOME, buildJavaBiomeRegistry(gameSession.getBedrockBiomeDefinitions(), resourcePackStorage,
++        registries.put(RegistryKeys.WORLDGEN_BIOME, buildJavaBiomeRegistry(gameSession, resourcePackStorage,
+                 settings != null ? Math.max(0, settings.viewDistance()) * 16F : 0F));
+         modifyDimensionRegistry(gameSession, registries.getCompoundTag(RegistryKeys.DIMENSION_TYPE));
+         if (resourcePackStorage.getPresentation().usesStockBedrock()) {
+@@ -91,7 +92,7 @@ public final class JavaRegistries {
+         }
+     }
+ 
+-    private static CompoundTag buildJavaBiomeRegistry(final CompoundTag biomeDefinitions, final ResourcePackStorage resourcePackStorage, final float renderDistance) {
++    private static CompoundTag buildJavaBiomeRegistry(final GameSessionStorage gameSession, final ResourcePackStorage resourcePackStorage, final float renderDistance) {
+         final CompoundTag javaBiomes = new CompoundTag();
+         final FogDefinitions.FogDefinition defaultFogDefinition = resourcePackStorage.getFogs().resolve(resourcePackStorage.getBiomes().defaultFog());
+         final CompoundTag voidBiome = getTheVoidBiome(getAirFogColor(null, defaultFogDefinition));
+@@ -106,7 +107,12 @@ public final class JavaRegistries {
+         final Map<String, Object> grassColor = BedrockProtocol.MAPPINGS.getBedrockToJavaBiomeExtraData().get("grass_color");
+         final Map<String, Object> grassColorModifier = BedrockProtocol.MAPPINGS.getBedrockToJavaBiomeExtraData().get("grass_color_modifier");
+ 
+-        for (String bedrockBiomeName : BedrockProtocol.MAPPINGS.getBedrockBiomes().keySet()) {
++        final CompoundTag biomeDefinitions = gameSession.getBedrockBiomeDefinitions();
++        final List<String> names = new ArrayList<>(BedrockProtocol.MAPPINGS.getBedrockBiomes().keySet());
++        if (gameSession.getServerBiomes() != null) {
++            names.addAll(gameSession.getServerBiomes().customBiomes().values());
++        }
++        for (String bedrockBiomeName : names) {
+             final CompoundTag bedrockBiome = biomeDefinitions.getCompoundTag(Key.namespaced(bedrockBiomeName));
+             final BiomeDefinitions.BiomeDefinition bedrockBiomeDefinition = resourcePackStorage.getBiomes().get(bedrockBiomeName);
+             final FogDefinitions.FogDefinition bedrockFogDefinition = resourcePackStorage.getFogs().resolve(resourcePackStorage.getBiomes().fogBindings().getOrDefault(Key.namespaced(bedrockBiomeName), List.of()));
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ServerBiomeRegistry.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ServerBiomeRegistry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..91fe0dcecae515c4206246d5cff6f1c5cf8d7c67
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ServerBiomeRegistry.java
+@@ -0,0 +1,171 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.viaversion.util.Key;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.TreeMap;
++import java.util.regex.Pattern;
++
++/** Level-specific biome definitions for the negotiated server-side generation path. */
++public record ServerBiomeRegistry(CompoundTag definitions, Map<Integer, String> customBiomes) {
++
++    private static final int FIRST_CUSTOM_ID = 30000;
++    private static final int NO_ID = 65535;
++    private static final Pattern IDENTIFIER = Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
++
++    public static ServerBiomeRegistry read(final ByteBuf input, final CompoundTag defaults) {
++        final int count = length(input, 31);
++        final var records = new TreeMap<Integer, Entry>();
++        for (int i = 0; i < count; i++) {
++            final int name = input.readUnsignedShortLE();
++            final int id = input.readUnsignedShortLE();
++            final float temperature = number(input);
++            final float downfall = number(input);
++            final float snow = number(input);
++            final float depth = number(input);
++            final float scale = number(input);
++            final int water = input.readIntLE();
++            final boolean rain = input.readBoolean();
++            final int[] tags = input.readBoolean() ? new int[length(input, 2)] : null;
++            if (tags != null) {
++                for (int j = 0; j < tags.length; j++) {
++                    tags[j] = input.readUnsignedShortLE();
++                }
++            }
++            if (input.readBoolean()) {
++                // A server can still send generation rules despite CompatibleWithClientSideChunkGen=false.
++                // Keep the installed registry rather than interpreting those rules as the next entry.
++                return null;
++            }
++            if (records.put(name, new Entry(id, temperature, downfall, snow, depth, scale, water, rain, tags)) != null) {
++                throw new IllegalArgumentException("Duplicate biome name index");
++            }
++        }
++        final int size = length(input, 1);
++        final var strings = new ArrayList<String>(size);
++        for (int i = 0; i < size; i++) {
++            strings.add(input.readCharSequence(length(input, 1), StandardCharsets.UTF_8).toString());
++        }
++        if (input.isReadable()) {
++            throw new IllegalArgumentException("Trailing biome data");
++        }
++
++        final CompoundTag definitions = defaults.copy();
++        final var custom = new LinkedHashMap<Integer, String>();
++        final var names = new HashSet<String>();
++        Boolean explicit = null;
++        for (final var record : records.entrySet()) {
++            final String name = Key.namespaced(strings.get(record.getKey()));
++            if (!IDENTIFIER.matcher(name).matches() || name.equals("minecraft:the_void") || !names.add(name)) {
++                throw new IllegalArgumentException("Invalid biome name");
++            }
++            final Entry entry = record.getValue();
++            CompoundTag biome = definitions.getCompoundTag(name);
++            if (biome == null) {
++                final boolean hasId = entry.id != NO_ID;
++                if (explicit != null && explicit != hasId) {
++                    throw new InvalidId("MixedIdPresence");
++                }
++                explicit = hasId;
++                final int id = hasId ? entry.id : FIRST_CUSTOM_ID + custom.size();
++                if (id < FIRST_CUSTOM_ID || id >= NO_ID) {
++                    throw new InvalidId("ReservedRange", name, "30000", "65534");
++                }
++                final String previous = custom.put(id, name);
++                if (previous != null) {
++                    throw new InvalidId("IdDuplication", name, previous);
++                }
++                biome = new CompoundTag();
++                biome.putDouble("blueSporeDensity", 0);
++                biome.putDouble("whiteAshDensity", 0);
++                biome.putDouble("redSporeDensity", 0);
++                biome.putDouble("ashDensity", 0);
++                biome.put("tags", new ListTag<>(StringTag.class));
++                definitions.put(name, biome);
++            } else if (entry.id < FIRST_CUSTOM_ID) {
++                throw new InvalidId("VanillaBiomesWithId");
++            }
++            biome.putDouble("temperature", entry.temperature);
++            biome.putDouble("downfall", entry.downfall);
++            biome.putDouble("foliageSnow", entry.snow);
++            biome.putDouble("depth", entry.depth);
++            biome.putDouble("scale", entry.scale);
++            biome.putBoolean("rain", entry.rain);
++            final CompoundTag color = new CompoundTag();
++            color.putInt("alpha", entry.water >>> 24);
++            color.putInt("red", entry.water >>> 16 & 255);
++            color.putInt("green", entry.water >>> 8 & 255);
++            color.putInt("blue", entry.water & 255);
++            biome.put("mapWaterColor", color);
++            if (entry.tags != null) {
++                final var tags = new ListTag<>(StringTag.class);
++                for (int index : entry.tags) {
++                    tags.add(new StringTag(strings.get(index)));
++                }
++                biome.put("tags", tags);
++            }
++        }
++        return new ServerBiomeRegistry(definitions, Collections.unmodifiableMap(custom));
++    }
++
++    private static float number(final ByteBuf input) {
++        final float value = input.readFloatLE();
++        if (!Float.isFinite(value)) {
++            throw new IllegalArgumentException("Non-finite biome data");
++        }
++        return value;
++    }
++
++    private static int length(final ByteBuf input, final int minimumBytes) {
++        final int start = input.readerIndex();
++        final long length = BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(input);
++        if (input.readerIndex() - start > 5 || length > input.readableBytes() / minimumBytes || length > NO_ID + 1) {
++            throw new IllegalArgumentException("Invalid biome list length");
++        }
++        return (int) length;
++    }
++
++    private record Entry(int id, float temperature, float downfall, float snow, float depth, float scale, int water, boolean rain, int[] tags) {
++    }
++
++    public static final class InvalidId extends IllegalArgumentException {
++        private final String[] arguments;
++
++        private InvalidId(final String key, final String... arguments) {
++            super("disconnectionScreen.biomeData." + key);
++            this.arguments = arguments;
++        }
++
++        public String[] arguments() {
++            return this.arguments.clone();
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 217164959c35a1957856e9fb84e5b2e3ff6719bb..d818ad7a724b91e45a8260af80bb355395596ab3 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -31,13 +31,14 @@ import com.viaversion.viaversion.api.minecraft.RegistryEntry;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.protocol.packet.State;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+-import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+ import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.protocols.base.ClientboundLoginPackets;
+ import com.viaversion.viaversion.protocols.base.v1_7.ClientboundBaseProtocol1_7;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundConfigurationPackets26_4;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
+ import net.pistonmaster.cubeconverter.resource.LanguageTable;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+@@ -67,6 +68,7 @@ import net.raphimc.viabedrock.protocol.types.primitive.TagType;
+ import java.util.*;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.Executor;
++import java.util.concurrent.TimeUnit;
+ import java.util.function.BooleanSupplier;
+ import java.util.function.Consumer;
+ import java.util.function.Function;
+@@ -77,56 +79,34 @@ public final class JoinPackets {
+ 
+     private static final TagType STRUCTURE_TAG = new TagType(() -> TagLimiter.create(8 << 20, 64));
+ 
+-    @SuppressWarnings("checkstyle:UnusedPrivateField")
+-    private static final PacketHandler BIOME_DEFINITION_LIST_HANDLER = wrapper -> {
+-        if (wrapper.isCancelled()) {
+-            return;
+-        }
+-
+-        // TODO: Check namespaced
+-        wrapper.user().get(GameSessionStorage.class).setBedrockBiomeDefinitions((CompoundTag) wrapper.read(BedrockTypes.NETWORK_TAG)); // biome definitions
+-    };
+-
+-    @SuppressWarnings("checkstyle:UnusedPrivateField")
+-    private static final PacketHandler COMPRESSED_BIOME_DEFINITION_LIST_HANDLER = wrapper -> {
+-        if (wrapper.isCancelled()) {
++    static void readBiomes(final PacketWrapper wrapper) {
++        wrapper.cancel();
++        final UserConnection user = wrapper.user();
++        final ByteBuf payload = Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
++        final ServerBiomeRegistry registry;
++        try {
++            registry = ServerBiomeRegistry.read(payload, BedrockProtocol.MAPPINGS.getBedrockBiomeDefinitions());
++        } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
++            user.remove(PendingBiomeJoin.class);
++            final LanguageTable texts = user.get(ResourcePackStorage.class).getTexts();
++            final String reason = e instanceof ServerBiomeRegistry.InvalidId error
++                    ? texts.translate(error.getMessage(), List.of(error.arguments()))
++                    : texts.get("disconnectionScreen.biomeData.MalformedData");
++            final PacketWrapper disconnect = PacketWrapper.create(ClientboundConfigurationPackets26_4.DISCONNECT, user);
++            PacketFactory.writeJavaDisconnect(disconnect, reason);
++            disconnect.send(BedrockProtocol.class);
+             return;
++        } finally {
++            payload.release();
+         }
+-
+-        // Compressed biome definitions are used for the clientside generation of the world. Should not be sent as we tell the server that the client doesn't support it.
+-        BedrockProtocol.kickForIllegalState(wrapper.user(), "Compressed biome definitions are not supported.");
+-    };
+-
+-    private static final PacketHandler REQUIRE_UNINITIALIZED_WORLD_HANDLER = wrapper -> {
+-        if (!wrapper.user().get(ChunkTracker.class).isEmpty()) {
+-            wrapper.cancel();
+-        } else if (!wrapper.user().get(EntityTracker.class).isEmpty()) {
+-            wrapper.cancel();
+-        }
+-
+-        if (wrapper.isCancelled()) {
+-            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Tried to change world properties after the world was already loaded");
++        if (registry != null) {
++            user.get(GameSessionStorage.class).setServerBiomes(registry);
+         }
+-    };
+-
+-    @SuppressWarnings("checkstyle:UnusedPrivateField")
+-    private static final PacketHandler RECONFIGURE_HANDLER = wrapper -> {
+-        if (wrapper.isCancelled()) {
+-            return;
++        final PendingBiomeJoin pending = user.get(PendingBiomeJoin.class);
++        if (pending != null) {
++            pending.finish(user);
+         }
+-        wrapper.cancel();
+-
+-        wrapper.user().put(new ChunkTracker(wrapper.user(), wrapper.user().get(ChunkTracker.class).getDimension()));
+-        if (wrapper.user().getProtocolInfo().protocolVersion().newerThanOrEqualTo(ProtocolVersion.v1_20_2)) {
+-            final PacketWrapper startConfiguration = PacketWrapper.create(ClientboundPackets26_4.START_CONFIGURATION, wrapper.user());
+-            startConfiguration.send(BedrockProtocol.class);
+-            wrapper.user().getProtocolInfo().setServerState(State.CONFIGURATION);
+-
+-            handleJavaClientGameJoin(wrapper.user());
+-        } else {
+-            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Skipping reconfigure packet as it is not supported by the client. This may cause issues.");
+-        }
+-    };
++    }
+ 
+     public static void register(final BedrockProtocol protocol) {
+         protocol.registerClientbound(ClientboundBedrockPackets.TICKING_AREAS_LOAD_STATUS, null, wrapper -> {
+@@ -426,20 +406,8 @@ public final class JoinPackets {
+             }, State.PLAY, (PacketHandler) PacketWrapper::cancel // Bedrock client ignores multiple start game packets
+         );
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.BIOME_DEFINITION_LIST,
+-            // Biomes are technically data driven, but the client seems to ignore most of the defined data and instead uses hardcoded values.
+-            State.CONFIGURATION, new PacketHandlers() {
+-                @Override
+-                protected void register() {
+-                    handler(PacketWrapper::cancel);
+-                }
+-            }, State.PLAY, new PacketHandlers() {
+-                @Override
+-                protected void register() {
+-                    handler(REQUIRE_UNINITIALIZED_WORLD_HANDLER);
+-                    handler(PacketWrapper::cancel);
+-                }
+-            }
+-        );
++            State.CONFIGURATION, (PacketHandler) JoinPackets::readBiomes,
++            State.PLAY, (PacketHandler) PacketWrapper::cancel); // Java registry IDs are frozen once sent.
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.DIMENSION_DATA,
+             State.CONFIGURATION, (PacketHandler) wrapper -> {
+                 wrapper.cancel();
+@@ -556,6 +524,16 @@ public final class JoinPackets {
+                 }
+                 finishJoin(user);
+             });
++        } else if (user.get(GameSessionStorage.class).getServerBiomes() == null) {
++            // Without a Java pack reload START_GAME can finish before the server sends the biome list.
++            // Keep world packets queued, but allow servers that omit the list to use the stock registry.
++            final PendingBiomeJoin pending = new PendingBiomeJoin(held == null ? new WorldPacketBuffer() : held);
++            user.put(pending);
++            user.put(pending.buffer());
++            user.getChannel().eventLoop().schedule(() -> pending.finish(user), 1, TimeUnit.SECONDS);
++            if (held != null) {
++                held.release(user);
++            }
+         } else {
+             if (held != null) {
+                 user.remove(WorldPacketBuffer.class);
+@@ -587,6 +565,7 @@ public final class JoinPackets {
+         final CommandsStorage commandsStorage = user.get(CommandsStorage.class);
+         final ClientPlayerEntity clientPlayer = user.get(EntityTracker.class).getClientPlayer();
+ 
++        chunkTracker.updateBiomeRegistry(gameSession.getJavaRegistries());
+         for (Map.Entry<String, Tag> registry : gameSession.getJavaRegistries().entrySet()) {
+             final CompoundTag registryTag = (CompoundTag) registry.getValue();
+             final PacketWrapper registryData = PacketWrapper.create(ClientboundConfigurationPackets26_4.REGISTRY_DATA, user);
+@@ -840,4 +819,16 @@ public final class JoinPackets {
+     record PendingStructures(CompoundTag rules) implements StorableObject {
+     }
+ 
++    private record PendingBiomeJoin(WorldPacketBuffer buffer) implements StorableObject {
++        private void finish(final UserConnection user) {
++            if (user.get(PendingBiomeJoin.class) != this || user.get(WorldPacketBuffer.class) != this.buffer || !user.getChannel().isActive()) {
++                return;
++            }
++            user.remove(PendingBiomeJoin.class);
++            user.remove(WorldPacketBuffer.class);
++            finishJoin(user);
++            this.buffer.drain(user);
++        }
++    }
++
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+index 09686abdde2593ece127bb29a1e65cec16596920..33f4bab59205a57bb4a2675a0fcd94945019ab8f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+@@ -100,7 +100,7 @@ public class ChunkTracker extends StoredObject {
+     private final int minY;
+     private final int worldHeight;
+     private final boolean skyLight;
+-    private final Type<Chunk> chunkType;
++    private Type<Chunk> chunkType;
+     private final byte[] blockLightEmission;
+     private final byte[] blockOpacity;
+ 
+@@ -147,12 +147,11 @@ public class ChunkTracker extends StoredObject {
+         final CompoundTag registries = gameSession.getJavaRegistries();
+         final String dimensionKey = this.dimension.getKey();
+         final CompoundTag dimensionRegistry = registries.getCompoundTag(RegistryKeys.DIMENSION_TYPE);
+-        final CompoundTag biomeRegistry = registries.getCompoundTag(RegistryKeys.WORLDGEN_BIOME);
+         final CompoundTag dimensionTag = dimensionRegistry.getCompoundTag(dimensionKey);
+         this.minY = dimensionTag.getNumberTag("min_y").asInt();
+         this.worldHeight = dimensionTag.getNumberTag("height").asInt();
+         this.skyLight = dimensionTag.getNumberTag("has_skylight") != null && dimensionTag.getNumberTag("has_skylight").asByte() != 0;
+-        this.chunkType = new ChunkType26_4(this.worldHeight >> 4, MathUtil.ceilLog2(BedrockProtocol.MAPPINGS.getJavaBlockStates().size()), MathUtil.ceilLog2(biomeRegistry.size()));
++        this.updateBiomeRegistry(registries);
+ 
+         final ChunkTracker oldChunkTracker = user.get(ChunkTracker.class);
+         this.radius = oldChunkTracker != null ? oldChunkTracker.radius : user.get(ClientSettingsStorage.class).viewDistance();
+@@ -1290,6 +1289,11 @@ public class ChunkTracker extends StoredObject {
+         }
+     }
+ 
++    public void updateBiomeRegistry(final CompoundTag registries) {
++        final CompoundTag biomeRegistry = registries.getCompoundTag(RegistryKeys.WORLDGEN_BIOME);
++        this.chunkType = new ChunkType26_4(this.worldHeight >> 4, MathUtil.ceilLog2(BedrockProtocol.MAPPINGS.getJavaBlockStates().size()), MathUtil.ceilLog2(biomeRegistry.size()));
++    }
++
+     public Dimension getDimension() {
+         return this.dimension;
+     }
+@@ -1613,10 +1617,11 @@ public class ChunkTracker extends StoredObject {
+             remappedSection.addPalette(PaletteType.BIOMES, remappedBiomePalette);
+ 
+             if (biomePalette != null) {
++                final GameSessionStorage session = this.user().get(GameSessionStorage.class);
+                 remappedBiomePalette.replaceIds(bedrockBiome -> {
+-                    final String bedrockBiomeName = BedrockProtocol.MAPPINGS.getBedrockBiomes().inverse().get(bedrockBiome);
+-                    if (bedrockBiomeName != null) {
+-                        return BedrockProtocol.MAPPINGS.getJavaBiomes().get(bedrockBiomeName);
++                    final Integer javaId = session.javaBiomeId(bedrockBiome);
++                    if (javaId != null) {
++                        return javaId;
+                     } else {
+                         ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing biome: " + bedrockBiome);
+                         return BedrockProtocol.MAPPINGS.getJavaBiomes().get("the_void");
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 2e92d22c9c458b1945ceab824bae277da90b322e..5b6717fef909bcbbafedab16bd4c824d89129e68 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -26,6 +26,7 @@ import com.viaversion.viaversion.util.Key;
+ import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.model.DimensionDefinition;
++import net.raphimc.viabedrock.protocol.model.ServerBiomeRegistry;
+ import net.raphimc.viabedrock.protocol.model.BaseGameVersion;
+ import net.raphimc.viabedrock.protocol.data.JavaRegistries;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GeneratorType;
+@@ -45,7 +46,8 @@ public class GameSessionStorage extends StoredObject {
+ 
+     private String bedrockBaseGameVersionText = "";
+     private CompoundTag javaRegistries;
+-    private CompoundTag bedrockBiomeDefinitions = BedrockProtocol.MAPPINGS.getBedrockBiomeDefinitions();
++    private ServerBiomeRegistry serverBiomes;
++    private Map<Integer, Integer> customBiomeIds = Map.of();
+     private final Map<String, DimensionDefinition> bedrockDimensionDefinitions = new HashMap<>();
+     private final Set<String> availableEntityIdentifiers = new HashSet<>(BedrockProtocol.MAPPINGS.getBedrockEntities().keySet());
+     private final Map<String, EntityTypes26_4> entityBaseTypes = new HashMap<>();
+@@ -96,14 +98,29 @@ public class GameSessionStorage extends StoredObject {
+     }
+ 
+     public CompoundTag getBedrockBiomeDefinitions() {
+-        return this.bedrockBiomeDefinitions;
++        return this.serverBiomes == null ? BedrockProtocol.MAPPINGS.getBedrockBiomeDefinitions() : this.serverBiomes.definitions();
+     }
+ 
+-    public void setBedrockBiomeDefinitions(final CompoundTag bedrockBiomeDefinitions) {
+-        this.bedrockBiomeDefinitions = bedrockBiomeDefinitions;
++    public ServerBiomeRegistry getServerBiomes() {
++        return this.serverBiomes;
++    }
++
++    public void setServerBiomes(final ServerBiomeRegistry registry) {
++        this.serverBiomes = registry;
++        final Map<Integer, Integer> ids = new HashMap<>();
++        final int firstId = BedrockProtocol.MAPPINGS.getJavaBiomes().size();
++        for (int id : registry.customBiomes().keySet()) {
++            ids.put(id, firstId + ids.size());
++        }
++        this.customBiomeIds = ids;
+         this.javaRegistries = null;
+     }
+ 
++    public Integer javaBiomeId(final int bedrockId) {
++        final String name = BedrockProtocol.MAPPINGS.getBedrockBiomes().inverse().get(bedrockId);
++        return name != null ? BedrockProtocol.MAPPINGS.getJavaBiomes().get(name) : this.customBiomeIds.get(bedrockId);
++    }
++
+     public Map<String, DimensionDefinition> getBedrockDimensionDefinitions() {
+         return this.bedrockDimensionDefinitions;
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerBiomeRegistryTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerBiomeRegistryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e698b50299ed08c3175f3d14508be307d53306e8
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerBiomeRegistryTest.java
+@@ -0,0 +1,142 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.google.common.collect.HashBiMap;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.ServerBiomeRegistry;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.lang.reflect.Field;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class ServerBiomeRegistryTest {
++
++    @Test
++    void mapsSparseWorldIdsAfterStockBiomesAndKeepsOtherConnectionsUnchanged() throws Exception {
++        final CompoundTag defaults = new CompoundTag();
++        final CompoundTag plains = new CompoundTag();
++        plains.putDouble("temperature", 0.8);
++        plains.putDouble("ashDensity", 0.125);
++        defaults.put("minecraft:plains", plains);
++        final var previous = new HashMap<Field, Object>();
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            for (var entry : Map.of("bedrockBiomeDefinitions", defaults, "bedrockBiomes", HashBiMap.create(Map.of("plains", 1)),
++                    "javaBiomes", HashBiMap.create(Map.of("the_void", 0, "plains", 1)), "bedrockEntities", HashBiMap.create()).entrySet()) {
++                final var field = BedrockProtocol.MAPPINGS.getClass().getDeclaredField(entry.getKey());
++                field.setAccessible(true);
++                previous.put(field, field.get(BedrockProtocol.MAPPINGS));
++                field.set(BedrockProtocol.MAPPINGS, entry.getValue());
++            }
++            final var user = mock(UserConnection.class);
++            final var session = new GameSessionStorage(user);
++            when(user.get(GameSessionStorage.class)).thenReturn(session);
++            bytes.writeByte(3);
++            entry(bytes, 2, 30005);
++            entry(bytes, 0, 65535);
++            entry(bytes, 1, 65534);
++            strings(bytes);
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.BIOME_DEFINITION_LIST, bytes, user);
++            JoinPackets.readBiomes(packet);
++            assertTrue(packet.isCancelled());
++            assertEquals(1, session.javaBiomeId(1));
++            assertEquals(2, session.javaBiomeId(65534));
++            assertEquals(3, session.javaBiomeId(30005));
++            assertNull(session.javaBiomeId(30000));
++            final CompoundTag updated = session.getBedrockBiomeDefinitions().getCompoundTag("minecraft:plains");
++            assertEquals(0.25, updated.getDoubleTag("temperature").asDouble());
++            assertEquals(0.125, updated.getDoubleTag("ashDensity").asDouble());
++            assertEquals("cold", updated.getListTag("tags").get(0).getValue());
++            final var other = new GameSessionStorage(mock(UserConnection.class));
++            assertNull(other.javaBiomeId(65534));
++            assertEquals(0.8, other.getBedrockBiomeDefinitions().getCompoundTag("minecraft:plains").getDoubleTag("temperature").asDouble());
++        } finally {
++            bytes.release();
++            for (var entry : previous.entrySet()) {
++                entry.getKey().set(BedrockProtocol.MAPPINGS, entry.getValue());
++            }
++        }
++    }
++
++    @Test
++    void assignsImplicitIdsByStringIndexAndRejectsConflictingAssignments() {
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            bytes.writeByte(2);
++            entry(bytes, 2, 65535);
++            entry(bytes, 1, 65535);
++            strings(bytes);
++            assertEquals(Map.of(30000, "test:snow", 30001, "test:ice"), ServerBiomeRegistry.read(bytes, new CompoundTag()).customBiomes());
++            for (int id : List.of(65535, 29999, 30000)) {
++                bytes.clear().writeByte(2);
++                entry(bytes, 1, 30000);
++                entry(bytes, 2, id);
++                strings(bytes);
++                assertThrows(ServerBiomeRegistry.InvalidId.class, () -> ServerBiomeRegistry.read(bytes, new CompoundTag()));
++            }
++        } finally {
++            bytes.release();
++        }
++    }
++
++    @Test
++    void rejectsTruncatedTablesAndOutOfRangeReferences() {
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            bytes.writeByte(1);
++            entry(bytes, 1, 65535);
++            strings(bytes);
++            bytes.writerIndex(bytes.writerIndex() - 1);
++            assertThrows(IllegalArgumentException.class, () -> ServerBiomeRegistry.read(bytes, new CompoundTag()));
++            bytes.clear().writeByte(1);
++            entry(bytes, 4, 65535);
++            strings(bytes);
++            assertThrows(IndexOutOfBoundsException.class, () -> ServerBiomeRegistry.read(bytes, new CompoundTag()));
++        } finally {
++            bytes.release();
++        }
++    }
++
++    private static void entry(final ByteBuf bytes, final int name, final int id) {
++        bytes.writeShortLE(name).writeShortLE(id).writeFloatLE(0.25F).writeFloatLE(0.75F).writeFloatLE(0F)
++                .writeFloatLE(-1F).writeFloatLE(0.1F).writeIntLE(0xA51787D4).writeBoolean(true);
++        bytes.writeBoolean(true).writeByte(1).writeShortLE(3).writeBoolean(false);
++    }
++
++    private static void strings(final ByteBuf bytes) {
++        bytes.writeByte(4);
++        for (String value : List.of("minecraft:plains", "test:snow", "test:ice", "cold")) {
++            BedrockTypes.STRING.write(bytes, value);
++        }
++    }
++
++}
