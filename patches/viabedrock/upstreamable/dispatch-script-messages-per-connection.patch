@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 07:06:40 +0100
+Subject: [PATCH] feat(protocol): dispatch script messages per connection
+
+Protocol 2259 carries a message ID and value as separate strings. Bedrock 1.26.70.3 forwards the pair at 0x1479efdd0 to the client dispatcher, which drains nested messages after the current listener pass. Stop each pass on a consumed message.
+
+Keep listeners local to the session. Expose explicit sends corresponding to 0x14bbe3780 without forwarding arbitrary Java plugin traffic or automatically replying to inbound messages.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 79e18865e50ad69b3cc75c8ff126058a049c6e79..72b028d79e1ad77948e936742fc2a0e1b087f3bd 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -180,6 +180,7 @@ public class BedrockProtocol
+         user.put(new ClientSettingsStorage("en_us", 12, 0, true, (short) 127, 1, false, true, 0));
+         user.put(new ChunkRadiusNegotiation(user));
+         user.put(new GameSessionStorage(user));
++        user.put(new ScriptMessageStorage(user));
+         user.put(new SimulationTimer());
+         user.put(new WorldClockTracker());
+         user.put(new VoxelShapeRegistry());
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+index 7590c41f658440c050cc419b93c79c5483e4ec14..5e104da6c318ee39446ba80a961009a0e8a36908 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+@@ -31,6 +31,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SimulationTy
+ import net.raphimc.viabedrock.protocol.storage.BlobCache;
+ import net.raphimc.viabedrock.protocol.storage.GameRulesStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.ScriptMessageStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import java.util.LinkedHashMap;
+@@ -39,6 +40,12 @@ import java.util.Map;
+ public final class PlayPackets {
+ 
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.SCRIPT_MESSAGE, null, wrapper -> {
++            wrapper.cancel();
++            final String id = wrapper.read(BedrockTypes.STRING);
++            final String value = wrapper.read(BedrockTypes.STRING);
++            wrapper.user().get(ScriptMessageStorage.class).receive(id, value);
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.SIMULATION_TYPE, null, wrapper -> {
+             wrapper.cancel();
+             final SimulationType type = SimulationType.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+index 81c76f5695e27e8cd929fdefd2054f3364db2eda..48b9ce3c58273609e6051f8f6f45f0b925dba3fb 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+@@ -36,7 +36,6 @@ public final class UnhandledPackets {
+         protocol.cancelClientbound(ClientboundBedrockPackets.EDUCATION_SETTINGS); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.CODE_BUILDER); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.EDU_URI_RESOURCE); // Not relevant (Education Edition)
+-        protocol.cancelClientbound(ClientboundBedrockPackets.SCRIPT_MESSAGE); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.LESSON_PROGRESS); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.PLAYER_VIDEO_CAPTURE); // Not possible in Java Edition
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ScriptMessageStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ScriptMessageStorage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f3cc64cf8275a7402588e021d99a79b57f9d74f
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ScriptMessageStorage.java
+@@ -0,0 +1,80 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StoredObject;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++import java.util.ArrayDeque;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.function.BiPredicate;
++
++public final class ScriptMessageStorage extends StoredObject {
++
++    private final CopyOnWriteArrayList<BiPredicate<String, String>> listeners = new CopyOnWriteArrayList<>();
++    private final ArrayDeque<Message> pending = new ArrayDeque<>();
++
++    public ScriptMessageStorage(final UserConnection user) {
++        super(user);
++    }
++
++    /** Return false from a listener to stop delivery of the current message. */
++    public AutoCloseable listen(final BiPredicate<String, String> listener) {
++        this.listeners.add(listener);
++        return () -> this.listeners.remove(listener);
++    }
++
++    public void receive(final String id, final String value) {
++        if (this.listeners.isEmpty()) {
++            return;
++        }
++        // Keep the head until dispatch finishes so nested messages follow the current one.
++        this.pending.addLast(new Message(id, value));
++        if (this.pending.size() > 1) {
++            return;
++        }
++        try {
++            while (!this.pending.isEmpty()) {
++                final Message message = this.pending.getFirst();
++                for (final var listener : this.listeners) {
++                    if (!listener.test(message.id(), message.value())) {
++                        break;
++                    }
++                }
++                this.pending.removeFirst();
++            }
++        } finally {
++            this.pending.clear();
++        }
++    }
++
++    public void send(final String id, final String value) {
++        final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.SCRIPT_MESSAGE, this.user());
++        packet.write(BedrockTypes.STRING, id);
++        packet.write(BedrockTypes.STRING, value);
++        packet.sendToServer(BedrockProtocol.class);
++    }
++
++    private record Message(String id, String value) {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ScriptMessagePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ScriptMessagePacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8549b1276f84e2847bf074b10c872b2af024f453
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ScriptMessagePacketTest.java
+@@ -0,0 +1,106 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.exception.InformativeException;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import net.raphimc.viabedrock.protocol.storage.ScriptMessageStorage;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class ScriptMessagePacketTest {
++
++    @Test
++    void deliversCompleteMessagesInOrderWithoutEchoingOrCrossingConnections() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        PlayPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.SCRIPT_MESSAGE), isNull(), handler.capture());
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        final var messages = new ScriptMessageStorage(user);
++        when(user.get(ScriptMessageStorage.class)).thenReturn(messages);
++        final var events = new ArrayList<String>();
++        messages.listen((id, value) -> {
++            events.add(id);
++            if (id.equals("demo:outer")) {
++                messages.receive("demo:nested", "");
++                return true;
++            }
++            return false;
++        });
++        final var listener = messages.listen((id, value) -> events.add(value));
++        final var bytes = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING.write(bytes, "demo:outer");
++            BedrockTypes.STRING.write(bytes, "猫\0data");
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.SCRIPT_MESSAGE, bytes, user);
++            handler.getValue().handle(packet);
++            assertTrue(packet.isCancelled());
++            assertFalse(bytes.isReadable());
++            assertEquals(List.of("demo:outer", "猫\0data", "demo:nested"), events);
++            listener.close();
++            events.clear();
++            new ScriptMessageStorage(mock(UserConnection.class)).receive("demo:other", "other");
++            bytes.clear();
++            BedrockTypes.STRING.write(bytes, "demo:partial");
++            bytes.writeByte(5).writeByte(1);
++            final var partial = new PacketWrapperImpl(ClientboundBedrockPackets.SCRIPT_MESSAGE, bytes, user);
++            assertThrows(InformativeException.class, () -> handler.getValue().handle(partial));
++            assertTrue(events.isEmpty());
++            messages.receive("demo:outer", "after");
++            assertEquals(List.of("demo:outer", "demo:nested"), events);
++        } finally {
++            bytes.release();
++        }
++    }
++
++    @Test
++    void sendsOnlyExplicitMessagesWithTheIdBeforeTheValue() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var messages = new ScriptMessageStorage(user);
++        final var packet = mock(PacketWrapper.class);
++        try (var wrappers = mockStatic(PacketWrapper.class)) {
++            wrappers.when(() -> PacketWrapper.create(ServerboundBedrockPackets.SCRIPT_MESSAGE, user)).thenReturn(packet);
++            messages.receive("demo:incoming", "no response");
++            wrappers.verifyNoInteractions();
++            messages.send("demo:reply", "壱");
++            final var order = inOrder(packet);
++            order.verify(packet).write(BedrockTypes.STRING, "demo:reply");
++            order.verify(packet).write(BedrockTypes.STRING, "壱");
++            order.verify(packet).sendToServer(BedrockProtocol.class);
++            order.verifyNoMoreInteractions();
++        }
++    }
++
++}
