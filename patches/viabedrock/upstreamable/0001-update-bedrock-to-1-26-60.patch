@@ -34,6 +34,13 @@ both absent and present. The captured Dimension Clash payload consumes
 exactly when decoded with the single presence string. Raw captures remain
 private.
 
+Validate the complete dimension map before applying an Overworld change.
+Bedrock 1.26.70.3 reads the generator at record offset 0x10 (0x143d837a2).
+The handler at 0x143efbb10 accepts aligned Void bounds from -512 to 512
+and checks the exact minimum and range pairs (0, 256) and (-64, 320)
+for other generators. Reject conflicting records and invalid heights
+before publishing a registry that Java cannot use.
+
 diff --git a/Data Asset Sources.md b/Data Asset Sources.md
 index 7880e890afdbb6a9be81067369aad8643bc7446b..7c640298b6b7ada99743253e9c09cdea4bc61aa1 100644
 --- a/Data Asset Sources.md	
@@ -402,7 +409,7 @@ index acc8e29b94d1e2c913fa014b44ba96ead04b9ee3..0dc7dcdd84f56be2e2baeb1c8cecc12c
              if (clientPlayer.blockBreakingInfo() != null) {
                  if (!gameSession.isBlockBreakingServerAuthoritative()) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
-index f48aada7075efce6998a8c5d520d9238d123b0ff..d070a43d19fa03c26b9361d6afaafca922321ad0 100644
+index f48aada7075efce6998a8c5d520d9238d123b0ff..b7c96b0b72e5ec095c9d80c1e7b1289d78bc23f7 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 @@ -31,7 +31,6 @@ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
@@ -461,10 +468,14 @@ index f48aada7075efce6998a8c5d520d9238d123b0ff..d070a43d19fa03c26b9361d6afaafca9
                  wrapper.read(BedrockTypes.STRING); // server id
                  wrapper.read(BedrockTypes.STRING); // scenario id
                  wrapper.read(BedrockTypes.STRING); // world id
-@@ -437,16 +406,9 @@ public final class JoinPackets {
-                 final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // entry count
-                 for (int i = 0; i < count; i++) {
-                     final String dimensionIdentifier = wrapper.read(BedrockTypes.STRING); // dimension identifier
+@@ -433,21 +402,18 @@ public final class JoinPackets {
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.DIMENSION_DATA,
+             State.CONFIGURATION, (PacketHandler) wrapper -> {
+                 wrapper.cancel();
+-                final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
+-                final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // entry count
+-                for (int i = 0; i < count; i++) {
+-                    final String dimensionIdentifier = wrapper.read(BedrockTypes.STRING); // dimension identifier
 -                    final int minimumHeight = wrapper.read(BedrockTypes.VAR_INT); // minimum height
 -                    final int maximumHeight = minimumHeight + wrapper.read(BedrockTypes.VAR_INT); // maximum height
 -                    wrapper.read(BedrockTypes.VAR_INT); // generator type
@@ -475,13 +486,23 @@ index f48aada7075efce6998a8c5d520d9238d123b0ff..d070a43d19fa03c26b9361d6afaafca9
 -                    wrapper.read(Types.BOOLEAN); // render clouds
 -                    if (dimensionIdentifier.equals(Dimension.OVERWORLD.getKey())) { // Bedrock client currently only supports overworld
 -                        gameSession.putBedrockDimensionDefinition(dimensionIdentifier, new IntIntImmutablePair(minimumHeight, maximumHeight));
-+                    final DimensionDefinition definition = readDimensionDefinition(wrapper);
-+                    if (dimensionIdentifier.equals(Dimension.OVERWORLD.getKey())) { // Only Overworld overrides currently map to Java
-+                        gameSession.putBedrockDimensionDefinition(dimensionIdentifier, definition);
-                     }
+-                    }
++                final DimensionDefinition overworld;
++                try {
++                    overworld = readOverworldDefinition(wrapper);
++                } catch (IllegalArgumentException | ArithmeticException e) {
++                    final PacketWrapper disconnect = PacketWrapper.create(ClientboundConfigurationPackets26_4.DISCONNECT, wrapper.user());
++                    final ResourcePackStorage packs = wrapper.user().get(ResourcePackStorage.class);
++                    PacketFactory.writeJavaDisconnect(disconnect, packs.getTexts().get("disconnectionScreen.invalidOverworldDimensionHeights"));
++                    disconnect.send(BedrockProtocol.class);
++                    return;
++                }
++                if (overworld != null) {
++                    wrapper.user().get(GameSessionStorage.class).putBedrockDimensionDefinition(Dimension.OVERWORLD.getKey(), overworld);
                  }
              }, State.PLAY, (PacketHandler) PacketWrapper::cancel // Bedrock client ignores dimension data after start game
-@@ -637,6 +599,53 @@ public final class JoinPackets {
+         );
+@@ -637,6 +603,87 @@ public final class JoinPackets {
          setTime.send(BedrockProtocol.class, false);
      }
  
@@ -520,16 +541,50 @@ index f48aada7075efce6998a8c5d520d9238d123b0ff..d070a43d19fa03c26b9361d6afaafca9
 +        }
 +    }
 +
-+    static DimensionDefinition readDimensionDefinition(final PacketWrapper wrapper) {
++    static DimensionDefinition readOverworldDefinition(final PacketWrapper wrapper) {
++        final long count = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++        if (count < 0 || count > Integer.MAX_VALUE) {
++            throw new IllegalArgumentException("Invalid dimension count");
++        }
++        DimensionDefinition overworld = null;
++        for (int i = 0; i < count; i++) {
++            final String key = wrapper.read(BedrockTypes.STRING);
++            final boolean isOverworld = Dimension.OVERWORLD.getKey().equals(key);
++            final DimensionDefinition definition = readDimensionDefinition(wrapper, isOverworld);
++            if (isOverworld) {
++                if (overworld != null) {
++                    throw new IllegalArgumentException("Duplicate Overworld definition");
++                }
++                overworld = definition;
++            }
++        }
++        if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++            throw new IllegalArgumentException("Trailing dimension data");
++        }
++        return overworld;
++    }
++
++    static DimensionDefinition readDimensionDefinition(final PacketWrapper wrapper, final boolean overworld) {
 +        final int minimumY = wrapper.read(BedrockTypes.VAR_INT);
 +        final int heightRange = wrapper.read(BedrockTypes.VAR_INT);
-+        wrapper.read(BedrockTypes.VAR_INT); // generator type
++        final int generator = wrapper.read(BedrockTypes.VAR_INT); // generator type
 +        wrapper.read(BedrockTypes.VAR_INT); // dimension type
 +        wrapper.read(BedrockTypes.UUID); // pack id
 +        wrapper.read(BedrockTypes.STRING); // default biome
 +        final int cloudHeight = wrapper.read(BedrockTypes.VAR_INT);
 +        final boolean renderClouds = wrapper.read(Types.BOOLEAN);
-+        return new DimensionDefinition(minimumY, heightRange, cloudHeight, renderClouds);
++        final DimensionDefinition definition = new DimensionDefinition(minimumY, heightRange, cloudHeight, renderClouds);
++        if (overworld) {
++            // The Void generator permits section-aligned custom bounds. Other generators use two fixed pairs.
++            if (generator == GeneratorType.Void.getValue()) {
++                if (minimumY < -512 || definition.maximumY() > 512 || (minimumY & 15) != 0 || (heightRange & 15) != 0) {
++                    throw new IllegalArgumentException("Invalid Void world height");
++                }
++            } else if (!(minimumY == 0 && heightRange == 256 || minimumY == -64 && heightRange == 320)) {
++                throw new IllegalArgumentException("Invalid Overworld height");
++            }
++        }
++        return definition;
 +    }
 +
      private JoinPackets() {
@@ -1553,10 +1608,10 @@ index 0000000000000000000000000000000000000000..518b9996ff102cfc912fc30399242c8e
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionDataPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionDataPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..83a833e8d5209af435c6d495303d3d74146ad02a
+index 0000000000000000000000000000000000000000..a039e5e79b4af352125443a42a559d93ff03f3bd
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionDataPacketTest.java
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,156 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1597,7 +1652,7 @@ index 0000000000000000000000000000000000000000..83a833e8d5209af435c6d495303d3d74
 +                try {
 +                    buffer.writeByte(77);
 +                    final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.DIMENSION_DATA, buffer, null);
-+                    final var decoded = JoinPackets.readDimensionDefinition(wrapper);
++                    final var decoded = JoinPackets.readDimensionDefinition(wrapper, false);
 +                    assertEquals(range[0], decoded.minimumY());
 +                    assertEquals(range[1], decoded.height());
 +                    assertEquals(range[0] + range[1], decoded.maximumY());
@@ -1618,7 +1673,7 @@ index 0000000000000000000000000000000000000000..83a833e8d5209af435c6d495303d3d74
 +            final ByteBuf buffer = definition(-64, range, 192, true);
 +            try {
 +                final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.DIMENSION_DATA, buffer, null);
-+                assertThrows(IllegalArgumentException.class, () -> JoinPackets.readDimensionDefinition(wrapper));
++                assertThrows(IllegalArgumentException.class, () -> JoinPackets.readDimensionDefinition(wrapper, false));
 +            } finally {
 +                buffer.release();
 +            }
@@ -1630,7 +1685,7 @@ index 0000000000000000000000000000000000000000..83a833e8d5209af435c6d495303d3d74
 +        final ByteBuf buffer = definition(Integer.MAX_VALUE - 15, 16, 0, false);
 +        try {
 +            final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.DIMENSION_DATA, buffer, null);
-+            assertThrows(ArithmeticException.class, () -> JoinPackets.readDimensionDefinition(wrapper));
++            assertThrows(ArithmeticException.class, () -> JoinPackets.readDimensionDefinition(wrapper, false));
 +        } finally {
 +            buffer.release();
 +        }
@@ -1642,7 +1697,7 @@ index 0000000000000000000000000000000000000000..83a833e8d5209af435c6d495303d3d74
 +            final ByteBuf buffer = definition(minimum, 16, 128, true);
 +            try {
 +                final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.DIMENSION_DATA, buffer, null);
-+                final var decoded = JoinPackets.readDimensionDefinition(wrapper);
++                final var decoded = JoinPackets.readDimensionDefinition(wrapper, false);
 +                assertEquals(minimum, decoded.minimumY());
 +                assertEquals(minimum + 16, decoded.maximumY());
 +            } finally {
@@ -1651,11 +1706,59 @@ index 0000000000000000000000000000000000000000..83a833e8d5209af435c6d495303d3d74
 +        }
 +    }
 +
++    @Test
++    void acceptsOnlyNativeOverworldPairsOrSectionAlignedVoidBounds() {
++        for (int[] row : new int[][]{{0, 256, 1}, {-64, 320, 2}, {-512, 1024, 5}, {32, 96, 5}}) {
++            final ByteBuf bytes = packet(row[0], row[1], row[2]);
++            try {
++                final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.DIMENSION_DATA, bytes, null);
++                final var overworld = JoinPackets.readOverworldDefinition(wrapper);
++                assertEquals(row[0] + row[1], overworld.maximumY());
++                assertEquals(192, overworld.cloudHeight());
++                assertTrue(overworld.renderClouds());
++            } finally {
++                bytes.release();
++            }
++        }
++        for (int[] row : new int[][]{{0, 320, 1}, {-64, 384, 2}, {-528, 32, 5}, {496, 32, 5}, {1, 16, 5}, {0, 17, 5}}) {
++            final ByteBuf bytes = packet(row[0], row[1], row[2]);
++            try {
++                final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.DIMENSION_DATA, bytes, null);
++                assertThrows(IllegalArgumentException.class, () -> JoinPackets.readOverworldDefinition(wrapper));
++            } finally {
++                bytes.release();
++            }
++        }
++    }
++
++    @Test
++    void rejectsConflictingEntriesBeforeReturningAnOverworldOverride() {
++        final ByteBuf bytes = packet(0, 256, 1);
++        try {
++            bytes.setByte(0, 2);
++            BedrockTypes.STRING.write(bytes, "minecraft:overworld");
++            writeDefinition(bytes, -64, 320, 192, false, 1);
++            final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.DIMENSION_DATA, bytes, null);
++            assertThrows(IllegalArgumentException.class, () -> JoinPackets.readOverworldDefinition(wrapper));
++        } finally {
++            bytes.release();
++        }
++    }
++
++    private static ByteBuf packet(final int minimum, final int range, final int generator) {
++        final ByteBuf bytes = Unpooled.buffer().writeByte(1);
++        BedrockTypes.STRING.write(bytes, "minecraft:overworld");
++        return writeDefinition(bytes, minimum, range, 192, true, generator);
++    }
++
 +    private static ByteBuf definition(final int minimum, final int range, final int cloudHeight, final boolean clouds) {
-+        final ByteBuf buffer = Unpooled.buffer();
++        return writeDefinition(Unpooled.buffer(), minimum, range, cloudHeight, clouds, 1);
++    }
++
++    private static ByteBuf writeDefinition(final ByteBuf buffer, final int minimum, final int range, final int cloudHeight, final boolean clouds, final int generator) {
 +        BedrockTypes.VAR_INT.writePrimitive(buffer, minimum);
 +        BedrockTypes.VAR_INT.writePrimitive(buffer, range);
-+        BedrockTypes.VAR_INT.writePrimitive(buffer, 1); // generator
++        BedrockTypes.VAR_INT.writePrimitive(buffer, generator); // generator
 +        BedrockTypes.VAR_INT.writePrimitive(buffer, 0); // dimension type
 +        BedrockTypes.UUID.write(buffer, UUID.randomUUID());
 +        BedrockTypes.STRING.write(buffer, "minecraft:plains");
