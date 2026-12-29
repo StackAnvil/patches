@@ -13,7 +13,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-skins:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-skins:0.2.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class SkinImagesExample {
 ```
 
 ## Host responsibilities
+
+Feed ordered fragments to `SkinTransfer` and keep one `SkinUpdates` queue per connection. Apply the server restrictions and flush snapshots after channel negotiation.
 
 Decode skin images and geometry, then supply the frame dimensions to `SkinFrames`. Upload the selected frame and manage GPU texture lifetimes.
 

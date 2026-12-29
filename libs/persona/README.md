@@ -1,5 +1,7 @@
 # Persona
 
+Use `LimbSide` to preserve recipe flags when changing arms or legs. Send the edit request from `CharacterProfiles` and update the local profile after confirmation.
+
 Convert a Bedrock Character Creator preview from binary glTF (GLB) to a texture atlas, geometry JSON and a resource patch. Assemble equipped pieces and animated layers without Minecraft or ViaBedrock.
 
 Parse account slots and prepare copy, selection and deletion requests with `CharacterProfiles`. Use `AppearanceFiles` to save PNGs. The host authenticates the account and submits changes.
@@ -13,7 +15,7 @@ repositories {
         content { includeModule("net.pistonmaster.stackanvil", "persona") }
     }
 }
-dependencies { implementation("net.pistonmaster.stackanvil:persona:0.2.0") }
+dependencies { implementation("net.pistonmaster.stackanvil:persona:0.3.0") }
 ```
 
 ```java

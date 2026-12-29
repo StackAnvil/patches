@@ -247,6 +247,13 @@ export const sharedBedrockLibraries = [
   "bedrock-blocks",
   "bedrock-inventory",
   "bedrock-maps",
+  "bedrock-chunks",
+  "bedrock-attributes",
+  "bedrock-structures",
+  "bedrock-dialogue",
+  "bedrock-skins",
+  "bedrock-audio",
+  "bedrock-assets",
   "bedrock-shapes",
   "bedrock-text",
   "bedrock-commands",
@@ -262,16 +269,14 @@ function libraryArguments(repository: string, id: string): string[] {
     id === "viafabricplus-bedrock"
       ? [
           ...sharedBedrockLibraries,
-          "bedrock-assets",
           "bedrock-realms",
           "bedrock-social",
-          "bedrock-skins",
+          "bedrock-animation",
           "bedrock-party",
           "bedrock-emotes",
           "bedrock-marketplace",
           "bedrock-particles",
           "persona",
-          "bedrock-audio",
           "oreui",
         ]
       : id === "viabedrock" || id === "viaproxy"

@@ -12,12 +12,14 @@ identity across both paths.
 
 Bedrock 1.26.70.3 checks persona and custom skin restrictions separately in the server PlayerSkin handler at 0x1476647e1. Trust value 2 exempts classic skins. A restricted change can return a default skin from 0x143563050. End the pending upload on that response after delivering the authoritative appearance. Keep matching echoes authoritative and ignore empty player list entries for rejection because they can repeat older state.
 
+Enforce transfer bounds and snapshot ordering in bedrock-skins before dispatching client packets.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeSkinAssembler.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeSkinAssembler.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a940da28bef4b1afe459dd95b77786891189a363
+index 0000000000000000000000000000000000000000..2f2fe883eca233bc64b8f8b6f7e439011df3b658
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeSkinAssembler.java
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,54 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -37,43 +39,25 @@ index 0000000000000000000000000000000000000000..a940da28bef4b1afe459dd95b7778689
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.skins.SkinTransfer;
++
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.protocol.model.SkinData;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
-+import java.io.ByteArrayOutputStream;
-+import java.util.UUID;
-+
 +/** One ordered transfer per client connection. Allocate only bytes that actually arrive. */
 +public final class NativeSkinAssembler {
 +
-+    private UUID player;
-+    private UUID transfer;
-+    private boolean localPlayer;
-+    private int totalLength;
-+    private ByteArrayOutputStream bytes;
++    private final SkinTransfer transfer = new SkinTransfer();
 +
 +    public SkinData accept(final NativeSkinFragment fragment) {
-+        if (fragment.offset() == 0) {
-+            this.clear();
-+            this.player = fragment.player();
-+            this.transfer = fragment.transfer();
-+            this.localPlayer = fragment.localPlayer();
-+            this.totalLength = fragment.totalLength();
-+            this.bytes = new ByteArrayOutputStream(Math.min(this.totalLength, NativeSkinFragment.FRAGMENT_BYTES));
-+        }
-+        if (this.bytes == null || !fragment.player().equals(this.player) || !fragment.transfer().equals(this.transfer)
-+                || fragment.localPlayer() != this.localPlayer || fragment.totalLength() != this.totalLength || fragment.offset() != this.bytes.size()) {
-+            this.clear();
-+            throw new IllegalArgumentException("Out-of-order native skin fragment");
-+        }
-+        this.bytes.writeBytes(fragment.data());
-+        if (this.bytes.size() != this.totalLength) {
++        final byte[] data = this.transfer.accept(fragment.player(), fragment.transfer(), fragment.localPlayer(),
++                fragment.totalLength(), fragment.offset(), fragment.data());
++        if (data == null) {
 +            return null;
 +        }
-+        final ByteBuf buffer = Unpooled.wrappedBuffer(this.bytes.toByteArray());
-+        this.clear();
++        final ByteBuf buffer = Unpooled.wrappedBuffer(data);
 +        try {
 +            final SkinData skin = BedrockTypes.SKIN.read(buffer);
 +            if (buffer.isReadable()) {
@@ -86,10 +70,7 @@ index 0000000000000000000000000000000000000000..a940da28bef4b1afe459dd95b7778689
 +    }
 +
 +    public void clear() {
-+        this.player = null;
-+        this.transfer = null;
-+        this.totalLength = 0;
-+        this.bytes = null;
++        this.transfer.clear();
 +    }
 +
 +}
@@ -613,10 +594,10 @@ index c33df2aadf399045a62be152ec83ac7f1490c6d5..d91eae86bbd0a598ea1e08443a383619
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeSkinStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeSkinStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..32395de4210f888ddbc5ab9cc877ad2d1f944ed3
+index 0000000000000000000000000000000000000000..8799af07aac44ae49e75a03c1ea8e80b2bf95355
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeSkinStorage.java
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,131 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -635,6 +616,8 @@ index 0000000000000000000000000000000000000000..32395de4210f888ddbc5ab9cc877ad2d
 + * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +package net.raphimc.viabedrock.protocol.storage;
++
++import net.pistonmaster.stackanvil.skins.SkinUpdates;
 +
 +import com.viaversion.viaversion.api.connection.StoredObject;
 +import com.viaversion.viaversion.api.connection.UserConnection;
@@ -661,27 +644,21 @@ index 0000000000000000000000000000000000000000..32395de4210f888ddbc5ab9cc877ad2d
 +/** Keeps ordered wire snapshots until the Java play listener advertises native skin support. */
 +public final class NativeSkinStorage extends StoredObject {
 +
-+    private static final int MAX_PENDING_RECORDS = 10000;
-+    private static final long MAX_PENDING_BYTES = 128L * 1024 * 1024;
-+    private final Deque<Update> pending = new ArrayDeque<>();
-+    private long pendingBytes;
++    private final SkinUpdates<Update> pending = new SkinUpdates<>(update -> update.data().length);
 +    private final Deque<DeferredPacket> beforeJoin = new ArrayDeque<>();
 +    private long beforeJoinBytes;
 +    private boolean joined;
-+    private boolean personasDisabled;
-+    private boolean customSkinsDisabled;
 +
 +    public NativeSkinStorage(final UserConnection user) {
 +        super(user);
 +    }
 +
 +    public void setRestrictions(final boolean personasDisabled, final boolean customSkinsDisabled) {
-+        this.personasDisabled = personasDisabled;
-+        this.customSkinsDisabled = customSkinsDisabled;
++        this.pending.setRestrictions(personasDisabled, customSkinsDisabled);
 +    }
 +
 +    boolean restricted(final SkinData skin) {
-+        return skin.persona() ? this.personasDisabled : this.customSkinsDisabled && TrustedSkinFlag.getByName(skin.trustedSkinFlag()) != TrustedSkinFlag.True;
++        return this.pending.restricted(skin.persona(), !skin.persona() && TrustedSkinFlag.getByName(skin.trustedSkinFlag()) == TrustedSkinFlag.True);
 +    }
 +
 +    /** Player-list and skin packets can arrive before StartGame initializes their Java state. */
@@ -689,8 +666,8 @@ index 0000000000000000000000000000000000000000..32395de4210f888ddbc5ab9cc877ad2d
 +        if (type != ClientboundBedrockPackets.PLAYER_LIST && type != ClientboundBedrockPackets.PLAYER_SKIN) {
 +            throw new IllegalArgumentException("Not a skin or player-list packet");
 +        }
-+        if (this.joined || input.readableBytes() == 0 || this.beforeJoin.size() >= MAX_PENDING_RECORDS
-+                || this.beforeJoinBytes + input.readableBytes() > MAX_PENDING_BYTES) {
++        if (this.joined || input.readableBytes() == 0 || this.beforeJoin.size() >= SkinUpdates.MAX_PENDING_RECORDS
++                || this.beforeJoinBytes + input.readableBytes() > SkinUpdates.MAX_PENDING_BYTES) {
 +            throw new IllegalArgumentException("Invalid pre-join skin packet queue");
 +        }
 +        final byte[] payload = new byte[input.readableBytes()];
@@ -710,13 +687,8 @@ index 0000000000000000000000000000000000000000..32395de4210f888ddbc5ab9cc877ad2d
 +
 +    public void update(final UUID player, final boolean localPlayer, final SkinData skin) {
 +        final byte[] encoded = NativeSkinFragment.encode(skin);
-+        this.pending.addLast(new Update(player, localPlayer, encoded));
-+        this.pendingBytes += encoded.length;
-+        while (this.pendingBytes > MAX_PENDING_BYTES || this.pending.size() > MAX_PENDING_RECORDS) {
-+            final Update oldest = this.pending.removeFirst();
-+            this.pendingBytes -= oldest.data().length;
-+            ViaBedrock.getPlatform().getLogger().warning("Native skin negotiation cache is full; discarded pending skin for " + oldest.player());
-+        }
++        this.pending.add(new Update(player, localPlayer, encoded), oldest ->
++                ViaBedrock.getPlatform().getLogger().warning("Native skin negotiation cache is full; discarded pending skin for " + oldest.player()));
 +        this.flush();
 +    }
 +
@@ -747,12 +719,7 @@ index 0000000000000000000000000000000000000000..32395de4210f888ddbc5ab9cc877ad2d
 +                || !this.user().get(ChannelStorage.class).hasChannel(NativeSkinFragment.CHANNEL)) {
 +            return;
 +        }
-+        while (!this.pending.isEmpty()) {
-+            final Update update = this.pending.getFirst();
-+            send.accept(update);
-+            this.pendingBytes -= update.data().length;
-+            this.pending.removeFirst();
-+        }
++        this.pending.flush(send);
 +    }
 +
 +    private record DeferredPacket(ClientboundBedrockPackets type, byte[] payload) {

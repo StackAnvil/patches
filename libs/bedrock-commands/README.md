@@ -13,7 +13,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-commands:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-commands:0.2.0")
 }
 ```
 
@@ -30,6 +30,8 @@ class CommandArgumentsExample {
 ```
 
 ## Host responsibilities
+
+Use `CommandTree` to index nodes by identity, determine which arguments can end an overload and match completion prefixes with or without a namespace.
 
 Pass command text and the starting offset to `targetEnd`. Map invalid offsets to parser errors and filter completion candidates using `shouldSuggest`.
 

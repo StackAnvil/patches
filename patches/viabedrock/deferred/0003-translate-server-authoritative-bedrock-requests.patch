@@ -434,6 +434,8 @@ ingredients. Keep the existing combined section for automatic returns.
 
 Share prediction and rollback rules through bedrock-inventory. Container identity and authoritative revisions remain connection-specific.
 
+Share batch validation and recovery state while keeping authoritative packet handling in the connection.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -14839,35 +14841,49 @@ index fe3aa71934636b861144a527aea83b21313110ad..f14b773c3571f0e2402dbc4fb093305f
 +
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index ea62f079aa7e11c46088b85ad03174a6880bbc7f..310ee7dee5aae9fec11f9b97b248b9009ef725ad 100644
+index b34f5b31d841f8ea66a3e113968a0d913c79b364..d4d5bb6d8c2db067071a9202e90a2e2873a09fa1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-@@ -127,6 +127,7 @@ public class ChunkTracker extends StoredObject {
-     private BlockPosition requestBase;
-     private final Set<SubChunkPosition> pendingSubChunks = new HashSet<>();
+@@ -17,11 +17,11 @@
+  */
+ package net.raphimc.viabedrock.protocol.storage;
+ 
+-import net.pistonmaster.stackanvil.chunks.ChunkWindow;
++import net.pistonmaster.stackanvil.chunks.SubChunkRequests;
+ 
+ import net.pistonmaster.stackanvil.blocks.SecondaryPlant;
+ 
+-import net.pistonmaster.stackanvil.chunks.SubChunkRequests;
++import net.pistonmaster.stackanvil.chunks.ChunkWindow;
+ 
+ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.viaversion.api.connection.StoredObject;
+@@ -130,6 +130,7 @@ public class ChunkTracker extends StoredObject {
+ 
+     private final SubChunkRequests<SubChunkPosition, BlockPosition> subChunkRequests = new SubChunkRequests<>(this::compareSubChunkRequests);
      private final BlockPredictionQueue blockPredictions = new BlockPredictionQueue();
 +    private final DeferredContainerOpens deferredContainerOpens = new DeferredContainerOpens();
  
      private int centerX = 0;
      private int centerZ = 0;
-@@ -227,6 +228,7 @@ public class ChunkTracker extends StoredObject {
-             && position.chunkZ == chunkPos.chunkZ());
-         this.pendingSubChunks.removeIf(position -> position.chunkX == chunkPos.chunkX()
+@@ -224,6 +225,7 @@ public class ChunkTracker extends StoredObject {
+         this.chunks.remove(chunkKey);
+         this.subChunkRequests.forget(position -> position.chunkX == chunkPos.chunkX()
              && position.chunkZ == chunkPos.chunkZ());
 +        this.deferredContainerOpens.forgetChunk(chunkPos.chunkX(), chunkPos.chunkZ());
          this.dirtyChunks.remove(chunkKey);
          this.javaBlockStateCache.remove(chunkKey);
          this.secondaryWaterCache.remove(chunkKey);
-@@ -538,6 +540,8 @@ public class ChunkTracker extends StoredObject {
+@@ -533,6 +535,8 @@ public class ChunkTracker extends StoredObject {
      }
  
      public void retrySubChunk(final int chunkX, final int subChunkY, final int chunkZ) {
 +        // Native's subchunk callback erases a queued open whenever that subchunk is not loaded.
 +        this.deferredContainerOpens.forgetSubChunk(chunkX, subChunkY, chunkZ);
-         this.pendingSubChunks.remove(new SubChunkPosition(chunkX, subChunkY, chunkZ));
+         this.subChunkRequests.complete(new SubChunkPosition(chunkX, subChunkY, chunkZ));
          this.requestSubChunk(chunkX, subChunkY, chunkZ);
      }
-@@ -869,7 +873,29 @@ public class ChunkTracker extends StoredObject {
+@@ -864,7 +868,29 @@ public class ChunkTracker extends StoredObject {
          return NativeBlockSection.create(index -> palette.idAt(index & 15, index >> 8, index >> 4 & 15));
      }
  
@@ -15443,10 +15459,10 @@ index b532f6234c68b5f904c7916724518f605be870e1..740b13e91cbb733a75b0f29147535a10
          if (npcDialogue != null && npcDialogue.close(entity.uniqueId())) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestRecovery.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestRecovery.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d46f1b5bcb891140514877dae67c0bfeea271693
+index 0000000000000000000000000000000000000000..b6e67d8bc7a3375f8904ed58613e19379b7a220d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestRecovery.java
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,38 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -15466,72 +15482,22 @@ index 0000000000000000000000000000000000000000..d46f1b5bcb891140514877dae67c0bfe
 + */
 +package net.raphimc.viabedrock.protocol.storage;
 +
++import net.pistonmaster.stackanvil.inventory.RequestRecovery;
++
 +import net.raphimc.viabedrock.api.model.container.Container;
 +import net.raphimc.viabedrock.api.model.container.player.ArmorContainer;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
 +import net.raphimc.viabedrock.api.model.container.player.OffhandContainer;
 +
-+final class InventoryRequestRecovery {
-+
-+    private long startedAtNanos;
-+    private boolean inventoryRefreshed;
-+    private boolean cursorRefreshed;
-+    private boolean armorRequired;
-+    private boolean armorRefreshed;
-+    private boolean offhandRequired;
-+    private boolean offhandRefreshed;
-+
-+    void begin(final long now, final boolean armorRequired, final boolean offhandRequired) {
-+        this.startedAtNanos = now;
-+        this.inventoryRefreshed = false;
-+        this.cursorRefreshed = false;
-+        this.armorRequired = armorRequired;
-+        this.armorRefreshed = false;
-+        this.offhandRequired = offhandRequired;
-+        this.offhandRefreshed = false;
-+    }
-+
-+    boolean isActive() {
-+        return this.startedAtNanos != 0;
-+    }
-+
-+    boolean hasTimedOut(final long now, final long timeoutNanos) {
-+        return this.isActive() && now - this.startedAtNanos >= timeoutNanos;
-+    }
++final class InventoryRequestRecovery extends RequestRecovery {
 +
 +    boolean observe(
 +            final Container container,
 +            final Container hud,
 +            final boolean fullContent,
 +            final int slot) {
-+        if (!this.isActive()) {
-+            return false;
-+        }
-+        if (fullContent && container instanceof InventoryContainer) {
-+            this.inventoryRefreshed = true;
-+        }
-+        if (container == hud && (fullContent || slot == 0)) {
-+            this.cursorRefreshed = true;
-+        }
-+        if (fullContent && container instanceof ArmorContainer) {
-+            this.armorRefreshed = true;
-+        }
-+        if (container instanceof OffhandContainer && (fullContent || slot == 0)) {
-+            this.offhandRefreshed = true;
-+        }
-+        return this.inventoryRefreshed && this.cursorRefreshed
-+                && (!this.armorRequired || this.armorRefreshed)
-+                && (!this.offhandRequired || this.offhandRefreshed);
-+    }
-+
-+    void reset() {
-+        this.startedAtNanos = 0;
-+        this.inventoryRefreshed = false;
-+        this.cursorRefreshed = false;
-+        this.armorRequired = false;
-+        this.armorRefreshed = false;
-+        this.offhandRequired = false;
-+        this.offhandRefreshed = false;
++        return this.observe(container instanceof InventoryContainer, container == hud, container instanceof ArmorContainer,
++                container instanceof OffhandContainer, fullContent, slot);
 +    }
 +
 +}
@@ -15844,10 +15810,10 @@ index 0000000000000000000000000000000000000000..cc031234000be2e13332435bb0a83ab6
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..792d50a0f9124ecf57095cbe2f9c7262a4e00714
+index 0000000000000000000000000000000000000000..4a3c0063bdaf2be437de614a907928da39636cb6
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -0,0 +1,997 @@
+@@ -0,0 +1,986 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -15866,6 +15832,8 @@ index 0000000000000000000000000000000000000000..792d50a0f9124ecf57095cbe2f9c7262
 + * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +package net.raphimc.viabedrock.protocol.storage;
++
++import net.pistonmaster.stackanvil.inventory.PendingRequests;
 +
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.viaversion.api.connection.StoredObject;
@@ -15913,14 +15881,11 @@ index 0000000000000000000000000000000000000000..792d50a0f9124ecf57095cbe2f9c7262
 +    private static final long RECOVERY_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
 +    private static final int MAX_QUEUED_INTERACTIONS = 32;
 +
-+    private final Int2ObjectOpenHashMap<InventoryRequestStorage> requests =
-+            new Int2ObjectOpenHashMap<>();
++    private final PendingRequests<InventoryRequestStorage> requests = new PendingRequests<>();
 +    private final InventoryRequestRecovery recovery = new InventoryRequestRecovery();
 +    private final ArrayDeque<QueuedInteraction> queuedInteractions = new ArrayDeque<>();
 +    private final PendingInventoryOpenClicks pendingInventoryOpenClicks =
 +            new PendingInventoryOpenClicks();
-+    private int requestIdCounter = -1;
-+    private long pendingSinceNanos;
 +    private boolean closeTemporaryInventory;
 +    private boolean predictingClick;
 +    private boolean partialDrop;
@@ -15934,15 +15899,14 @@ index 0000000000000000000000000000000000000000..792d50a0f9124ecf57095cbe2f9c7262
 +    }
 +
 +    public int nextRequestId() {
-+        return this.requestIdCounter -= 2;
++        return this.requests.nextId();
 +    }
 +
 +    public void addRequest(final InventoryRequestStorage info) {
 +        if (this.hasPending()) {
 +            throw new IllegalStateException("An inventory request is already pending");
 +        }
-+        this.requests.put(info.requestInfo().requestId(), info);
-+        this.pendingSinceNanos = System.nanoTime();
++        this.requests.begin(List.of(info), request -> request.requestInfo().requestId(), request -> true, System.nanoTime());
 +        this.recovery.reset();
 +    }
 +
@@ -15992,21 +15956,12 @@ index 0000000000000000000000000000000000000000..792d50a0f9124ecf57095cbe2f9c7262
 +        if (this.hasPending() || batch.isEmpty()) {
 +            throw new IllegalStateException("An inventory request batch cannot start");
 +        }
-+        final Set<Integer> ids = new HashSet<>();
-+        for (final var request : batch) {
-+            if (!request.hasPrediction() || !request.hasCurrentMenu(this.user().get(InventoryTracker.class))
-+                    || !ids.add(request.requestInfo().requestId())
-+                    || request.requestInfo().actions().isEmpty()
-+                    || !(crafting ? craftingRequest(request.requestInfo())
-+                    : request.requestInfo().actions().stream().allMatch(InventoryRequestTracker::ordinaryTransfer))) {
-+                throw new IllegalArgumentException("A request batch requires distinct predictions and a supported action sequence");
-+            }
-+        }
++        this.requests.begin(batch, request -> request.requestInfo().requestId(),
++                request -> request.hasPrediction() && request.hasCurrentMenu(this.user().get(InventoryTracker.class))
++                        && !request.requestInfo().actions().isEmpty()
++                        && (crafting ? craftingRequest(request.requestInfo())
++                        : request.requestInfo().actions().stream().allMatch(InventoryRequestTracker::ordinaryTransfer)), System.nanoTime());
 +        this.transferBatch = new TransferBatch(List.copyOf(batch), new Int2ObjectOpenHashMap<>());
-+        for (final var request : batch) {
-+            this.requests.put(request.requestInfo().requestId(), request);
-+        }
-+        this.pendingSinceNanos = System.nanoTime();
 +        this.recovery.reset();
 +    }
 +
@@ -16341,7 +16296,7 @@ index 0000000000000000000000000000000000000000..792d50a0f9124ecf57095cbe2f9c7262
 +            }
 +            return;
 +        }
-+        if (now - this.pendingSinceNanos < RESPONSE_TIMEOUT_NANOS) {
++        if (!this.requests.expired(now, RESPONSE_TIMEOUT_NANOS)) {
 +            return;
 +        }
 +
@@ -16403,7 +16358,7 @@ index 0000000000000000000000000000000000000000..792d50a0f9124ecf57095cbe2f9c7262
 +    }
 +
 +    private void resetRecovery() {
-+        this.pendingSinceNanos = 0;
++        this.requests.restart(0);
 +        this.recovery.reset();
 +    }
 +
@@ -16548,7 +16503,7 @@ index 0000000000000000000000000000000000000000..792d50a0f9124ecf57095cbe2f9c7262
 +        if (this.craftedItemSynchronization == null) {
 +            return false;
 +        }
-+        this.pendingSinceNanos = System.nanoTime();
++        this.requests.restart(System.nanoTime());
 +        return true;
 +    }
 +
