@@ -39,6 +39,19 @@ final class MapPixelsTest {
     }
 
     @Test
+    void paintsTheDominantLeafTintAcrossZoomedTerrain() {
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(1, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 0 || z < -2 || z > 2) return Float.NaN;
+            colors[0] = MapPixels.color("birch_leaves");
+            colors[1] = colors[2] = colors[3] = MapPixels.color("spruce_leaves");
+            return z == 2 ? 118 : 122;
+        });
+        assertEquals(0xFF2D472D, pixels[64 * 128 + 64]);
+        assertEquals(0xFF253A25, pixels[65 * 128 + 64]);
+    }
+
+    @Test
     void keepsServerPixelsAndSkipsMissingTerrain() {
         final int[] pixels = new int[128 * 128];
         final BitSet sent = new BitSet();

@@ -84,9 +84,10 @@ public final class MapPixels {
 
     private static int shadeColor(final int color, final int shade) {
         if (shade == 255) return color;
-        // Bedrock shades the original element colors before converting channels to bytes.
+        // Bedrock shades the original element and leaf colors before converting channels to bytes.
         // Scaling their bright map bytes loses precision. Use the measured level and dark shades.
         return switch (color) {
+            case 0x345234 -> shade == 220 ? 0x2D472D : 0x253A25;
             case 0x44B27A -> shade == 220 ? 0x3B9A69 : 0x307E56;
             case 0x54C6F9 -> shade == 220 ? 0x48ABD7 : 0x3B8CB0;
             case 0x8487BA -> shade == 220 ? 0x7274A0 : 0x5D5F83;
@@ -192,6 +193,7 @@ public final class MapPixels {
             case "yellow_terracotta" -> 0x2485BA;
             case "green_terracotta" -> 0x2A524C;
             case "decorated_pot", "red_terracotta" -> 0x2E3C8E;
+            case "birch_leaves" -> 0x2E5A45;
             case "mangrove_roots", "mangrove_shelf", "muddy_mangrove_roots", "podzol", "poplar_wood",
                     "spruce_double_slab", "spruce_fence", "spruce_fence_gate", "spruce_hanging_sign", "spruce_log",
                     "spruce_planks", "spruce_shelf", "spruce_slab", "spruce_stairs", "spruce_trapdoor", "spruce_wood",
@@ -200,7 +202,8 @@ public final class MapPixels {
                     "mangrove_fence_gate", "mangrove_hanging_sign", "mangrove_log", "mangrove_planks", "mangrove_slab",
                     "mangrove_stairs", "nether_wart_block", "polished_cinnabar", "polished_cinnabar_double_slab",
                     "polished_cinnabar_slab", "polished_cinnabar_stairs", "polished_cinnabar_wall", "red_concrete",
-                    "red_glazed_terracotta", "red_mushroom_block", "red_shulker_box", "red_stained_glass", "red_wool",
+                    "red_glazed_terracotta", "red_mushroom_block", "red_poplar_leaves", "red_shulker_box",
+                    "red_stained_glass", "red_wool",
                     "shroomlight", "sniffer_egg", "stripped_mangrove_log", "stripped_mangrove_wood" -> 0x333399;
             case "dark_oak_double_slab", "dark_oak_fence", "dark_oak_fence_gate", "dark_oak_hanging_sign",
                     "dark_oak_log", "dark_oak_planks", "dark_oak_shelf", "dark_oak_slab", "dark_oak_stairs",
@@ -223,8 +226,9 @@ public final class MapPixels {
                     "polished_sulfur_stairs", "polished_sulfur_wall", "sponge", "straw_bed", "stripped_bamboo_block",
                     "sulfur", "sulfur_brick_double_slab", "sulfur_brick_slab", "sulfur_brick_stairs",
                     "sulfur_brick_wall", "sulfur_bricks", "sulfur_double_slab", "sulfur_slab", "sulfur_stairs",
-                    "sulfur_wall", "wet_sponge", "yellow_concrete", "yellow_glazed_terracotta", "yellow_shulker_box",
-                    "yellow_stained_glass", "yellow_wool" -> 0x33E5E5;
+                    "sulfur_wall", "wet_sponge", "yellow_concrete", "yellow_glazed_terracotta",
+                    "yellow_poplar_leaves", "yellow_shulker_box", "yellow_stained_glass", "yellow_wool" -> 0x33E5E5;
+            case "spruce_leaves" -> 0x345234;
             case "lime_terracotta" -> 0x357567;
             case "slime" -> 0x38B27F;
             case "emerald_block" -> 0x3AD900;
@@ -321,10 +325,10 @@ public final class MapPixels {
                     "sandstone_slab", "sandstone_stairs", "sandstone_wall", "smooth_sandstone",
                     "smooth_sandstone_double_slab", "smooth_sandstone_slab", "smooth_sandstone_stairs",
                     "stripped_birch_log", "stripped_birch_wood", "turtle_egg" -> 0xA3E9F7;
-            case "hard_pink_stained_glass", "pearlescent_froglight", "pink_concrete", "pink_glazed_terracotta",
-                    "pink_shulker_box", "pink_stained_glass", "pink_wool" -> 0xA57FF2;
+            case "cherry_leaves", "hard_pink_stained_glass", "pearlescent_froglight", "pink_concrete",
+                    "pink_glazed_terracotta", "pink_shulker_box", "pink_stained_glass", "pink_wool" -> 0xA57FF2;
             case "copper_trapdoor", "exposed_copper_trapdoor", "heavy_core", "iron_block", "iron_trapdoor",
-                    "netherreactor", "oxidized_copper_trapdoor", "waxed_copper_trapdoor",
+                    "netherreactor", "oxidized_copper_trapdoor", "pale_oak_leaves", "waxed_copper_trapdoor",
                     "waxed_exposed_copper_trapdoor", "waxed_oxidized_copper_trapdoor",
                     "waxed_weathered_copper_trapdoor", "weathered_copper_trapdoor" -> 0xA7A7A7;
             case "blue_concrete", "blue_glazed_terracotta", "blue_shulker_box", "blue_stained_glass", "blue_wool",
