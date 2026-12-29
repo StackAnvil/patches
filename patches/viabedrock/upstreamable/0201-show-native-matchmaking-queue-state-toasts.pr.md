@@ -1,7 +1,7 @@
 # Show the native matchmaking queue toasts and popup
 
 `ClientboundMatchmakingState` (protocol 2225, packet 353) now decodes its state, destination name and optional
-triggering-player fields. Each state shows the native `matchmaking.toast.*` text through the native toast presenter.
+triggering-player fields. When the frontend supplies a matchmaking context, each state shows the native `matchmaking.toast.*` text through the native toast presenter.
 While the player is in queue, a frontend that confirmed the UI program shows the native queue popup instead, with its
 elapsed time, and can leave the queue with `ServerboundMatchmakingCancel` (packet 356).
 
@@ -24,5 +24,6 @@ elapsed time, and can leave the queue with `ServerboundMatchmakingCancel` (packe
 
 ## Remaining limits
 
-No server sends matchmaking states to the lab, so the popup has no paired native capture. The native keyboard route
-from F4 to the exit action is not traced; the frontend follows the authored F4 hint.
+On a direct NetherNet connection, Bedrock 1.26.70.3 and the add-on ignored all nine states and sent no
+cancellation on F4. The add-on enables the queue after a successful catalog experience join. The active
+queue and its F4 behavior still need a paired capture on an eligible server.
