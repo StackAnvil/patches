@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 07:00:28 +0100
+Subject: [PATCH] feat(protocol): publish level simulation type changes
+
+Protocol 2259 distinguishes simulation type from the player game mode. Bedrock 1.26.70.3 initializes the level to Game at 0x142af88fc. HandleSimulationType at 0x1479d7090 ignores INVALID and notifies observers only on transition, before storing the new byte.
+
+Keep the state and subscriptions on the game session. Ignore unrecognized values and keep unsupported editor project joins subject to the existing policy.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+index 78bdf6e308c5a9e25b285a47736ab5e65ec68289..7590c41f658440c050cc419b93c79c5483e4ec14 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+@@ -27,6 +27,7 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Difficulty;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SimulationType;
+ import net.raphimc.viabedrock.protocol.storage.BlobCache;
+ import net.raphimc.viabedrock.protocol.storage.GameRulesStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+@@ -38,6 +39,11 @@ import java.util.Map;
+ public final class PlayPackets {
+ 
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.SIMULATION_TYPE, null, wrapper -> {
++            wrapper.cancel();
++            final SimulationType type = SimulationType.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
++            wrapper.user().get(GameSessionStorage.class).setSimulationType(type);
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.SERVER_STATS, null, wrapper -> {
+             wrapper.cancel();
+             final float serverTime = wrapper.read(BedrockTypes.FLOAT_LE);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 20a16952bb8d7e7efa9cd25a26bb793702d4f09e..2e92d22c9c458b1945ceab824bae277da90b322e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -32,11 +32,14 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GeneratorTyp
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ChatRestrictionLevel;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GameType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Difficulty;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SimulationType;
+ 
+ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.function.BiConsumer;
+ 
+ public class GameSessionStorage extends StoredObject {
+ 
+@@ -52,6 +55,8 @@ public class GameSessionStorage extends StoredObject {
+     private int bedrockGenerator = GeneratorType.Undefined.getValue();
+     private int movementRewindHistorySize;
+     private GameType levelGameType;
++    private SimulationType simulationType = SimulationType.Game;
++    private final CopyOnWriteArrayList<BiConsumer<SimulationType, SimulationType>> simulationListeners = new CopyOnWriteArrayList<>();
+     private Difficulty difficulty = Difficulty.Unknown;
+     private long levelTime;
+     private boolean hardcoreMode;
+@@ -186,6 +191,26 @@ public class GameSessionStorage extends StoredObject {
+         this.movementRewindHistorySize = movementRewindHistorySize;
+     }
+ 
++    public SimulationType getSimulationType() {
++        return this.simulationType;
++    }
++
++    public AutoCloseable onSimulationTypeChange(final BiConsumer<SimulationType, SimulationType> listener) {
++        this.simulationListeners.add(listener);
++        return () -> this.simulationListeners.remove(listener);
++    }
++
++    public void setSimulationType(final SimulationType type) {
++        if (type == null || type == SimulationType.INVALID || this.simulationType == type) {
++            return;
++        }
++        // The native level notifies observers while the previous type is still active.
++        for (final var listener : this.simulationListeners) {
++            listener.accept(this.simulationType, type);
++        }
++        this.simulationType = type;
++    }
++
+     public GameType getLevelGameType() {
+         return this.levelGameType;
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
+index 2c5d5f80f3b4dc052145f6924be3b8c3561a291b..0a4d14c3cf707212ef909424e7a1aa4252581db3 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
+@@ -56,6 +56,7 @@ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GameType;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SimulationType;
+ import net.raphimc.viabedrock.protocol.data.enums.java.generated.GameMode;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.SerializedAbilitiesData_SerializedAbilitiesLayer;
+@@ -78,6 +79,33 @@ import static org.junit.jupiter.api.Assertions.*;
+ 
+ final class PlayerGameTypePacketTest {
+ 
++    @Test
++    void publishesOnlyValidChangesBeforeSwitchingTheActiveSimulation() throws Exception {
++        final var fixture = new Fixture();
++        final var session = fixture.user.get(GameSessionStorage.class);
++        final var changes = new ArrayList<List<SimulationType>>();
++        final var subscription = session.onSimulationTypeChange((previous, next) -> {
++            assertEquals(previous, session.getSimulationType());
++            changes.add(List.of(previous, next));
++        });
++        for (final int value : new int[]{0, 1, 1, 3, 255, 2, 0}) {
++            if (value == 2) {
++                assertEquals(SimulationType.Editor, session.getSimulationType());
++            }
++            final var bytes = Unpooled.buffer().writeByte(value);
++            try {
++                assertTrue(fixture.translate(ClientboundBedrockPackets.SIMULATION_TYPE, bytes).isCancelled());
++            } finally {
++                bytes.release();
++            }
++            if (value == 2) {
++                subscription.close();
++            }
++        }
++        assertEquals(List.of(List.of(SimulationType.Game, SimulationType.Editor), List.of(SimulationType.Editor, SimulationType.Test)), changes);
++        assertEquals(SimulationType.Game, session.getSimulationType());
++    }
++
+     @Test
+     void samePacketRefreshKeepsTheLoadedPlayersMode() throws Exception {
+         checkProfileRefresh(20);
+@@ -670,6 +698,7 @@ final class PlayerGameTypePacketTest {
+ 
+     private static final class TestProtocol extends BedrockProtocol {
+         private TestProtocol() {
++            PlayPackets.register(this);
+             ClientPlayerPackets.register(this);
+             HudPackets.register(this);
+             OtherPlayerPackets.register(this);
