@@ -1,4 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { replayJavaLog } from "../src/replay/cli.ts";
 import { clientSessionFailed, nativeSessionEnded, verifyRendering, type RenderAudit, type SceneFeatures } from "../src/replay/verification.ts";
 
 const expected: SceneFeatures = { skinUpdates: 3, geometrySkinUpdates: 3, localGeometrySkinUpdates: 1, skinTextures: ["64x64:abc", "128x128:def"], fullSkinRecords: { abc: 2, def: 1 }, customActorIdentifiers: ["probe:dragon"] };
@@ -119,4 +124,20 @@ test("a native transfer keeps the recorder open for the reconnect but a later cl
   expect(nativeSessionEnded(redirected, true)).toBeFalse();
   expect(nativeSessionEnded(redirected + "StackAnvil native capture connection closed\n", true)).toBeTrue();
   expect(nativeSessionEnded("Native connection failed: IllegalStateException\n", true)).toBeTrue();
+});
+
+test("Java replay keeps pack reloads and failures across midnight in session order", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stackanvil-rotated-log-"));
+  try {
+    const path = join(directory, "latest.log");
+    await writeFile(join(directory, "2026-12-29-2.log.gz"), gzipSync("Reloading ResourceManager: server/pack\n"));
+    await writeFile(join(directory, "2026-12-29-10.log.gz"), gzipSync("Failed to handle packet\n"));
+    await writeFile(join(directory, "other.log.gz"), "unrelated");
+    await writeFile(path, "New day\n");
+    const log = await replayJavaLog(path);
+    expect(log).toBe("Reloading ResourceManager: server/pack\nFailed to handle packet\nNew day\n");
+    expect(clientSessionFailed(log)).toBe(true);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

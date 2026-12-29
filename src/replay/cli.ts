@@ -18,6 +18,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, delimiter } from "node:path";
 import { isIP } from "node:net";
+import { gunzipSync } from "node:zlib";
 import { Effect, Number as Num, Record, Schema } from "effect";
 import { isRecord, JsonObjectSchema, parseJson, required } from "../guards.ts";
 import { root } from "../model.ts";
@@ -123,6 +124,21 @@ function alive(pid?: number): boolean {
 async function logText(path: string): Promise<string> {
   return existsSync(path) ? readFile(path, "utf8") : "";
 }
+// Each replay starts with an empty Minecraft log directory. Log4j rotates latest.log at midnight.
+export async function replayJavaLog(path: string): Promise<string> {
+  const directory = dirname(path);
+  if (!existsSync(directory)) return "";
+  const archives = (await readdir(directory))
+    .filter((name) => /^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$/u.test(name))
+    .toSorted((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  const parts: string[] = [];
+  for (const archive of archives) {
+    parts.push(gunzipSync(await readFile(join(directory, archive))).toString("utf8"));
+  }
+  parts.push(await logText(path));
+  return parts.join("");
+}
+
 function service(
   program: string,
   args: string[],
@@ -1223,7 +1239,8 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
         return undefined;
       },
     });
-    await writeFile(join(directory, "client.log"), await logText(game.log), { mode: 0o600 });
+    const clientLog = client === "native" ? await logText(game.log) : await replayJavaLog(game.log);
+    await writeFile(join(directory, "client.log"), clientLog, { mode: 0o600 });
     try {
       await ui(["screenshot", "scene"], directory, client === "native" ? "bedrock" : "java");
     } catch {
