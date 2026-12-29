@@ -1,8 +1,8 @@
 import { relative } from "node:path";
 import { Effect } from "effect";
 import { getSeries, getTarget, patchPaths, root } from "./model.ts";
-import { diffPaths, isTestPath } from "./pr-patch.ts";
-import { git } from "./process.ts";
+import { diffPaths, projectPrPatch } from "./pr-patch.ts";
+import { git, gitCommand } from "./process.ts";
 import { commitIds, StackError, sync, workdir } from "./stack.ts";
 
 /** Old-side line ranges of each changed file in a unified diff, keyed by the old path. */
@@ -52,7 +52,7 @@ export const prDependencies = Effect.fn("prDependencies")(function* (
   const commit = commits[position];
   if (commit === undefined)
     return yield* StackError.make({ message: "Patch/commit count mismatch" });
-  const diff = yield* git(
+  const diff = yield* gitCommand(
     [
       "-c",
       "core.quotePath=false",
@@ -65,11 +65,18 @@ export const prDependencies = Effect.fn("prDependencies")(function* (
       commit,
     ],
     dir,
+    process.env,
+    false,
   );
+  // Blame only the hunks that the upstream PR will actually use.
+  const gradleRanges = new Map<string, [number, number][]>();
+  const projected = yield* Effect.try({
+    try: () => projectPrPatch(diff, id, gradleRanges),
+    catch: (cause) => StackError.make({ message: String(cause), cause }),
+  });
   const owners = new Map<string, Set<string>>();
-  for (const [path, ranges] of oldRanges(diff)) {
-    // Local tests leave the PR, so lines they need cannot block it. CubeConverter keeps its tests.
-    if (id !== "cubeconverter" && isTestPath(path)) continue;
+  for (const [path, projectedRanges] of oldRanges(projected.patch)) {
+    const ranges = gradleRanges.get(path) ?? projectedRanges;
     const blame = yield* git(
       [
         "blame",

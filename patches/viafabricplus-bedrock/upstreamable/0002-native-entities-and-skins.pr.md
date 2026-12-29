@@ -24,6 +24,8 @@ Prerequisites:
 
 ## Validation and remaining limits
 
+`BedrockRenderingMetadataTest` checks the format and protocol in accepted server packs and clears stale state on reload. Name tags use this state to identify Bedrock sessions.
+
 Regression coverage includes `BedrockAcceptedResourcesTest`, `BedrockActorDepthGpuTest`, `BedrockActorGlintFramesTest`, `BedrockShaderAlphaTest`, and `BedrockPlayerFadeGpuTest`.
 
 `BedrockActorPatternGpuTest` compares 512 actual fragment outputs with current original 1.26.60.5 shader controls.
