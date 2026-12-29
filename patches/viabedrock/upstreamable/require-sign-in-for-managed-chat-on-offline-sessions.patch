@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:16:27 +0100
+Subject: [PATCH] fix(chat): require sign-in for managed chat on offline
+ sessions
+
+Protocol 2259 managedChatJoinInfo.Enabled selects Mojang Managed Chat. Keep that setting and the authentication mode used at login. When a self-signed player tries to chat, use the 1.26.70.3 chat.managedChat.signInRequired translation instead of sending the message as ordinary Text. Keep existing server mute checks first.
+
+Signed Chat Service delivery, verification and room state remain separate work. This change only covers the sign-in requirement.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
+index 304f72662cb780ff628845d967776879e6153c02..91ecf63b79b7abdc4532808312338f88bf782ba3 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
+@@ -388,6 +388,9 @@ public final class ChatPackets {
+                     if (gameSession.getChatRestrictionLevel() != ChatRestrictionLevel.None || clientPlayer.abilities().getBooleanValue(AbilitiesIndex.Muted)) {
+                         wrapper.cancel();
+                         sendSystemChat(wrapper.user(), "§e" + wrapper.user().get(ResourcePackStorage.class).getTexts().get("permissions.chatmute"));
++                    } else if (gameSession.requiresChatSignIn()) {
++                        wrapper.cancel();
++                        sendSystemChat(wrapper.user(), "§e" + wrapper.user().get(ResourcePackStorage.class).getTexts().get("chat.managedChat.signInRequired"));
+                     }
+                 });
+             }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 17f1bf3e95f29eef838389fc3a32acccbae29af8..f3b11fa00dc2cd09134bcede625c055f36d31902 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -318,7 +318,7 @@ public final class JoinPackets {
+                 wrapper.read(Types.BOOLEAN); // client side generation
+                 final boolean hashedRuntimeBlockIds = wrapper.read(Types.BOOLEAN); // use hashed block runtime ids
+                 final boolean soundServerAuthoritative = wrapper.read(Types.BOOLEAN); // server authoritative sounds
+-                readServerConfiguration(wrapper);
++                gameSession.setManagedChat(readServerConfiguration(wrapper));
+                 wrapper.read(BedrockTypes.STRING); // server id
+                 wrapper.read(BedrockTypes.STRING); // scenario id
+                 wrapper.read(BedrockTypes.STRING); // world id
+@@ -717,7 +717,7 @@ public final class JoinPackets {
+         return dayCycleStopTime >= 0 ? dayCycleStopTime : levelTime;
+     }
+ 
+-    static void readServerConfiguration(final PacketWrapper wrapper) {
++    static boolean readServerConfiguration(final PacketWrapper wrapper) {
+         if (wrapper.read(Types.BOOLEAN)) { // has server join information
+             if (wrapper.read(Types.BOOLEAN)) { // has gathering join information
+                 wrapper.read(BedrockTypes.UUID); // experience id
+@@ -747,9 +747,10 @@ public final class JoinPackets {
+                 wrapper.read(BedrockTypes.STRING); // rich presence id
+             }
+             if (wrapper.read(Types.BOOLEAN)) { // has managed chat
+-                wrapper.read(Types.BOOLEAN); // managed chat enabled
++                return wrapper.read(Types.BOOLEAN); // managed chat enabled
+             }
+         }
++        return false;
+     }
+ 
+     static DimensionDefinition readOverworldDefinition(final PacketWrapper wrapper) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java
+index 8fa881d9ba3a65aaf8e598f69ef8ceaec22ebb3d..757e262efed2c4cc4161adbd18898383fcd0f7be 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java
+@@ -41,6 +41,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AuthenticationType;
+ import net.raphimc.viabedrock.protocol.provider.NettyPipelineProvider;
+ import net.raphimc.viabedrock.protocol.provider.SkinProvider;
+ import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.HandshakeStorage;
+ import net.raphimc.viabedrock.protocol.storage.NetworkSettingsStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -75,6 +76,7 @@ public final class LoginPackets {
+                 isSelfSigned = false;
+             }
+ 
++            wrapper.user().get(GameSessionStorage.class).setSelfSigned(isSelfSigned);
+             final JsonObject authInfoObj = new JsonObject();
+             authInfoObj.addProperty("AuthenticationType", (!isSelfSigned ? AuthenticationType.Full : AuthenticationType.SelfSigned).ordinal());
+             authInfoObj.addProperty("Certificate", "{\"chain\":[\"..\"]}\n");
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 5b6717fef909bcbbafedab16bd4c824d89129e68..411cbf4244b864c05306441606bbf79791231429 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -63,6 +63,8 @@ public class GameSessionStorage extends StoredObject {
+     private long levelTime;
+     private boolean hardcoreMode;
+     private ChatRestrictionLevel chatRestrictionLevel;
++    private boolean selfSigned;
++    private boolean managedChat;
+     private boolean emoteChatMuted;
+     private boolean commandsEnabled;
+     private boolean offhandParity;
+@@ -82,6 +84,18 @@ public class GameSessionStorage extends StoredObject {
+         this.bedrockDimensionDefinitions.put("minecraft:the_nether", new DimensionDefinition(0, 128, 0, false));
+     }
+ 
++    public void setSelfSigned(final boolean selfSigned) {
++        this.selfSigned = selfSigned;
++    }
++
++    public void setManagedChat(final boolean managedChat) {
++        this.managedChat = managedChat;
++    }
++
++    public boolean requiresChatSignIn() {
++        return this.managedChat && this.selfSigned;
++    }
++
+     public boolean isEmoteChatMuted() {
+         return this.emoteChatMuted;
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ManagedChatTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ManagedChatTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..011e8f046761b57eb0c1ec74e798d7d68f4dc63e
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ManagedChatTest.java
+@@ -0,0 +1,76 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import io.netty.buffer.Unpooled;
++import java.util.Map;
++import net.pistonmaster.cubeconverter.resource.LanguageTable;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ChatRestrictionLevel;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class ManagedChatTest {
++
++    @Test
++    void selfSignedPlayersCanUseOrdinaryChatButCannotPostToManagedChat() throws Exception {
++        final var protocol = new BedrockProtocol() {
++            boolean cancelled(final UserConnection user) throws Exception {
++                final var input = Unpooled.buffer();
++                try {
++                    Types.STRING.write(input, "hello");
++                    final var packet = new PacketWrapperImpl(ServerboundPackets26_3.CHAT, input, user);
++                    this.serverboundMappings.mappedPacket(State.PLAY, packet.getId()).handler().handle(packet);
++                    return packet.isCancelled();
++                } finally {
++                    input.release();
++                }
++            }
++        };
++        ChatPackets.register(protocol);
++        final var user = mock(UserConnection.class);
++        final var session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++        final var entities = mock(EntityTracker.class, RETURNS_DEEP_STUBS);
++        final var packs = mock(ResourcePackStorage.class);
++        when(packs.getTexts()).thenReturn(new LanguageTable(Map.of("chat.managedChat.signInRequired", "Sign in")));
++        when(user.get(GameSessionStorage.class)).thenReturn(session);
++        when(user.get(EntityTracker.class)).thenReturn(entities);
++        when(user.get(ResourcePackStorage.class)).thenReturn(packs);
++        when(user.get(AuthData.class)).thenReturn(mock(AuthData.class));
++        session.setChatRestrictionLevel(ChatRestrictionLevel.None);
++        session.setSelfSigned(true);
++        try (var chat = mockStatic(ChatPackets.class)) {
++            assertFalse(protocol.cancelled(user));
++            session.setManagedChat(true);
++            assertTrue(protocol.cancelled(user));
++            chat.verify(() -> ChatPackets.sendSystemChat(user, "§eSign in"));
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java
+index 8f8576ac02e4c51e3967cf8c878c53e34d13e0ea..41ec9abed8ca41476b2e673a23130ad915b82c69 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java
+@@ -35,6 +35,7 @@ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.HandshakeStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketCompressionAlgorithm;
+@@ -102,6 +103,7 @@ final class NetworkSettingsPacketTest {
+             final var auth = AuthData.createSelfSigned("Player");
+             auth.setSkinJwt("client.properties.test");
+             user.put(auth);
++            user.put(mock(GameSessionStorage.class));
+             user.put(new HandshakeStorage(ProtocolConstants.BEDROCK_PROTOCOL_VERSION, "localhost", 19132));
+             for (final var type : new ServerboundBedrockPackets[]{ServerboundBedrockPackets.LOGIN, ServerboundBedrockPackets.CLIENT_TO_SERVER_HANDSHAKE}) {
+                 packets.when(() -> PacketWrapper.create(type, user)).thenAnswer(call -> {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/StartGameServerConfigurationTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/StartGameServerConfigurationTest.java
+index 14f4b91f217522981a0e7ab71ab53623aeeb4f7d..40c965f658d26747627dd1e44a1bd4a46a02cecf 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/StartGameServerConfigurationTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/StartGameServerConfigurationTest.java
+@@ -52,7 +52,7 @@ class StartGameServerConfigurationTest {
+             }
+ 
+             final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.START_GAME, buffer, null);
+-            JoinPackets.readServerConfiguration(wrapper);
++            assertTrue(JoinPackets.readServerConfiguration(wrapper));
+             for (final String field : telemetry) {
+                 assertEquals(field, wrapper.read(BedrockTypes.STRING));
+             }
