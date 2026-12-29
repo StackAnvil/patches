@@ -8,7 +8,8 @@ The model preserves the optional Molang JSON string without flattening nested va
 
 An actor ID of `-1` selects a world-space position.
 Other IDs select an actor-relative offset.
-The standard Java fallback adds that offset to the tracked actor's Java feet position with float arithmetic.
+The Java fallback adds that offset to the tracked Bedrock position with float arithmetic.
+In a 1.26.70.3 local server fixture, player-bound hearts appeared about 220 pixels above matching world-space hearts four blocks away on both sides of the player.
 It drops requests for missing actors and other dimensions.
 This translation runs in core for both direct connections and ViaProxy.
 Java particles retain the initial position only; the Java packet has no actor attachment.
@@ -55,7 +56,8 @@ Size and nesting limits still apply; comment braces do not increase depth.
 
 ## Native client channel
 
-Clients advertise `viabedrock:particle_playback` to receive the original effect request, resolved origin, Java actor ID and UUID, and Java fallback body.
+Clients advertise `viabedrock:particle_playback` to receive the effect request, resolved origin, Java actor ID and UUID, and Java fallback body.
+Core adjusts actor offsets for Java’s feet-based position before sending the request. World coordinates stay unchanged.
 Core retains dimension and missing-actor admission before choosing either route.
 Ordinary clients retain the standard Java translation.
 A native client can decode the fallback with Minecraft's particle codec when its graph or assets are unavailable.
