@@ -3,15 +3,36 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 18 Oct 2026 16:55:35 +0200
 Subject: [PATCH] fix(world): load and apply editable gamerules in Java options
 
-Java 26.3 waits for a GAME_RULE_VALUES response before showing its in-world rules screen. Return the matching rules received from Bedrock and translate validated edits into Bedrock command requests. Omit rules whose behavior or value type differs between editions, and respect the Bedrock editable flag.
+Java 26.3 waits for a GAME_RULE_VALUES response before showing its in-world rules screen. Return the matching rules received from Bedrock and translate validated edits into Bedrock settings commands. Omit rules whose behavior or value type differs between editions, and respect the Bedrock editable flag.
 
-Map Java's locator_bar to Bedrock's playerWaypoints rule. Bedrock 1.26.60.5
-game rule registration 0x14070a550 has no locatorBar rule. It registers
-playerWaypoints as an int rule with default 1 that accepts values below 2,
-and lambda 0x140729570 migrates a stored legacy locatorbar value (false to
-0, true or absent to 1). The old locatorbar mapping never matched a
-current server rule. Translate 0 and 1 to Java false and true, skip other
-values, and send Java edits as 0 or 1.
+Bedrock 1.26.71.1 broadcasts integer playerWaypoints and the old
+boolean locatorbar together. Use playerWaypoints for the Java
+locator_bar switch. In 1.26.70.3 the migration callback at
+0x141101340 converts legacy values to integer 0 or 1.
+
+Use SettingsCommand (140) for in-world edits. In Bedrock 1.26.70.3 the
+boolean and integer callbacks at 0x14162be50 and 0x14162c700 build
+/gamerule commands and pass them to 0x142e3c950. Its protocol 2259
+payload contains the command and a suppress-output flag. Request feedback
+for explicit Java options edits so players can see a server rejection.
+
+The 1.26.70.3 registry (0x1410e7950) uses boolean and integer entries,
+including playerWaypoints initialized as integer 1 at 0x1410e7b09.
+The client looks up received names without regard to ASCII case
+(0x1410ebac0) and skips missing entries (0x1410ec666). Validate the
+payload type before updating either the Java menu or gameplay state.
+A malformed value must not break subsequent rules or change whether
+the last valid value was editable. Accept valid permission changes
+even when the rule value stays the same.
+
+Use built-in game rule IDs for serverbound edits. Java 26.4.1
+ClientboundGameRuleValuesPacket uses ResourceKey.streamCodec, but
+ServerboundSetGameRulePacket.Entry uses ByteBufCodecs.holderRegistry
+and a UTF-8 value. Its registry codec writes a VarInt. Match IDs to
+GameRules registration order for the pinned client. For example, an
+edit to show_death_messages starts with 45, which a string reader
+mistakes for a length and can disconnect the client. Skip unknown
+IDs after consuming their value so later edits remain aligned.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 index c94c73ea789b6787d5842f5bc35edb71f15ef006..9a573bc8ffa6661cf533d5df4a5a5d71ecdf643b 100644
@@ -31,7 +52,7 @@ index c94c73ea789b6787d5842f5bc35edb71f15ef006..9a573bc8ffa6661cf533d5df4a5a5d71
              }
          });
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
-index 8008108694270f31d7d1b47165fca8c00d6dbc6f..a21af270f2112f9a4f68410659f28f04ef47c37d 100644
+index 8008108694270f31d7d1b47165fca8c00d6dbc6f..7b182437f69dfdc893cdd638ebabc5e691441a65 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
 @@ -18,6 +18,7 @@
@@ -42,24 +63,16 @@ index 8008108694270f31d7d1b47165fca8c00d6dbc6f..a21af270f2112f9a4f68410659f28f04
  import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
  import com.viaversion.viaversion.api.type.Types;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
-@@ -25,10 +26,16 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets
- import net.raphimc.viabedrock.protocol.BedrockProtocol;
- import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
- import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
-+import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
-+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.CommandOriginType;
-+import net.raphimc.viabedrock.protocol.model.CommandOriginData;
- import net.raphimc.viabedrock.protocol.storage.BlobCache;
+@@ -29,6 +30,8 @@ import net.raphimc.viabedrock.protocol.storage.BlobCache;
  import net.raphimc.viabedrock.protocol.storage.GameRulesStorage;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  
 +import java.util.Map;
-+import java.util.UUID;
 +
  public final class PlayPackets {
  
      public static void register(final BedrockProtocol protocol) {
-@@ -103,6 +110,27 @@ public final class PlayPackets {
+@@ -103,6 +106,25 @@ public final class PlayPackets {
              wrapper.user().get(GameRulesStorage.class).updateGameRules(wrapper.read(BedrockTypes.GAME_RULE_ARRAY)); // game rules
          });
  
@@ -68,18 +81,16 @@ index 8008108694270f31d7d1b47165fca8c00d6dbc6f..a21af270f2112f9a4f68410659f28f04
 +            final GameRulesStorage gameRules = wrapper.user().get(GameRulesStorage.class);
 +            final int count = wrapper.read(Types.VAR_INT);
 +            for (int i = 0; i < count; i++) {
-+                final String javaName = wrapper.read(Types.STRING);
++                final int javaId = wrapper.read(Types.VAR_INT);
 +                final String value = wrapper.read(Types.STRING);
-+                final String command = gameRules.toBedrockGameRuleCommand(javaName, value);
++                final String command = gameRules.toBedrockGameRuleCommand(javaId, value);
 +                if (command == null) {
 +                    continue;
 +                }
 +
-+                final PacketWrapper request = PacketWrapper.create(ServerboundBedrockPackets.COMMAND_REQUEST, wrapper.user());
++                final PacketWrapper request = PacketWrapper.create(ServerboundBedrockPackets.SETTINGS_COMMAND, wrapper.user());
 +                request.write(BedrockTypes.STRING, command);
-+                request.write(BedrockTypes.COMMAND_ORIGIN_DATA, new CommandOriginData(CommandOriginType.Player, UUID.randomUUID(), ""));
-+                request.write(Types.BOOLEAN, false);
-+                request.write(BedrockTypes.STRING, ProtocolConstants.BEDROCK_COMMAND_VERSION);
++                request.write(Types.BOOLEAN, false); // suppress output
 +                request.sendToServer(BedrockProtocol.class);
 +            }
 +        });
@@ -87,7 +98,7 @@ index 8008108694270f31d7d1b47165fca8c00d6dbc6f..a21af270f2112f9a4f68410659f28f04
          protocol.registerServerbound(ServerboundPackets26_3.CLIENT_INFORMATION, ServerboundBedrockPackets.REQUEST_CHUNK_RADIUS, MultiStatePackets.CLIENT_SETTINGS_HANDLER);
          protocol.registerServerbound(ServerboundPackets26_3.CUSTOM_PAYLOAD, null, MultiStatePackets.CUSTOM_PAYLOAD_HANDLER);
          protocol.registerServerbound(ServerboundPackets26_3.PING_REQUEST, null, wrapper -> {
-@@ -113,6 +141,21 @@ public final class PlayPackets {
+@@ -113,6 +135,21 @@ public final class PlayPackets {
          });
      }
  
@@ -111,10 +122,10 @@ index 8008108694270f31d7d1b47165fca8c00d6dbc6f..a21af270f2112f9a4f68410659f28f04
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameRuleMappings.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameRuleMappings.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc8c48416c591bb777439c1e451041833370a9dd
+index 0000000000000000000000000000000000000000..e7d9af8887d47d794ecb3f14074b227d48b0f684
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameRuleMappings.java
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,129 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -144,64 +155,68 @@ index 0000000000000000000000000000000000000000..fc8c48416c591bb777439c1e45104183
 +
 +final class GameRuleMappings {
 +
-+    private static final Map<String, String> BEDROCK_TO_JAVA = Map.ofEntries(
-+            Map.entry("commandblockoutput", "command_block_output"),
-+            Map.entry("commandblocksenabled", "command_blocks_work"),
-+            Map.entry("dodaylightcycle", "advance_time"),
-+            Map.entry("doweathercycle", "advance_weather"),
-+            Map.entry("dotiledrops", "block_drops"),
-+            Map.entry("doentitydrops", "entity_drops"),
-+            Map.entry("domobloot", "mob_drops"),
-+            Map.entry("domobspawning", "spawn_mobs"),
-+            Map.entry("drowningdamage", "drowning_damage"),
-+            Map.entry("falldamage", "fall_damage"),
-+            Map.entry("firedamage", "fire_damage"),
-+            Map.entry("freezedamage", "freeze_damage"),
-+            Map.entry("doimmediaterespawn", "immediate_respawn"),
-+            Map.entry("keepinventory", "keep_inventory"),
-+            Map.entry("dolimitedcrafting", "limited_crafting"),
-+            Map.entry("mobgriefing", "mob_griefing"),
-+            Map.entry("naturalregeneration", "natural_health_regeneration"),
-+            Map.entry("playerssleepingpercentage", "players_sleeping_percentage"),
-+            Map.entry("playerwaypoints", "locator_bar"),
-+            Map.entry("projectilescanbreakblocks", "projectiles_can_break_blocks"),
-+            Map.entry("pvp", "pvp"),
-+            Map.entry("randomtickspeed", "random_tick_speed"),
-+            Map.entry("sendcommandfeedback", "send_command_feedback"),
-+            Map.entry("showdeathmessages", "show_death_messages"),
-+            Map.entry("spawnradius", "respawn_radius"),
-+            Map.entry("tntexplodes", "tnt_explodes"),
-+            Map.entry("tntexplosiondropdecay", "tnt_explosion_drop_decay")
++    // Java 26.4.1 lists rules by resource key but submits edits by built-in registry ID.
++    private static final Map<String, JavaRule> BEDROCK_TO_JAVA = Map.ofEntries(
++            Map.entry("commandblockoutput", new JavaRule(6, "command_block_output")),
++            Map.entry("commandblocksenabled", new JavaRule(5, "command_blocks_work")),
++            Map.entry("dodaylightcycle", new JavaRule(0, "advance_time")),
++            Map.entry("doweathercycle", new JavaRule(1, "advance_weather")),
++            Map.entry("dotiledrops", new JavaRule(3, "block_drops")),
++            Map.entry("doentitydrops", new JavaRule(10, "entity_drops")),
++            Map.entry("domobloot", new JavaRule(29, "mob_drops")),
++            Map.entry("domobspawning", new JavaRule(47, "spawn_mobs")),
++            Map.entry("drowningdamage", new JavaRule(7, "drowning_damage")),
++            Map.entry("falldamage", new JavaRule(11, "fall_damage")),
++            Map.entry("firedamage", new JavaRule(12, "fire_damage")),
++            Map.entry("freezedamage", new JavaRule(15, "freeze_damage")),
++            Map.entry("doimmediaterespawn", new JavaRule(17, "immediate_respawn")),
++            Map.entry("keepinventory", new JavaRule(18, "keep_inventory")),
++            Map.entry("dolimitedcrafting", new JavaRule(20, "limited_crafting")),
++            Map.entry("mobgriefing", new JavaRule(31, "mob_griefing")),
++            Map.entry("naturalregeneration", new JavaRule(32, "natural_health_regeneration")),
++            Map.entry("playerssleepingpercentage", new JavaRule(36, "players_sleeping_percentage")),
++            Map.entry("playerwaypoints", new JavaRule(21, "locator_bar")),
++            Map.entry("projectilescanbreakblocks", new JavaRule(37, "projectiles_can_break_blocks")),
++            Map.entry("pvp", new JavaRule(38, "pvp")),
++            Map.entry("randomtickspeed", new JavaRule(40, "random_tick_speed")),
++            Map.entry("sendcommandfeedback", new JavaRule(43, "send_command_feedback")),
++            Map.entry("showdeathmessages", new JavaRule(45, "show_death_messages")),
++            Map.entry("spawnradius", new JavaRule(42, "respawn_radius")),
++            Map.entry("tntexplodes", new JavaRule(55, "tnt_explodes")),
++            Map.entry("tntexplosiondropdecay", new JavaRule(56, "tnt_explosion_drop_decay"))
 +    );
 +
-+    // Bedrock 1.26.60.5 registers playerWaypoints as an int rule that accepts only 0 (off) and 1 (on).
-+    // It replaced the legacy locatorBar boolean, which the game rule registry migrates on load.
++    // Protocol 2259 broadcasts both rules. Use the integer playerWaypoints for edits,
++    // since locatorbar is the legacy boolean that Bedrock migrates on load.
 +    private static final String PLAYER_WAYPOINTS = "playerwaypoints";
 +
-+    private static final Map<String, String> JAVA_TO_BEDROCK = BEDROCK_TO_JAVA.entrySet().stream()
-+            .collect(Collectors.toUnmodifiableMap(entry -> "minecraft:" + entry.getValue(), Map.Entry::getKey));
++    private static final Map<Integer, String> JAVA_TO_BEDROCK = BEDROCK_TO_JAVA.entrySet().stream()
++            .collect(Collectors.toUnmodifiableMap(entry -> entry.getValue().id(), Map.Entry::getKey));
 +
 +    static Map<String, String> toJavaValues(final Collection<GameRule> gameRules) {
 +        final Map<String, String> values = new HashMap<>();
 +        for (GameRule rule : gameRules) {
 +            final String bedrockName = rule.name().toLowerCase(Locale.ROOT);
-+            final String javaName = BEDROCK_TO_JAVA.get(bedrockName);
-+            if (javaName == null || !rule.editable()) {
++            final JavaRule javaRule = BEDROCK_TO_JAVA.get(bedrockName);
++            if (javaRule == null || !rule.editable()) {
 +                continue;
 +            }
 +            if (bedrockName.equals(PLAYER_WAYPOINTS)) {
 +                if (rule.value() instanceof Integer enabled && (enabled == 0 || enabled == 1)) {
-+                    values.put("minecraft:" + javaName, Boolean.toString(enabled == 1));
++                    values.put("minecraft:" + javaRule.name(), Boolean.toString(enabled == 1));
 +                }
 +            } else if (rule.value() instanceof Boolean || rule.value() instanceof Integer) {
-+                values.put("minecraft:" + javaName, rule.value().toString());
++                values.put("minecraft:" + javaRule.name(), rule.value().toString());
 +            }
 +        }
 +        return values;
 +    }
 +
-+    static String command(final Map<String, GameRule> gameRules, final String javaName, final String value) {
-+        final String bedrockName = JAVA_TO_BEDROCK.get(javaName);
++    static String command(final Map<String, GameRule> gameRules, final int javaId, final String value) {
++        final String bedrockName = JAVA_TO_BEDROCK.get(javaId);
++        if (bedrockName == null) {
++            return null;
++        }
 +        final GameRule rule = gameRules.get(bedrockName);
 +        if (rule == null || !rule.editable()) {
 +            return null;
@@ -236,28 +251,57 @@ index 0000000000000000000000000000000000000000..fc8c48416c591bb777439c1e45104183
 +    private GameRuleMappings() {
 +    }
 +
++    private record JavaRule(int id, String name) {
++    }
++
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameRulesStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameRulesStorage.java
-index 8285bf9c87c5a58d3d1a305caf2b7e5edab0a320..634a570434cc8ae0b86bbe23de410e5e5ba29c42 100644
+index 8285bf9c87c5a58d3d1a305caf2b7e5edab0a320..160f7ce2dd94fcc04deb76a728398b872e43b50c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameRulesStorage.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameRulesStorage.java
-@@ -39,6 +39,7 @@ public class GameRulesStorage extends StoredObject {
+@@ -38,10 +38,16 @@ public class GameRulesStorage extends StoredObject {
+ 
      // Maybe important: recipesUnlock, showRecipeMessages, showBorderEffect
  
-     private final Map<String, Object> gameRules = new HashMap<>(BedrockProtocol.MAPPINGS.getBedrockGameRules());
+-    private final Map<String, Object> gameRules = new HashMap<>(BedrockProtocol.MAPPINGS.getBedrockGameRules());
++    private final Map<String, Object> gameRules;
 +    private final Map<String, GameRule> receivedGameRules = new HashMap<>();
  
      public GameRulesStorage(final UserConnection user, final GameRule[] gameRules) {
++        this(user, gameRules, BedrockProtocol.MAPPINGS.getBedrockGameRules());
++    }
++
++    GameRulesStorage(final UserConnection user, final GameRule[] gameRules, final Map<String, Object> defaults) {
          super(user);
-@@ -50,6 +51,7 @@ public class GameRulesStorage extends StoredObject {
++        this.gameRules = new HashMap<>(defaults);
+ 
+         this.updateGameRules(gameRules);
+     }
+@@ -50,13 +56,21 @@ public class GameRulesStorage extends StoredObject {
          final State state = this.user().getProtocolInfo().getServerState();
          for (GameRule gameRule : gameRules) {
              if (gameRule.value() != null) {
-+                this.receivedGameRules.put(gameRule.name().toLowerCase(Locale.ROOT), gameRule);
-                 final Object previousValue = this.gameRules.put(gameRule.name().toLowerCase(Locale.ROOT), gameRule.value());
+-                final Object previousValue = this.gameRules.put(gameRule.name().toLowerCase(Locale.ROOT), gameRule.value());
++                final String name = gameRule.name().toLowerCase(Locale.ROOT);
++                final Object previousValue = this.gameRules.get(name);
                  if (previousValue == null) {
                      ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received unknown game rule: " + gameRule.name());
-@@ -78,4 +80,12 @@ public class GameRulesStorage extends StoredObject {
+                     continue;
+                 }
++                // Protocol 2259 registers only boolean and integer rules. JSON defaults use Number.
++                if (previousValue instanceof Boolean && !(gameRule.value() instanceof Boolean)
++                        || previousValue instanceof Number && !(gameRule.value() instanceof Integer)) {
++                    continue;
++                }
+ 
+-                if (previousValue != gameRule.value() && state == State.PLAY) {
++                this.receivedGameRules.put(name, gameRule);
++                this.gameRules.put(name, gameRule.value());
++                if (!previousValue.equals(gameRule.value()) && state == State.PLAY) {
+                     if (gameRule.name().equalsIgnoreCase("showCoordinates") && ViaBedrock.getConfig().shouldTranslateShowCoordinatesGameRule()) {
+                         final ClientPlayerEntity clientPlayer = this.user().get(EntityTracker.class).getClientPlayer();
+                         PacketFactory.sendJavaEntityEvent(this.user(), clientPlayer, (boolean) gameRule.value() ? EntityEvent.FULL_DEBUG_INFO : EntityEvent.REDUCED_DEBUG_INFO);
+@@ -78,4 +92,12 @@ public class GameRulesStorage extends StoredObject {
          return (T) this.gameRules.get(name.toLowerCase(Locale.ROOT));
      }
  
@@ -265,17 +309,29 @@ index 8285bf9c87c5a58d3d1a305caf2b7e5edab0a320..634a570434cc8ae0b86bbe23de410e5e
 +        return GameRuleMappings.toJavaValues(this.receivedGameRules.values());
 +    }
 +
-+    public String toBedrockGameRuleCommand(final String javaName, final String value) {
-+        return GameRuleMappings.command(this.receivedGameRules, javaName, value);
++    public String toBedrockGameRuleCommand(final int javaId, final String value) {
++        return GameRuleMappings.command(this.receivedGameRules, javaId, value);
 +    }
 +
  }
+diff --git a/src/main/resources/assets/viabedrock/data/bedrock/game_rules.json b/src/main/resources/assets/viabedrock/data/bedrock/game_rules.json
+index 3cf1d2a902154ca295d2c03b34418a56e6f23b09..b6997129eea98a48894b3f001ac30669557ab54f 100644
+--- a/src/main/resources/assets/viabedrock/data/bedrock/game_rules.json
++++ b/src/main/resources/assets/viabedrock/data/bedrock/game_rules.json
+@@ -37,6 +37,6 @@
+   "playersSleepingPercentage": 100,
+   "projectilesCanBreakBlocks": true,
+   "tntExplosionDropDecay": false,
+-  "playerWaypoints": true,
++  "playerWaypoints": 1,
+   "invisibleArmor": false
+ }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2077d2881e7acf83c45ac7eff24ac26bb365117b
+index 0000000000000000000000000000000000000000..8ee310e8300e7d8a6d0f0579da72bab0d4b4771d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayPacketsTest.java
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,120 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -295,19 +351,87 @@ index 0000000000000000000000000000000000000000..2077d2881e7acf83c45ac7eff24ac26b
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.Protocol;
++import com.viaversion.viaversion.api.protocol.packet.PacketType;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.GameRulesStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +
++import java.util.ArrayList;
++import java.util.List;
 +import java.util.Map;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.*;
 +
 +class PlayPacketsTest {
++
++    @Test
++    void worldOptionsSendOnlyValidatedEditsAsSettingsCommandsInOrder() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        PlayPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerServerbound(eq(ServerboundPackets26_3.SET_GAME_RULE), isNull(), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var rules = mock(GameRulesStorage.class);
++        when(user.get(GameRulesStorage.class)).thenReturn(rules);
++        when(rules.toBedrockGameRuleCommand(45, "false")).thenReturn("/gamerule showDeathMessages false");
++        when(rules.toBedrockGameRuleCommand(40, "3")).thenReturn("/gamerule randomTickSpeed 3");
++        final List<PacketWrapper> sent = new ArrayList<>();
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(any(PacketType.class), any(UserConnection.class))).thenAnswer(call ->
++                    new PacketWrapperImpl(call.<PacketType>getArgument(0), null, user) {
++                        @Override
++                        public void sendToServer(final Class<? extends Protocol> protocol, final boolean skipCurrentPipeline) {
++                            sent.add(this);
++                        }
++                    });
++            final var input = Unpooled.buffer();
++            try {
++                Types.VAR_INT.writePrimitive(input, 3);
++                Types.VAR_INT.writePrimitive(input, 45); // show_death_messages
++                Types.STRING.write(input, "false");
++                Types.VAR_INT.writePrimitive(input, 999);
++                Types.STRING.write(input, "true");
++                Types.VAR_INT.writePrimitive(input, 40); // random_tick_speed
++                Types.STRING.write(input, "3");
++                final var edit = new PacketWrapperImpl(ServerboundPackets26_3.SET_GAME_RULE, input, user);
++                handler.getValue().handle(edit);
++                assertTrue(edit.isCancelled());
++                assertEquals(0, input.readableBytes());
++            } finally {
++                input.release();
++            }
++        }
++        assertEquals(2, sent.size());
++        for (int i = 0; i < sent.size(); i++) {
++            final var packet = sent.get(i);
++            assertEquals(ServerboundBedrockPackets.SETTINGS_COMMAND, packet.getPacketType());
++            final var buffer = Unpooled.buffer();
++            try {
++                packet.writeToBuffer(buffer);
++                assertEquals(140, Types.VAR_INT.readPrimitive(buffer));
++                assertEquals(i == 0 ? "/gamerule showDeathMessages false" : "/gamerule randomTickSpeed 3", BedrockTypes.STRING.read(buffer));
++                assertEquals(0, buffer.readByte());
++                assertEquals(0, buffer.readableBytes());
++            } finally {
++                buffer.release();
++            }
++        }
++    }
 +
 +    @Test
 +    void writesTheWorldOptionsResponseExpectedByJava263() throws Exception {
@@ -330,10 +454,10 @@ index 0000000000000000000000000000000000000000..2077d2881e7acf83c45ac7eff24ac26b
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/GameRuleMappingsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/GameRuleMappingsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d875bf8b5d5c1b0ab2b8a0fdb4b0a28a666769c
+index 0000000000000000000000000000000000000000..9361b8b61cea77581d5fe52923381b28a35d5e3d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/GameRuleMappingsTest.java
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,98 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -353,6 +477,8 @@ index 0000000000000000000000000000000000000000..9d875bf8b5d5c1b0ab2b8a0fdb4b0a28
 + */
 +package net.raphimc.viabedrock.protocol.storage;
 +
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
 +import net.raphimc.viabedrock.protocol.model.GameRule;
 +import org.junit.jupiter.api.Test;
 +
@@ -361,8 +487,34 @@ index 0000000000000000000000000000000000000000..9d875bf8b5d5c1b0ab2b8a0fdb4b0a28
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
 +
 +class GameRuleMappingsTest {
++
++    @Test
++    void malformedUpdatesKeepTheLastValidRuleAndDoNotBlockLaterEdits() {
++        final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
++        when(user.getProtocolInfo().getServerState()).thenReturn(State.PLAY);
++        final var storage = new GameRulesStorage(user, new GameRule[]{
++            new GameRule("doImmediateRespawn", true, false),
++            new GameRule("randomTickSpeed", true, 3)
++        }, Map.of("doimmediaterespawn", false, "randomtickspeed", 1, "playerwaypoints", 1));
++
++        storage.updateGameRules(new GameRule[]{
++            new GameRule("DOIMMEDIATERESPAWN", false, 1),
++            new GameRule("randomTickSpeed", false, true),
++            new GameRule("randomTickSpeed", true, 0.5F),
++            new GameRule("playerWaypoints", true, 0)
++        });
++
++        assertEquals(Boolean.FALSE, storage.getGameRule("doImmediateRespawn"));
++        assertEquals("3", storage.getJavaGameRuleValues().get("minecraft:random_tick_speed"));
++        assertEquals("false", storage.getJavaGameRuleValues().get("minecraft:locator_bar"));
++        storage.updateGameRules(new GameRule[]{new GameRule("randomTickSpeed", false, 3)});
++        assertNull(storage.toBedrockGameRuleCommand(40, "4"));
++    }
 +
 +    @Test
 +    void mapsOnlyEditableRulesWithCompatibleJavaTypes() {
@@ -382,11 +534,11 @@ index 0000000000000000000000000000000000000000..9d875bf8b5d5c1b0ab2b8a0fdb4b0a28
 +        final Map<String, GameRule> rules = Map.of("dodaylightcycle", rule);
 +
 +        assertEquals("/gamerule doDayLightCycle false",
-+                GameRuleMappings.command(rules, "minecraft:advance_time", "false"));
-+        assertNull(GameRuleMappings.command(rules, "minecraft:advance_time", "false; stop"));
-+        assertNull(GameRuleMappings.command(rules, "minecraft:keep_inventory", "false"));
++                GameRuleMappings.command(rules, 0, "false"));
++        assertNull(GameRuleMappings.command(rules, 0, "false; stop"));
++        assertNull(GameRuleMappings.command(rules, 18, "false"));
 +        assertNull(GameRuleMappings.command(Map.of("dodaylightcycle", new GameRule("doDayLightCycle", false, true)),
-+                "minecraft:advance_time", "false"));
++                0, "false"));
 +    }
 +
 +    @Test
@@ -398,9 +550,9 @@ index 0000000000000000000000000000000000000000..9d875bf8b5d5c1b0ab2b8a0fdb4b0a28
 +        assertEquals(Map.of(), GameRuleMappings.toJavaValues(List.of(new GameRule("playerWaypoints", true, 2))));
 +
 +        final Map<String, GameRule> rules = Map.of("playerwaypoints", new GameRule("playerWaypoints", true, 1));
-+        assertEquals("/gamerule playerWaypoints 0", GameRuleMappings.command(rules, "minecraft:locator_bar", "false"));
-+        assertEquals("/gamerule playerWaypoints 1", GameRuleMappings.command(rules, "minecraft:locator_bar", "true"));
-+        assertNull(GameRuleMappings.command(rules, "minecraft:locator_bar", "1"));
++        assertEquals("/gamerule playerWaypoints 0", GameRuleMappings.command(rules, 21, "false"));
++        assertEquals("/gamerule playerWaypoints 1", GameRuleMappings.command(rules, 21, "true"));
++        assertNull(GameRuleMappings.command(rules, 21, "1"));
 +    }
 +
 +}
