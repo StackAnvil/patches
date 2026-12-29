@@ -99,8 +99,16 @@ Share prediction with the personal grid. Retain independent request
 IDs so a partial rejection restores only unconfirmed inputs and cannot
 trigger a second return. Serialize the cursor after the grid.
 
+Group the loom's input returns on close. With thirteen banners, eight
+and nine already held, and thirteen dye, Bedrock 1.26.70.3 sent one
+packet containing three requests. It placed eight banners, then five
+using the first request ID as the source, then returned the dye.
+Capture the intermediate counts separately so each reply confirms
+only its own transfer. Keep the existing action grouping for other
+screens.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
-index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..ef960bfd192b6e5959f68ee4a1c05b81184fa252 100644
+index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..d819776c2da9b60369c4df1a4df32b46f9c4c1f8 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
 @@ -25,6 +25,7 @@ import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
@@ -111,7 +119,7 @@ index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..ef960bfd192b6e5959f68ee4a1c05b81
  import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
  import net.raphimc.viabedrock.api.util.PacketFactory;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
-@@ -673,16 +674,118 @@ public abstract class Container {
+@@ -673,16 +674,131 @@ public abstract class Container {
          return this.dropItem(clickContext, container, source.bedrockSlot(), button == 0 ? 1 : item.amount());
      }
  
@@ -175,7 +183,7 @@ index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..ef960bfd192b6e5959f68ee4a1c05b81
 +     * fit, as the native client does when a screen closes. Returns null, after a kick, when the stack cannot be placed.
 +     */
 +    protected ItemStackRequestInfo returnToInventory(final Container source, final int slot) {
-+        final var transfer = this.prepareReturn(source, slot);
++        final var transfer = this.prepareReturn(source, slot, false);
 +        if (transfer == null) {
 +            return null;
 +        }
@@ -188,20 +196,19 @@ index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..ef960bfd192b6e5959f68ee4a1c05b81
 +        final InventoryTracker inventory = this.user.get(InventoryTracker.class);
 +        final List<InventoryRequestStorage> batch = new ArrayList<>();
 +        for (final int slot : slots) {
-+            if (source.getItem(slot).isEmpty()) {
-+                continue;
++            while (!source.getItem(slot).isEmpty()) {
++                final var transfer = this.prepareReturn(source, slot, this.type == ContainerType.LOOM);
++                if (transfer == null) {
++                    return null;
++                }
++                transfer.capturePrediction(inventory);
++                batch.add(transfer);
 +            }
-+            final var transfer = this.prepareReturn(source, slot);
-+            if (transfer == null) {
-+                return null;
-+            }
-+            transfer.capturePrediction(inventory);
-+            batch.add(transfer);
 +        }
 +        return batch;
 +    }
 +
-+    private InventoryRequestStorage prepareReturn(final Container source, final int slot) {
++    private InventoryRequestStorage prepareReturn(final Container source, final int slot, final boolean oneDestination) {
 +        final InventoryTracker inventory = this.user.get(InventoryTracker.class);
 +        final Container player = inventory.getInventoryContainer();
 +        final BedrockItem item = source.getItem(slot);
@@ -212,27 +219,41 @@ index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..ef960bfd192b6e5959f68ee4a1c05b81
 +            return null;
 +        }
 +        final List<ItemStackRequestAction> actions = new ArrayList<>();
-+        for (final InventoryPlacement.ReturnTransfer transfer : returned.transfers()) {
++        final var placements = returned.transfers();
++        final boolean split = oneDestination && !placements.isEmpty() && placements.getFirst().amount() < item.amount();
++        for (final var transfer : placements) {
 +            final BedrockItem destination = player.getItem(transfer.destination());
 +            actions.add(new ItemStackRequestAction.PlaceAction(transfer.amount(), source.requestSlotInfo(slot, item.netId()),
 +                    player.requestSlotInfo(transfer.destination(), destination.isEmpty() ? 0 : destination.netId())));
++            if (split) {
++                break;
++            }
 +        }
-+        if (returned.dropped() > 0) {
++        if (!split && returned.dropped() > 0) {
 +            actions.add(new ItemStackRequestAction.DropAction(returned.dropped(), source.requestSlotInfo(slot, item.netId()), false));
 +        }
 +        final InventoryRequestTracker requests = this.user.get(InventoryRequestTracker.class);
 +        final ItemStackRequestInfo request = new ItemStackRequestInfo(requests.nextRequestId(), actions, List.of(), TextProcessingEventOrigin.unknown);
 +        final var previous = this == player ? List.of(player.copy()) : List.of(this.copy(), player.copy());
 +        final var transfer = new InventoryRequestStorage(request, 0, inventory.getHudContainer().copy(), previous);
-+        player.setItems(returned.inventory());
-+        source.setItem(slot, BedrockItem.empty());
++        if (split) {
++            // The next request references this prediction, even when both transfers came from the same stack.
++            final var first = placements.getFirst();
++            final var remaining = this.itemAfterRemovingAmount(item, first.amount());
++            remaining.setNetId(request.requestId());
++            player.setItem(first.destination(), returned.inventory()[first.destination()]);
++            source.setItem(slot, remaining);
++        } else {
++            player.setItems(returned.inventory());
++            source.setItem(slot, BedrockItem.empty());
++        }
 +        return transfer;
 +    }
 +
      public void cancelQuickCraft() {
          if (this.quickCraftState == null && this.nativeDrag == null) {
              return;
-@@ -739,7 +842,7 @@ public abstract class Container {
+@@ -739,7 +855,7 @@ public abstract class Container {
          final var requests = this.user.get(InventoryRequestTracker.class);
          if (!this.incrementalDragEnabled() || this.nativeDrag != null || this.quickCraftState != null
                  || requests.hasPending() || requests.isPredictingClick() || requests.isRecovering()
@@ -241,7 +262,7 @@ index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..ef960bfd192b6e5959f68ee4a1c05b81
                  || inventory.getContainerServerbound(this.javaContainerId()) != this
                  || !inventory.getHudContainer().getItem(0).isEmpty()) {
              return false;
-@@ -1186,7 +1289,6 @@ public abstract class Container {
+@@ -1186,7 +1302,6 @@ public abstract class Container {
          return action == null ? List.of() : List.of(action);
      }
  
@@ -249,7 +270,7 @@ index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..ef960bfd192b6e5959f68ee4a1c05b81
      protected List<QuickMoveRange> quickMoveRanges(final short javaSlot, final SlotRef source) {
          return QuickMoveRouting.ranges(this, javaSlot, source);
      }
-@@ -1742,10 +1844,12 @@ public abstract class Container {
+@@ -1742,10 +1857,12 @@ public abstract class Container {
          }
      }
  
@@ -266,7 +287,7 @@ index 169eaeda5273ca0b36771fdffc82396a32cfa9ba..ef960bfd192b6e5959f68ee4a1c05b81
          private final int mode;
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/InputContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/InputContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..71ddd03823bc9d41556dd00f38dac2ff8f16ff4c
+index 0000000000000000000000000000000000000000..85917de54c2ee1ee43a5835ddd0f360e0f5262be
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/InputContainer.java
 @@ -0,0 +1,129 @@
@@ -363,7 +384,7 @@ index 0000000000000000000000000000000000000000..71ddd03823bc9d41556dd00f38dac2ff
 +        this.closeQueued = false;
 +        final InventoryTracker inventory = this.user.get(InventoryTracker.class);
 +        final int[] inputs = this.inputSlots();
-+        if (this instanceof CraftingTableContainer) {
++        if (this instanceof CraftingTableContainer || this.type == ContainerType.LOOM) {
 +            final var batch = this.prepareGridReturns(this, inputs);
 +            if (batch == null) {
 +                return true;
