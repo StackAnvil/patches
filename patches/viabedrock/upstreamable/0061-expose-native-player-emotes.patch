@@ -40,6 +40,12 @@ and retain its connected-account name as the pre-list fallback. Keep the
 existing playback payload compatible while supplying this context only
 to clients that register its new channel.
 
+Protocol 2259 Emote Id is a string. Bedrock 1.26.70.3 drops an empty
+ID at 0x147a53fca. A Java 26.4.1 replay disconnected when UUID parsing
+failed instead. ViaVersion reports decoding errors as InformativeException.
+Limit recovery to the reads so that invalid IDs and truncated lists are
+discarded before reaching the player or asset provider.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/EmoteAction.java b/src/main/java/net/raphimc/viabedrock/api/model/EmoteAction.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..125337d5bf0e0375bc7942b5ef3b101869019442
@@ -355,10 +361,24 @@ index 8b52738419dd32b0974510550409cc68856f1e87..27fe403366ed7138ea9190d0fd80b451
              if (channels.contains(LocatorBarSnapshot.CHANNEL) && wrapper.user().has(PlayerWaypointTracker.class)) {
                  wrapper.user().get(PlayerWaypointTracker.class).sendSnapshot();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-index ece11a750b68694c944925af39c8f4d7467c5696..97fc51a99f8bf0acdaee14f8584aa06431c954ea 100644
+index ece11a750b68694c944925af39c8f4d7467c5696..17d6ad5f5422f373cd7b9422a71bc4489e20907e 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-@@ -48,6 +48,7 @@ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+@@ -25,6 +25,7 @@ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+@@ -43,11 +44,13 @@ import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
+ import net.raphimc.viabedrock.protocol.data.enums.java.generated.EquipmentSlot;
+ import net.raphimc.viabedrock.protocol.data.enums.java.generated.PlayerInfoUpdateAction;
+ import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.EmoteData;
+ import net.raphimc.viabedrock.protocol.model.EntityLink;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
  import net.raphimc.viabedrock.protocol.model.Position3f;
  import net.raphimc.viabedrock.protocol.model.SkinData;
  import net.raphimc.viabedrock.protocol.provider.SkinProvider;
@@ -366,13 +386,19 @@ index ece11a750b68694c944925af39c8f4d7467c5696..97fc51a99f8bf0acdaee14f8584aa064
  import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
-@@ -218,6 +219,32 @@ public final class OtherPlayerPackets {
+@@ -218,6 +221,45 @@ public final class OtherPlayerPackets {
                  }
              }
          });
 +        protocol.registerClientbound(ClientboundBedrockPackets.EMOTE, null, wrapper -> {
 +            wrapper.cancel();
-+            final var emote = wrapper.read(BedrockTypes.EMOTE);
++            final EmoteData emote;
++            try {
++                emote = wrapper.read(BedrockTypes.EMOTE);
++            } catch (final InformativeException malformed) {
++                // Empty or malformed piece IDs cannot start an animation.
++                return;
++            }
 +            final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(emote.runtimeId());
 +            if (!(entity instanceof PlayerEntity) || Long.compareUnsigned(emote.lengthTicks(), 12000) > 0) {
 +                return;
@@ -381,14 +407,21 @@ index ece11a750b68694c944925af39c8f4d7467c5696..97fc51a99f8bf0acdaee14f8584aa064
 +        });
 +        protocol.registerClientbound(ClientboundBedrockPackets.EMOTE_LIST, null, wrapper -> {
 +            wrapper.cancel();
-+            final long runtimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
-+            final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
-+            if (count < 0 || count > 256) {
++            final long runtimeId;
++            final UUID[] emotes;
++            try {
++                runtimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
++                if (count < 0 || count > 256) {
++                    return;
++                }
++                emotes = new UUID[count];
++                for (int i = 0; i < count; i++) {
++                    emotes[i] = wrapper.read(BedrockTypes.UUID);
++                }
++            } catch (final InformativeException malformed) {
++                // Do not publish a partial list.
 +                return;
-+            }
-+            final UUID[] emotes = new UUID[count];
-+            for (int i = 0; i < count; i++) {
-+                emotes[i] = wrapper.read(BedrockTypes.UUID);
 +            }
 +            final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(runtimeId);
 +            if (!(entity instanceof PlayerEntity)) {
@@ -1115,10 +1148,10 @@ index 0000000000000000000000000000000000000000..8bf910d77230f662fdf6e66b951637fd
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/model/EmoteTypeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/model/EmoteTypeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8dfc3a065969db41d2c735d635f0dd4dbb5d6b94
+index 0000000000000000000000000000000000000000..2394402ab71c1fca9780bbb861caf5c2b13c253f
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/types/model/EmoteTypeTest.java
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,101 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1139,17 +1172,25 @@ index 0000000000000000000000000000000000000000..8dfc3a065969db41d2c735d635f0dd4d
 +package net.raphimc.viabedrock.protocol.types.model;
 +
 +import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 +
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import io.netty.buffer.Unpooled;
 +import java.util.UUID;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.model.EmoteData;
++import net.raphimc.viabedrock.protocol.packet.OtherPlayerPackets;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
 +
 +final class EmoteTypeTest {
 +
 +    @Test
-+    void readsThe2193FieldOrderAndPreservesUnsignedDuration() {
++    void readsThe2259FieldOrderAndPreservesUnsignedDuration() {
 +        final var buffer = Unpooled.buffer();
 +        final UUID id = UUID.randomUUID();
 +        try {
@@ -1181,6 +1222,33 @@ index 0000000000000000000000000000000000000000..8dfc3a065969db41d2c735d635f0dd4d
 +            assertFalse(buffer.isReadable());
 +        } finally {
 +            buffer.release();
++        }
++    }
++
++    @Test
++    void emptyEmotesAndIncompleteHintsDoNotInterruptThePlayerStream() throws Exception {
++        final var protocol = new BedrockProtocol() {
++            void translate(final PacketWrapperImpl packet) throws Exception {
++                final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                mapping.applyType(packet);
++                mapping.handler().handle(packet);
++            }
++        };
++        OtherPlayerPackets.register(protocol);
++        final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
++        final var input = Unpooled.buffer();
++        try {
++            input.writeByte(7).writeZero(5); // Empty ID, duration, account fields and flags.
++            final var emote = new PacketWrapperImpl(ClientboundBedrockPackets.EMOTE, input, user);
++            protocol.translate(emote);
++            assertTrue(emote.isCancelled());
++
++            input.clear().writeByte(7).writeByte(2).writeZero(16); // Only the first of two IDs arrived.
++            final var list = new PacketWrapperImpl(ClientboundBedrockPackets.EMOTE_LIST, input, user);
++            protocol.translate(list);
++            assertTrue(list.isCancelled());
++        } finally {
++            input.release();
 +        }
 +    }
 +
