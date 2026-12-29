@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
-import { availableParallelism } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { parseArgs } from "node:util";
 import { Number as Num, Schema } from "effect";
 import { zipEntries } from "./zip.ts";
 import { isOneOf, parseJson } from "./guards.ts";
@@ -36,7 +34,14 @@ const ShaperManifestSchema = Schema.Struct({
   sha256: Schema.String,
 });
 const isShaperManifest = Schema.is(ShaperManifestSchema);
-const ShaperSourceSchema = Schema.Struct({ version: Schema.String, sha256: Schema.String });
+const ShaperSourceSchema = Schema.Struct({
+  version: Schema.String,
+  sha256: Schema.String,
+  patchSha256: Schema.String,
+  mavenRepository: Schema.String,
+  oreUiVersion: Schema.String,
+  jarSha256: Schema.String,
+});
 
 /** Check the native file itself so a mislabeled resource cannot select another architecture. */
 export function verifyOreUiShaperBinary(bytes: Buffer, target: OreUiShaperPlatform): void {
@@ -102,7 +107,7 @@ export async function verifyOreUiShaper(
     manifest.platform !== platform ||
     manifest.architecture !== architecture ||
     manifest.sourceSha256 !== source.sha256 ||
-    manifest.patchSha256 !== sha256(await readFile(join(sourceDirectory, "compatibility.patch"))) ||
+    manifest.patchSha256 !== source.patchSha256 ||
     manifest.library !== library ||
     !/^[0-9a-f]{64}$/u.test(manifest.sha256)
   )
@@ -133,12 +138,15 @@ export function hostOreUiShaperPlatform(
 }
 
 /** CI and release builds must embed every platform. Local builds may embed only the host's engine. */
-export const requireAllOreUiShapers = () =>
-  process.env["STACKANVIL_REQUIRE_ALL_OREUI_SHAPERS"] === "1";
+const requireAllOreUiShapers = () => process.env["STACKANVIL_REQUIRE_ALL_OREUI_SHAPERS"] === "1";
 
-export const oreUiShaperDirectory = (repositoryRoot = repository) =>
-  process.env["STACKANVIL_OREUI_SHAPER_RESOURCES"] ??
-  join(repositoryRoot, ".stackanvil", "tools", "oreui-shaper-resources");
+export function oreUiShaperDirectory(repositoryRoot = repository): string {
+  const override = process.env["STACKANVIL_OREUI_SHAPER_RESOURCES"];
+  if (override) return override;
+  const source = join(repositoryRoot, "native", "oreui-shaper", "source.json");
+  const pin = parseJson(ShaperSourceSchema, readFileSync(source, "utf8"));
+  return join(repositoryRoot, ".stackanvil", "tools", `oreui-shaper-${pin.jarSha256}`);
+}
 
 interface ShaperSelection {
   /** Require all six platforms instead of the host platform. */
@@ -147,10 +155,10 @@ interface ShaperSelection {
 }
 
 /** Select and verify every installed engine. A local build needs only the host's engine. */
-async function selectOreUiShapers(
+export async function selectOreUiShapers(
   directory: string,
-  sourceDirectory: string,
-  { all = requireAllOreUiShapers(), host = hostOreUiShaperPlatform() }: ShaperSelection,
+  sourceDirectory = join(repository, "native", "oreui-shaper"),
+  { all = requireAllOreUiShapers(), host = hostOreUiShaperPlatform() }: ShaperSelection = {},
 ): Promise<OreUiShaperPlatform[]> {
   const installed = oreUiShaperPlatforms.filter((target) =>
     existsSync(join(directory, oreUiShaperResource, target, "manifest.json")),
@@ -160,18 +168,18 @@ async function selectOreUiShapers(
     if (missing.length > 0)
       throw new Error(
         `OreUI shaper resources are missing for ${missing.join(", ")} in ${resolve(directory)}. ` +
-          "Combine the six oreui-shaper-* workflow artifacts there or set STACKANVIL_OREUI_SHAPER_RESOURCES. " +
+          "Run `bun run shaper install` or set STACKANVIL_OREUI_SHAPER_RESOURCES. " +
           "See native/oreui-shaper/README.md.",
       );
   } else if (!host) {
     throw new Error(
       `The OreUI shaper does not support ${process.platform}-${process.arch}. ` +
-        "Set STACKANVIL_REQUIRE_ALL_OREUI_SHAPERS=1 and combine the six oreui-shaper-* workflow artifacts.",
+        "Set STACKANVIL_REQUIRE_ALL_OREUI_SHAPERS=1 to package the six published engines.",
     );
   } else if (!installed.includes(host)) {
     throw new Error(
       `OreUI shaper resources are missing for ${host} in ${resolve(directory)}. ` +
-        "Run `bun run shaper build`, or set STACKANVIL_OREUI_SHAPER_RESOURCES. See native/oreui-shaper/README.md.",
+        "Run `bun run shaper install`, or set STACKANVIL_OREUI_SHAPER_RESOURCES. See native/oreui-shaper/README.md.",
     );
   }
   await Promise.all(
@@ -228,134 +236,70 @@ export async function verifyEmbeddedOreUiShaper(
   }
 }
 
-async function run(program: string, args: string[], cwd: string): Promise<void> {
-  const child = Bun.spawn([program, ...args], {
-    cwd,
-    stdin: "ignore",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  const code = await child.exited;
-  if (code !== 0) throw new Error(`${program} ${args.join(" ")} exited with code ${code}`);
+/** Extract only known engine files. Never use a path supplied by a manifest. */
+export async function restoreOreUi(
+  artifact: string | Buffer,
+  directory: string,
+  sourceDirectory = join(repository, "native", "oreui-shaper"),
+): Promise<void> {
+  const entries = zipEntries(typeof artifact === "string" ? await readFile(artifact) : artifact);
+  const libraries = {
+    windows: "stackanvil_oreui_harfbuzz.dll",
+    macos: "libstackanvil_oreui_harfbuzz.dylib",
+    linux: "libstackanvil_oreui_harfbuzz.so",
+  };
+  for (const target of oreUiShaperPlatforms) {
+    const resource = `${oreUiShaperResource}/${target}`;
+    const library = target.startsWith("windows-")
+      ? libraries.windows
+      : target.startsWith("macos-")
+        ? libraries.macos
+        : libraries.linux;
+    await mkdir(join(directory, resource), { recursive: true });
+    for (const file of ["manifest.json", "COPYING", library]) {
+      const name = `${resource}/${file}`;
+      const read = entries.get(name);
+      if (!read) throw new Error(`Missing released resource: ${name}`);
+      await writeFile(join(directory, name), read(16 * 1024 * 1024), { flag: "wx" });
+    }
+    await verifyOreUiShaper(directory, target, sourceDirectory);
+  }
 }
 
-interface ShaperBuild {
-  output: string;
-  target: OreUiShaperPlatform;
-  /** Extra CMake configure arguments, such as a Visual Studio platform. */
-  configure?: string[];
-  repositoryRoot?: string;
+/** Verify the complete download before extracting any native code. */
+export async function installOreUiShaper(
+  directory: string,
+  source = join(repository, "native", "oreui-shaper"),
+  fetcher: typeof fetch = fetch,
+): Promise<void> {
+  const pin = parseJson(ShaperSourceSchema, await readFile(join(source, "source.json"), "utf8"));
+  const version = pin.oreUiVersion;
+  const url = `${pin.mavenRepository}net/pistonmaster/stackanvil/oreui-native/${version}/oreui-native-${version}.jar`;
+  const response = await fetcher(url);
+  if (!response.ok) throw new Error(`Could not download ${url}: HTTP ${response.status}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (sha256(bytes) !== pin.jarSha256)
+    throw new Error(`OreUI native JAR checksum mismatch for ${version}`);
+  await mkdir(dirname(directory), { recursive: true });
+  const temp = await mkdtemp(join(dirname(directory), ".oreui-"));
+  try {
+    const engines = join(temp, "engines");
+    await restoreOreUi(bytes, engines, source);
+    await rename(engines, directory);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
 }
 
-/** Configure, compile, test, install, and verify one engine with the workflow's CMake steps. */
-export async function buildOreUiShaper({
-  output,
-  target,
-  configure = [],
-  repositoryRoot = repository,
-}: ShaperBuild): Promise<void> {
-  const source = join(repositoryRoot, "native", "oreui-shaper");
-  const build = join(repositoryRoot, ".stackanvil", "tools", "oreui-shaper-build");
-  if (!Bun.which("cmake") || !Bun.which("ctest"))
-    throw new Error(
-      "Building the OreUI shaper needs CMake 3.24 or newer, Git, and a C++ compiler. " +
-        "Install them, or combine the oreui-shaper-* workflow artifacts. See native/oreui-shaper/README.md.",
-    );
-  print(`Building the OreUI shaper for ${target}`);
-  await run(
-    "cmake",
-    ["-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release", ...configure],
-    repositoryRoot,
-  );
-  await run(
-    "cmake",
-    [
-      "--build",
-      build,
-      "--config",
-      "Release",
-      "--target",
-      "oreui-shaping-test",
-      "--parallel",
-      String(availableParallelism()),
-    ],
-    repositoryRoot,
-  );
-  await run("ctest", ["--test-dir", build, "-C", "Release", "--output-on-failure"], repositoryRoot);
-  await run(
-    "cmake",
-    [
-      "--install",
-      build,
-      "--config",
-      "Release",
-      "--prefix",
-      resolve(output),
-      "--component",
-      "OreUiShaper",
-    ],
-    repositoryRoot,
-  );
-  await verifyOreUiShaper(output, target, source);
-}
-
-/**
- * Build the host engine when a local add-on build lacks it or holds a stale one.
- * CI and release builds use the workflow artifacts and never compile here.
- */
 export async function prepareOreUiShaper(
   id: string,
-  directory: string,
   repositoryRoot = repository,
 ): Promise<string[]> {
+  if (id !== "viafabricplus-bedrock") return [];
+  const directory = oreUiShaperDirectory(repositoryRoot);
   const source = join(repositoryRoot, "native", "oreui-shaper");
-  const host = hostOreUiShaperPlatform();
-  if (id === "viafabricplus-bedrock" && !requireAllOreUiShapers() && host) {
-    const problem = await verifyOreUiShaper(directory, host, source)
-      .then(() => undefined)
-      .catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
-    if (problem !== undefined) {
-      if (existsSync(join(directory, oreUiShaperResource, host)))
-        print(`Rebuilding the OreUI shaper: ${problem}`);
-      await buildOreUiShaper({ output: directory, target: host, repositoryRoot });
-    }
+  if (!process.env["STACKANVIL_OREUI_SHAPER_RESOURCES"] && !existsSync(directory)) {
+    await installOreUiShaper(directory, source);
   }
   return oreUiShaperArguments(id, directory, source);
-}
-
-const usage = [
-  "Usage:",
-  "  bun run shaper build [--target <platform-architecture>] [--output <directory>] [-- <cmake configure arguments>]",
-  "  bun run shaper verify [<installed-resources>] [<platform-architecture>]",
-].join("\n");
-
-if (import.meta.main) {
-  const { values, positionals } = parseArgs({
-    allowPositionals: true,
-    options: { target: { type: "string" }, output: { type: "string" } },
-  });
-  const [action, ...rest] = positionals;
-  if (action === "build") {
-    const target = values.target ?? hostOreUiShaperPlatform();
-    if (!target || !isOneOf(oreUiShaperPlatforms, target))
-      throw new Error(`Choose a --target from ${oreUiShaperPlatforms.join(", ")}.\n${usage}`);
-    await buildOreUiShaper({
-      output: values.output ?? oreUiShaperDirectory(),
-      target,
-      configure: rest,
-    });
-    print(`OreUI shaper for ${target} built and verified`);
-  } else if (action === "verify" && !values.target && !values.output && rest.length <= 2) {
-    const [directory = oreUiShaperDirectory(), requested] = rest;
-    if (requested === undefined)
-      await selectOreUiShapers(directory, join(repository, "native", "oreui-shaper"), {
-        all: true,
-      });
-    else if (isOneOf(oreUiShaperPlatforms, requested))
-      await verifyOreUiShaper(directory, requested);
-    else throw new Error(usage);
-    print("OreUI shaper resources verified");
-  } else {
-    throw new Error(usage);
-  }
 }
