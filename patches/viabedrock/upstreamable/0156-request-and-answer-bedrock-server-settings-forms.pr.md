@@ -1,6 +1,6 @@
 ## Suggested verification
 
-Request server settings twice. Submit one form and cancel the other. Compare the returned form IDs.
+Close Options after the preview arrives. Expect no form reply. Reopen Options, visit Server twice and check that each visit requests a fresh form. Compare the submitted IDs and values.
 
 ## Local regression coverage
 

@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-hud:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-hud:0.4.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class HudExample {
 ```
 
 ## Host responsibilities
+
+Use `ScoreboardRows.refresh` to clear previous owners before publishing renamed rows. Set the sort direction when selecting sidebar entries.
 
 Apply waypoint updates in order with `Waypoints`. Publish intermediate snapshots when an ID is removed and reused.
 

@@ -35,8 +35,7 @@ export function affectedProjects(files: readonly string[], ids: readonly string[
     changed.add("viabedrock");
     changed.add("viaproxy");
   }
-  if (files.some((file) => file.startsWith("libs/") && !file.startsWith("libs/bedrock-replay/")))
-    changed.add("viafabricplus-bedrock");
+  if (files.some((file) => file.startsWith("libs/"))) changed.add("viafabricplus-bedrock");
   return ids.filter((id) => changed.has(id));
 }
 

@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-actors:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-actors:0.2.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class ActorsExample {
 ```
 
 ## Host responsibilities
+
+Use `EquipmentPlayback` to retain each slot’s animation clock until the item changes or leaves the slot.
 
 Supply an identity for each actor and a cleanup callback for retired entries. Use a fresh lifetime UUID on respawn. Decode metadata and equipment updates in the host.
 

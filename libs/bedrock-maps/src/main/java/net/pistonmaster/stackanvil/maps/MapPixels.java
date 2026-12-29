@@ -17,6 +17,8 @@
  */
 package net.pistonmaster.stackanvil.maps;
 
+import net.pistonmaster.stackanvil.biomes.VegetationColor;
+
 import java.util.BitSet;
 import java.util.function.IntToLongFunction;
 
@@ -39,23 +41,19 @@ public final class MapPixels {
     }
 
     public enum Vegetation {
-        GRASS(8, 5, 1F, 0x47D033, 0x6CB493, 0xBFB655, 0x80B497),
-        FOLIAGE(4, 8, 138F / 255, 0x1ABF00, 0x4BA875, 0xAEA42A, 0x60A17B);
+        GRASS(8, 5, 1F, VegetationColor.GRASS),
+        FOLIAGE(4, 8, 138F / 255, VegetationColor.FOLIAGE);
 
         private final int radius;
         private final int count;
         private final float base;
-        private final int wetWarm, wetCold, dryWarm, dryCold;
+        private final VegetationColor tint;
 
-        Vegetation(final int radius, final int count, final float base, final int wetWarm, final int wetCold,
-                   final int dryWarm, final int dryCold) {
+        Vegetation(final int radius, final int count, final float base, final VegetationColor tint) {
             this.radius = radius;
             this.count = count;
             this.base = base;
-            this.wetWarm = wetWarm;
-            this.wetCold = wetCold;
-            this.dryWarm = dryWarm;
-            this.dryCold = dryCold;
+            this.tint = tint;
         }
 
         public int radius() {
@@ -70,22 +68,7 @@ public final class MapPixels {
 
         /** Compute the biome tint before the map averages neighboring colors. */
         public int color(final float temperature, final float downfall) {
-            final float warmth = Math.clamp(temperature, 0F, 1F);
-            final float humidity = warmth * Math.clamp(downfall, 0F, 1F);
-            // The native lookup truncates to a byte but interpolates on a 256-wide grid.
-            final float dry = (int) ((1F - humidity) * 255) / 256F;
-            final float cold = (int) ((1F - warmth) * 255) / 256F;
-            int color = 0;
-            for (int shift = 0; shift <= 16; shift += 8) {
-                final float wet = mix(this.wetWarm, this.wetCold, shift, cold);
-                final float arid = mix(this.dryWarm, this.dryCold, shift, cold);
-                color |= (int) (((1F - dry) * wet + dry * arid) * 255) << shift;
-            }
-            return color;
-        }
-
-        private static float mix(final int warm, final int cool, final int shift, final float cold) {
-            return (1F - cold) * ((warm >> shift & 255) / 255F) + cold * ((cool >> shift & 255) / 255F);
+            return this.tint.color(temperature, downfall);
         }
 
         private int shade(final long sums, final int shade) {

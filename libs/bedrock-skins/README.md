@@ -13,7 +13,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-skins:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-skins:0.4.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class SkinImagesExample {
 ```
 
 ## Host responsibilities
+
+Keep one `SkinConfirmations` instance per session. Match the connection object and request ID on confirmation and disconnect.
 
 Compare parsed geometry with `SkinGeometryMatch` when confirming a skin change.
 

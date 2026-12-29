@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-models:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-models:0.2.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class ModelsExample {
 ```
 
 ## Host responsibilities
+
+Call `MaterialFeatures.supported` after checking the shader family, depth and blend state.
 
 Supply an acyclic bone hierarchy and local transforms from the model loader. Use a fresh cache for each pose and keep mesh construction, materials and rendering in the host.
 
