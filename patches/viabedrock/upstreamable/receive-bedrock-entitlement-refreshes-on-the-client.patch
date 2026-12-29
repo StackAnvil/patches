@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:06:42 +0100
+Subject: [PATCH] fix(protocol): receive Bedrock entitlement refreshes on the
+ client
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Protocol 2259 defines an empty payload. On Bedrock 1.26.70.3 the dispatcher at 0x142b97f80 routes slot +0x3b0 to 0x1479d8580 on both clients and a bare return on the server. Invalidate the current session’s catalog revision only for a complete empty frame so consumers can refresh their own views without network-thread account work.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+index 2e1828b70ac4b51fa86641c9d7e6846ca537faa0..2766e7754d94612edf8aba86d07e902a86536a65 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+@@ -171,6 +171,7 @@ public enum ClientboundBedrockPackets implements ClientboundPacketType {
+     TRIM_DATA(MinecraftPacketIds.TrimData.getValue()),
+     OPEN_SIGN(MinecraftPacketIds.OpenSign.getValue()),
+     AGENT_ANIMATION(MinecraftPacketIds.AgentAnimation.getValue()),
++    REFRESH_ENTITLEMENTS(MinecraftPacketIds.RefreshEntitlementsPacket.getValue()),
+     SET_PLAYER_INVENTORY_OPTIONS(MinecraftPacketIds.SetPlayerInventoryOptions.getValue()),
+     SET_HUD(MinecraftPacketIds.SetHudPacket.getValue()),
+     AWARD_ACHIEVEMENT(MinecraftPacketIds.AwardAchievementPacket.getValue()),
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
+index c73ed9d80298c292c9e3753a032bf27558ef4505..ce1e727afec80061d65049e12fcfd895b9d5ddbd 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
+@@ -93,7 +93,6 @@ public enum ServerboundBedrockPackets implements ServerboundPacketType {
+     EDITOR_NETWORK(MinecraftPacketIds.EditorNetworkPacket.getValue()),
+     REQUEST_NETWORK_SETTINGS(MinecraftPacketIds.RequestNetworkSettings.getValue()),
+     GAME_TEST_REQUEST(MinecraftPacketIds.GameTestRequestPacket.getValue()),
+-    REFRESH_ENTITLEMENTS(MinecraftPacketIds.RefreshEntitlementsPacket.getValue()),
+     TOGGLE_CRAFTER_SLOT_REQUEST(MinecraftPacketIds.PlayerToggleCrafterSlotRequestPacket.getValue()),
+     SET_PLAYER_INVENTORY_OPTIONS(MinecraftPacketIds.SetPlayerInventoryOptions.getValue()),
+     LOADING_SCREEN(MinecraftPacketIds.ServerboundLoadingScreenPacket.getValue()),
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+index 5e104da6c318ee39446ba80a961009a0e8a36908..57d3e7be0b752f98b7244eac026b4fe8ac747c3c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+@@ -51,6 +51,12 @@ public final class PlayPackets {
+             final SimulationType type = SimulationType.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
+             wrapper.user().get(GameSessionStorage.class).setSimulationType(type);
+         });
++        protocol.registerClientbound(ClientboundBedrockPackets.REFRESH_ENTITLEMENTS, null, wrapper -> {
++            wrapper.cancel();
++            if (wrapper.read(Types.REMAINING_BYTES).length == 0) {
++                wrapper.user().get(GameSessionStorage.class).invalidateEntitlements();
++            }
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.SERVER_STATS, null, wrapper -> {
+             wrapper.cancel();
+             final float serverTime = wrapper.read(BedrockTypes.FLOAT_LE);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 411cbf4244b864c05306441606bbf79791231429..8254d509fd890a472f8459877df31458faa7de8e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -74,6 +74,7 @@ public class GameSessionStorage extends StoredObject {
+     private boolean soundServerAuthoritative;
+ 
+     private volatile ServerStats serverStats;
++    private volatile long entitlementRevision;
+     private AdventureSettings adventureSettings;
+     private TextComponent deathMessage;
+     private String deathMessageSource;
+@@ -330,6 +331,14 @@ public class GameSessionStorage extends StoredObject {
+         this.soundServerAuthoritative = soundServerAuthoritative;
+     }
+ 
++    public long getEntitlementRevision() {
++        return this.entitlementRevision;
++    }
++
++    public void invalidateEntitlements() {
++        this.entitlementRevision++;
++    }
++
+     public ServerStats getServerStats() {
+         return this.serverStats;
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/RefreshEntitlementsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/RefreshEntitlementsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..03f484d20985bf0cca2258d192e063da9938a9dd
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/RefreshEntitlementsTest.java
+@@ -0,0 +1,66 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class RefreshEntitlementsTest {
++
++    @Test
++    void refreshIsAnEmptyClientboundMessage() throws Exception {
++        final var type = ClientboundBedrockPackets.getPacket(305);
++        assertNotNull(type);
++        assertNull(ServerboundBedrockPackets.getPacket(305));
++        final var protocol = mock(BedrockProtocol.class);
++        PlayPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(type), isNull(), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++        when(user.get(GameSessionStorage.class)).thenReturn(session);
++        final var bytes = Unpooled.buffer();
++        try {
++            bytes.writeByte(1);
++            final var malformed = new PacketWrapperImpl(type, bytes, user);
++            handler.getValue().handle(malformed);
++            assertTrue(malformed.isCancelled());
++            assertEquals(0, session.getEntitlementRevision());
++            for (int i = 1; i <= 2; i++) {
++                final var refresh = new PacketWrapperImpl(type, Unpooled.EMPTY_BUFFER, user);
++                handler.getValue().handle(refresh);
++                assertTrue(refresh.isCancelled());
++                assertEquals(i, session.getEntitlementRevision());
++            }
++        } finally {
++            bytes.release();
++        }
++    }
++
++}

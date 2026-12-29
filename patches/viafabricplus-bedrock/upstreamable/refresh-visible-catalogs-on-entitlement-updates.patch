@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:07:46 +0100
+Subject: [PATCH] fix(marketplace): refresh visible catalogs on entitlement
+ updates
+
+Bedrock 1.26.70.3 handles the empty packet 305 through the client service at 0x1479d8580. Reload the open wardrobe or owned packs only for the same account and session. Coalesce bursts over the wallet refresh interval and keep server requests out of purchase redemption.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockCharacterSlotsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockCharacterSlotsScreen.java
+index 5efba6a53c91dc568094b6a2efde913a3b4fa2c3..0ed3b3c445a1b73ea80338cc615b576b56507438 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockCharacterSlotsScreen.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockCharacterSlotsScreen.java
+@@ -141,12 +141,20 @@ public final class BedrockCharacterSlotsScreen extends VFPScreen {
+         this.view = View.WARDROBE;
+     }
+ 
++    private final BedrockEntitlementRefresh entitlements = new BedrockEntitlementRefresh();
+     private BedrockMinecoinWallet wallet;
+ 
+     @Override
+     public void tick() {
+         super.tick();
+         this.wallet.tick();
++        if (this.view == View.WARDROBE && this.wardrobe != null && !this.loading && !this.saving
++                && !this.itemsLoading && this.entitlements.poll()) {
++            this.loadedCategory = null;
++            this.items = null;
++            this.loadCategory();
++            this.updateControls();
++        }
+     }
+ 
+     @Override
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockEntitlementRefresh.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockEntitlementRefresh.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..91521de25fea667b25534ebeaf7c703bd18ff536
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockEntitlementRefresh.java
+@@ -0,0 +1,69 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.injection.access.core.IConnection;
++import java.util.concurrent.TimeUnit;
++import net.minecraft.client.Minecraft;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++
++/** Coalesce server invalidations while an account catalog is open. */
++final class BedrockEntitlementRefresh {
++    private final GameSessionStorage session;
++    private final BedrockAuthManager account;
++    private long revision;
++    private long lastRefresh;
++    private boolean refreshed;
++
++    BedrockEntitlementRefresh() {
++        this(currentSession(), ViaFabricPlusBedrock.impl().account().get());
++    }
++
++    BedrockEntitlementRefresh(final GameSessionStorage session, final BedrockAuthManager account) {
++        this.session = session;
++        this.account = account;
++        this.revision = session == null ? 0 : session.getEntitlementRevision();
++    }
++
++    private static GameSessionStorage currentSession() {
++        final var listener = Minecraft.getInstance().getConnection();
++        if (listener == null || !(listener.getConnection() instanceof IConnection connection)) return null;
++        final var user = connection.viaFabricPlus$getUserConnection();
++        return user == null ? null : user.get(GameSessionStorage.class);
++    }
++
++    boolean poll() {
++        return this.poll(currentSession(), ViaFabricPlusBedrock.impl().account().get(), System.nanoTime());
++    }
++
++    boolean poll(final GameSessionStorage current, final BedrockAuthManager selected, final long now) {
++        if (current == null || current != this.session || selected == null || selected != this.account) return false;
++        final long latest = current.getEntitlementRevision();
++        if (latest == this.revision || this.refreshed && now - this.lastRefresh < TimeUnit.SECONDS.toNanos(30)) return false;
++        this.revision = latest;
++        this.lastRefresh = now;
++        this.refreshed = true;
++        return true;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockOwnedSkinPacksScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockOwnedSkinPacksScreen.java
+index 57b132bdf72540c28a48873c5c22a38404c0864d..40f055b67fac65666248c4e75f9b3184519357c3 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockOwnedSkinPacksScreen.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockOwnedSkinPacksScreen.java
+@@ -63,12 +63,19 @@ public final class BedrockOwnedSkinPacksScreen extends VFPScreen {
+         this.dressingRoom = dressingRoom;
+     }
+ 
++    private final BedrockEntitlementRefresh entitlements = new BedrockEntitlementRefresh();
+     private BedrockMinecoinWallet wallet;
+ 
+     @Override
+     public void tick() {
+         super.tick();
+         this.wallet.tick();
++        if (!this.loading && !this.downloading && this.entitlements.poll()) {
++            // A server refresh must never enter the purchase redemption path in loadItems().
++            this.loading = true;
++            this.updateControls();
++            this.loadCatalog(++this.request, null);
++        }
+     }
+ 
+     @Override
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockEntitlementRefreshTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockEntitlementRefreshTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbe90db00e014c221cd7abbabee0b561c5aa43c2
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockEntitlementRefreshTest.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import java.util.concurrent.TimeUnit;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class BedrockEntitlementRefreshTest {
++    @Test
++    void refreshesOnlyTheOpenAccountAndCoalescesRepeatedRequests() {
++        final var account = mock(BedrockAuthManager.class);
++        final var session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++        session.invalidateEntitlements();
++        final var refresh = new BedrockEntitlementRefresh(session, account);
++        assertFalse(refresh.poll(session, account, 0));
++        session.invalidateEntitlements();
++        assertFalse(refresh.poll(null, account, 0));
++        assertFalse(refresh.poll(mock(GameSessionStorage.class), account, 0));
++        assertFalse(refresh.poll(session, mock(BedrockAuthManager.class), 0));
++        assertTrue(refresh.poll(session, account, 0));
++        session.invalidateEntitlements();
++        session.invalidateEntitlements();
++        assertFalse(refresh.poll(session, account, TimeUnit.SECONDS.toNanos(29)));
++        assertTrue(refresh.poll(session, account, TimeUnit.SECONDS.toNanos(30)));
++        assertFalse(refresh.poll(session, account, TimeUnit.SECONDS.toNanos(60)));
++    }
++}
