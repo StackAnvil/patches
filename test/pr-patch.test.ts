@@ -384,3 +384,25 @@ test("the Java baseline applies without replacing upstream's Maven version", asy
     await rm(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("a leading property applies when the branded version is the only context", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stackanvil-pr-insert-"));
+  const git = fixtureGit(directory);
+  try {
+    await initFixture(git);
+    const path = join(directory, "gradle.properties");
+    const upstream = "maven_version=1.0-SNAPSHOT\n";
+    const setup = upstream.replace("SNAPSHOT", "StackAnvil");
+    await writeFile(path, setup);
+    await git(["add", "gradle.properties"]);
+    await writeFile(path, "java_version=25\n" + setup);
+    const diff = await git(["diff", "--full-index"], false);
+    await writeFile(join(directory, ".git/pr.patch"), projectPrPatch(diff, "viabedrock").patch);
+    await writeFile(path, upstream);
+    await git(["add", "gradle.properties"]);
+    await git(["apply", "--index", ".git/pr.patch"]);
+    expect(await readFile(path, "utf8")).toBe("java_version=25\n" + upstream);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);

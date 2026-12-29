@@ -196,6 +196,11 @@ function withoutLocalVersionContext(section: string): string {
   const context = /^ maven_version=\S+-StackAnvil\n$/u;
   const lines = last.split(/(?<=\n)/u);
   if (!context.test(lines.at(-1) ?? "")) return section;
+  // Both ViaBedrock and ViaProxy setup replace -SNAPSHOT with -StackAnvil.
+  // Keep the upstream anchor when dropping it would leave Git no context.
+  if (!lines.slice(1, -1).some((line) => line.startsWith(" "))) {
+    return section.replace(/^index .*\n/mu, "").replace(/-StackAnvil\n$/u, "-SNAPSHOT\n");
+  }
   const header = /^@@ -(\d+),(\d+) \+(\d+),(\d+) @@/u;
   if (!header.test(last)) return section;
   lines.pop();
