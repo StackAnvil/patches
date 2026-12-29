@@ -38,24 +38,92 @@ public final class MapPixels {
         float sample(int x, int z, int step, Surfaces surfaces);
     }
 
-    /** Reused for one pixel at a time. Water votes retain the full 3 by 3 biome tint sums. */
+    public enum Vegetation {
+        GRASS(8, 5, 1F, 0x47D033, 0x6CB493, 0xBFB655, 0x80B497),
+        FOLIAGE(4, 8, 138F / 255, 0x1ABF00, 0x4BA875, 0xAEA42A, 0x60A17B);
+
+        private final int radius;
+        private final int count;
+        private final float base;
+        private final int wetWarm, wetCold, dryWarm, dryCold;
+
+        Vegetation(final int radius, final int count, final float base, final int wetWarm, final int wetCold,
+                   final int dryWarm, final int dryCold) {
+            this.radius = radius;
+            this.count = count;
+            this.base = base;
+            this.wetWarm = wetWarm;
+            this.wetCold = wetCold;
+            this.dryWarm = dryWarm;
+            this.dryCold = dryCold;
+        }
+
+        public int radius() {
+            return this.radius;
+        }
+
+        /** Grass uses the center and corners. Foliage uses the eight surrounding cells. */
+        public boolean samples(final int dx, final int dz) {
+            if (dx != 0 && Math.abs(dx) != this.radius || dz != 0 && Math.abs(dz) != this.radius) return false;
+            return this == GRASS ? Math.abs(dx) == Math.abs(dz) : dx != 0 || dz != 0;
+        }
+
+        /** Compute the biome tint before the map averages neighboring colors. */
+        public int color(final float temperature, final float downfall) {
+            final float warmth = Math.clamp(temperature, 0F, 1F);
+            final float humidity = warmth * Math.clamp(downfall, 0F, 1F);
+            // The native lookup truncates to a byte but interpolates on a 256-wide grid.
+            final float dry = (int) ((1F - humidity) * 255) / 256F;
+            final float cold = (int) ((1F - warmth) * 255) / 256F;
+            int color = 0;
+            for (int shift = 0; shift <= 16; shift += 8) {
+                final float wet = mix(this.wetWarm, this.wetCold, shift, cold);
+                final float arid = mix(this.dryWarm, this.dryCold, shift, cold);
+                color |= (int) (((1F - dry) * wet + dry * arid) * 255) << shift;
+            }
+            return color;
+        }
+
+        private static float mix(final int warm, final int cool, final int shift, final float cold) {
+            return (1F - cold) * ((warm >> shift & 255) / 255F) + cold * ((cool >> shift & 255) / 255F);
+        }
+
+        private int shade(final long sums, final int shade) {
+            final float scale = 1F / (this.count * 255);
+            int result = 0;
+            for (int i = 0; i < 3; i++) {
+                final int sum = (int) (sums >> (24 - i * 12) & 4095);
+                result |= (int) (sum * scale * this.base * (shade / 255F) * 255) << (i * 8);
+            }
+            return result;
+        }
+    }
+
+    /** Reused for one pixel at a time. Keep each biome tint sum in a separate 12-bit channel. */
     public static final class Surfaces {
         private static final long WATER = 1L << 36;
+        private static final long GRASS = 2L << 36;
+        private static final long FOLIAGE = 3L << 36;
+        private static final long KIND_MASK = 3L << 36;
         private final long[] colors = new long[256];
         private final IntToLongFunction sample = i -> this.colors[i];
         private int depth;
         private boolean incomplete;
+
+        private Surfaces() {
+        }
 
         /** Keep the elevation for shading the next row without uploading an unresolved color. */
         public void heightOnly() {
             this.incomplete = true;
         }
 
-        private Surfaces() {
-        }
-
         public void solid(final int index, final int color) {
             this.colors[index] = color & 0xFFFFFF;
+        }
+
+        public void vegetation(final int index, final Vegetation type, final int redSum, final int greenSum, final int blueSum) {
+            this.colors[index] = (type == Vegetation.GRASS ? GRASS : FOLIAGE) | (long) redSum << 24 | (long) greenSum << 12 | blueSum;
         }
 
         public void water(final int index, final int redSum, final int greenSum, final int blueSum, final int blocksBelow) {
@@ -65,8 +133,12 @@ public final class MapPixels {
 
         private int shade(final int count, final float slope, final int parity) {
             final long color = dominant(count, this.sample);
-            if ((color & WATER) == 0) {
-                return shadeColor((int) color, slope > 0.6F ? 255 : slope < -0.6F ? 180 : 220);
+            final long kind = color & KIND_MASK;
+            if (kind != WATER) {
+                final int shade = slope > 0.6F ? 255 : slope < -0.6F ? 180 : 220;
+                if (kind == GRASS) return Vegetation.GRASS.shade(color, shade);
+                if (kind == FOLIAGE) return Vegetation.FOLIAGE.shade(color, shade);
+                return shadeColor((int) color, shade);
             }
 
             // Bedrock truncates the average depth, then compares the checkerboard bias at float precision.

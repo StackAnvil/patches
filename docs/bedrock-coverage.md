@@ -19,7 +19,7 @@ The add-on offers two presets when you join a Bedrock server. Choose **Java feel
 
 In **Java feel**, right-click a grouped recipe to choose an ingredient or color. Large groups can span several buttons. If the server changes `recipesUnlock`, reopen your inventory to refresh the book. With the rule off, the book shows all available recipes. Turning it back on restores your earned recipes.
 
-To rename a map, Shift-right-click the cartography table's output slot. Unlocked Overworld maps can fill blank pixels from loaded terrain. Blocks with unknown colors or biome tints can leave gaps until the server supplies those pixels.
+To rename a map, Shift-right-click the cartography table's output slot. Unlocked Overworld maps can fill blank pixels from loaded terrain. Water shading uses depth and nearby biome colors. Grass and leaves use biome or species colors. Unknown blocks, missing biome data and swamp vegetation can leave gaps until the server supplies those pixels.
 
 For Java 26.4.1 through ViaProxy, set `presentation` in the proxy's `viabedrock.yml`. Restart ViaProxy, reconnect and accept the converted resource pack. The add-on can still handle features that it advertises.
 

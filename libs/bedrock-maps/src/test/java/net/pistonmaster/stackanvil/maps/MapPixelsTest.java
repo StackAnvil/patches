@@ -25,6 +25,21 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class MapPixelsTest {
     @Test
+    void preservesTheFractionalTaigaGrassTintUntilAfterShading() {
+        final int[] pixels = new int[128 * 128];
+        final var grass = MapPixels.Vegetation.GRASS;
+        final int color = grass.color(0.25F, 0.8F);
+        MapPixels.paintSurfaces(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, surfaces) -> {
+            if (x != 0 || z < -1 || z > 2) return Float.NaN;
+            surfaces.vegetation(0, grass, (color >> 16) * 5, (color >> 8 & 255) * 5, (color & 255) * 5);
+            return z == -1 ? 116 : z == 2 ? 119 : 121;
+        });
+        assertEquals(0xFF82B585, pixels[64 * 128 + 64]);
+        assertEquals(0xFF719C73, pixels[65 * 128 + 64]);
+        assertEquals(0xFF5C7F5E, pixels[66 * 128 + 64]);
+    }
+
+    @Test
     void shadesBlendedWaterAfterAveragingDepthAcrossThePixel() {
         final int[] pixels = new int[128 * 128];
         MapPixels.paintSurfaces(1, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, surfaces) -> {
