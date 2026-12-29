@@ -4,4 +4,4 @@ Compare flight, gliding and water movement at a collision boundary. Replay the s
 
 ## Local regression coverage
 
-`CollisionContactTest`, `FlightMovementTest`, `FluidCurrentTest`
+Run `FlightMovementTest` in ViaBedrock and `CollisionContactTest` and `FluidCurrentTest` in `libs/bedrock-movement`.

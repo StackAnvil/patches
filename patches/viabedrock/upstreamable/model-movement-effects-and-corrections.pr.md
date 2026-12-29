@@ -4,4 +4,4 @@ Apply an effect and a correction on adjacent frames. Check whether replay expire
 
 ## Local regression coverage
 
-`MovementCorrectionTimingTest`, `MovementEffectTest`, `MovementEffectTimelineTest`
+`MovementCorrectionTimingTest` (in `libs/bedrock-movement`), `MovementEffectTest`, `MovementEffectTimelineTest`

@@ -4,4 +4,4 @@ Compare lightmap samples in daylight, darkness and water. Vary one light input a
 
 ## Local regression coverage
 
-`BedrockLightmapMathTest`, `BedrockLightmapParametersTest`, `BedrockTerrainLightTest`
+`BedrockLightmapMathTest` (in `libs/bedrock-environment`), `BedrockLightmapParametersTest`, `BedrockTerrainLightTest`

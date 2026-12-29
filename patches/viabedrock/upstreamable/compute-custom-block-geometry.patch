@@ -5,12 +5,14 @@ Subject: [PATCH] feat(blocks): compute custom block geometry
 
 Resolve transforms, selection boxes and lighting without publishing resource packs.
 
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockFaceLighting.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockFaceLighting.java
+Use bedrock-blocks for geometry, deterministic offsets and material lighting. Keep NBT and shaded JSON decoding in the adapter.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/BlockLightingJson.java b/src/main/java/net/raphimc/viabedrock/api/model/BlockLightingJson.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..07cdd7a81073cdc900ebe66d672dbf9d63756334
+index 0000000000000000000000000000000000000000..b65ba0be1746d287329e3b10fae2bd736934dc20
 --- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockFaceLighting.java
-@@ -0,0 +1,193 @@
++++ b/src/main/java/net/raphimc/viabedrock/api/model/BlockLightingJson.java
+@@ -0,0 +1,43 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -30,222 +32,17 @@ index 0000000000000000000000000000000000000000..07cdd7a81073cdc900ebe66d672dbf9d
 + */
 +package net.raphimc.viabedrock.api.model;
 +
-+/** Native terrain neighborhood selection, independent of the client renderer and world storage. */
-+public final class CustomBlockFaceLighting {
-+
-+    private static final float CELL_BIAS = 0.01F;
-+
-+    private CustomBlockFaceLighting() {
-+    }
-+
-+    /** Apply authored emission only to block light. Emission does not create skylight. */
-+    public static int withBlockEmission(final int light, final int emission) {
-+        return (light & 0xFF0000) | Math.max(light & 0xFF, Math.clamp(emission, 0, 15) << 4);
-+    }
-+
-+    /**
-+     * Native classic terrain uses the per-vertex sampler of callback 0x146acea60 when the material has an AO
-+     * exponent and the first/third vertex diagonal squared is at most 3.515625. Other faces use {@link #faceLight}.
-+     */
-+    public static boolean perVertex(final CustomBlockLighting material, final float[][] positions) {
-+        final float x = positions[0][0] - positions[2][0];
-+        final float y = positions[0][1] - positions[2][1];
-+        final float z = positions[0][2] - positions[2][2];
-+        return material.ambientOcclusion() != 0F && x * x + y * y + z * z <= 3.515625F;
-+    }
-+
-+    /**
-+     * Sample each actual vertex like the native per-vertex callback. The cache cell is the floor of the
-+     * centroid biased 0.01 along the normal. Its 3x3x3 neighborhood records AO, light and two masks: cells
-+     * without light (opaque or unreachable) and cells skipped entirely. Each vertex then weights the cache
-+     * center and the reachable neighbors within radius 1.5 on the normal's side of the vertex by
-+     * 1 / (distance^2 + 0.001) and keeps the per-channel light maximum.
-+     */
-+    public static Vertex[] sampleVertices(final float[][] positions, final float[] normal, final Neighborhood neighborhood) {
-+        final int ox = (int) Math.floor(center(positions, normal, 0));
-+        final int oy = (int) Math.floor(center(positions, normal, 1));
-+        final int oz = (int) Math.floor(center(positions, normal, 2));
-+        final Cache cache = Cache.build(ox, oy, oz, neighborhood);
-+        final Vertex[] vertices = new Vertex[4];
-+        for (int i = 0; i < 4; i++) {
-+            vertices[i] = cache.vertex(ox, oy, oz, positions[i], normal);
-+        }
-+        return vertices;
-+    }
-+
-+    /**
-+     * Light a face that fails {@link #perVertex} like the fallback branch of native callback 0x146acea60.
-+     * The whole face gets one light: the per-channel maximum of the cache cell and the next cell along the
-+     * normal. The callback writes AO 1 to all four vertices of such a face.
-+     */
-+    public static int faceLight(final float[][] positions, final float[] normal, final Neighborhood neighborhood) {
-+        final float x = center(positions, normal, 0);
-+        final float y = center(positions, normal, 1);
-+        final float z = center(positions, normal, 2);
-+        final Sample cell = neighborhood.sample((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
-+        final Sample next = neighborhood.sample((int) Math.floor(normal[0] + x), (int) Math.floor(normal[1] + y), (int) Math.floor(normal[2] + z));
-+        return CustomBlockLighting.maximumLight(cell.light(), next.light(), 0, 0);
-+    }
-+
-+    /** Face centroid biased along the normal; its floor is the native cache cell. */
-+    private static float center(final float[][] positions, final float[] normal, final int axis) {
-+        return normal[axis] * CELL_BIAS + (positions[0][axis] + positions[1][axis] + positions[2][axis] + positions[3][axis]) * 0.25F;
-+    }
-+
-+    /** One sampled vertex: Java-packed light and the AO value before the material exponent. */
-+    public record Vertex(int light, float ambient) {
-+    }
-+
-+    private record Cache(int lightMask, int skipMask, int[] lights, float[] ambient) {
-+
-+        // Neighbor offsets from cache origin - 1 and the faces/edges each one is reached through.
-+        private static final int[][] OFFSETS = {
-+            {0, 1, 1}, {1, 1, 0}, {1, 0, 1}, {1, 2, 1}, {1, 1, 2}, {2, 1, 1}, {0, 1, 0}, {0, 0, 1}, {0, 2, 1},
-+            {0, 1, 2}, {1, 0, 0}, {1, 2, 0}, {1, 0, 2}, {1, 2, 2}, {2, 1, 0}, {2, 0, 1}, {2, 2, 1}, {2, 1, 2},
-+            {0, 0, 0}, {0, 2, 0}, {0, 0, 2}, {0, 2, 2}, {2, 0, 0}, {2, 2, 0}, {2, 0, 2}, {2, 2, 2}
-+        };
-+        private static final int[] DEPENDENCIES = {
-+            0x1, 0x1, 0x1, 0x1, 0x1, 0x1, 0x6, 0xA, 0x12, 0x22, 0xC, 0x14, 0x28, 0x30, 0x44, 0x48, 0x50, 0x60,
-+            0x980, 0x1280, 0x2500, 0x4600, 0x188, 0x290, 0x520, 0x640
-+        };
-+        private static final float NORMAL_BIAS = 0.45F;
-+        private static final float CENTER_WEIGHT = Float.intBitsToFloat(0x3FAA707E);
-+        private static final float RADIUS_SQUARED = 2.25F;
-+        private static final float WEIGHT_EPSILON = 0.001F;
-+
-+        /** Cache builder 0x146acfe0d: neighbors behind opaque cells on every path are skipped. */
-+        private static Cache build(final int ox, final int oy, final int oz, final Neighborhood neighborhood) {
-+            final int[] lights = new int[27];
-+            final float[] ambient = new float[27];
-+            final Sample center = neighborhood.sample(ox, oy, oz);
-+            ambient[0] = center.ambient();
-+            if (center.opaque()) {
-+                return new Cache(0xFFFFFFFF, 0xFFFFFFFE, lights, ambient);
-+            }
-+            lights[0] = center.light();
-+            int lightMask = 0;
-+            int skipMask = 0;
-+            for (int i = 0; i < OFFSETS.length; i++) {
-+                final int bit = 1 << (i + 1);
-+                if ((DEPENDENCIES[i] & ~lightMask) == 0) {
-+                    skipMask |= bit;
-+                    lightMask |= bit;
-+                    continue;
-+                }
-+                final Sample sample = neighborhood.sample(ox - 1 + OFFSETS[i][0], oy - 1 + OFFSETS[i][1], oz - 1 + OFFSETS[i][2]);
-+                ambient[i + 1] = sample.ambient();
-+                if (sample.opaque()) {
-+                    lightMask |= bit;
-+                } else {
-+                    lights[i + 1] = sample.light();
-+                }
-+            }
-+            return new Cache(lightMask, skipMask, lights, ambient);
-+        }
-+
-+        /** Vertex loop 0x146ad01a5..0x146ad0384, with its float operation order. */
-+        private Vertex vertex(final int ox, final int oy, final int oz, final float[] position, final float[] normal) {
-+            final float px = position[0];
-+            final float py = position[1];
-+            final float pz = position[2];
-+            final float nx = normal[0];
-+            final float ny = normal[1];
-+            final float nz = normal[2];
-+            final float bx = nx * NORMAL_BIAS;
-+            final float by = ny * NORMAL_BIAS;
-+            final float bz = nz * NORMAL_BIAS;
-+            int skip = this.skipMask;
-+            int light = 0;
-+            float total = 0F;
-+            float weights = 0F;
-+            if ((skip & 1) == 0 && 0F <= ((((oz + 0.5F) - pz) + bz) * nz + (((ox + 0.5F) - px) + bx) * nx) + (((oy + 0.5F) - py) + by) * ny) {
-+                if ((this.lightMask & 1) == 0) {
-+                    light = this.lights[0];
-+                }
-+                total = this.ambient[0] * CENTER_WEIGHT + 0F;
-+                weights = CENTER_WEIGHT;
-+            }
-+            for (int i = 0; i < OFFSETS.length; i++) {
-+                final int bit = 1 << (i + 1);
-+                if ((skip & bit) != 0) {
-+                    continue;
-+                }
-+                if ((DEPENDENCIES[i] & ~skip) != 0) {
-+                    final float dy = ((float) (OFFSETS[i][1] + oy - 1) + 0.5F) - py;
-+                    final float dz = ((float) (OFFSETS[i][2] + oz - 1) + 0.5F) - pz;
-+                    final float dx = ((float) (OFFSETS[i][0] + ox - 1) + 0.5F) - px;
-+                    final float distance = dz * dz + dx * dx + dy * dy;
-+                    if (distance <= RADIUS_SQUARED) {
-+                        if (0F <= ((dz + bz) * nz + (dx + bx) * nx) + (dy + by) * ny) {
-+                            if ((this.lightMask & bit) == 0) {
-+                                light = CustomBlockLighting.maximumLight(light, this.lights[i + 1], 0, 0);
-+                            }
-+                            final float weight = 1F / (distance + WEIGHT_EPSILON);
-+                            weights += weight;
-+                            total += weight * this.ambient[i + 1];
-+                        }
-+                        continue;
-+                    }
-+                }
-+                skip |= bit;
-+            }
-+            final float ambient = weights != 0F ? total / weights : 0F;
-+            return new Vertex(light, Math.min(Math.max(ambient, 0F), 1F));
-+        }
-+    }
-+
-+    @FunctionalInterface
-+    public interface Neighborhood {
-+        Sample sample(int x, int y, int z);
-+    }
-+
-+    /** Opaque cells give no light to per-vertex samples; ambient brightness is a separate native property. */
-+    public record Sample(int light, float ambient, boolean opaque) {
-+    }
-+
-+}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockLighting.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockLighting.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..fdfa6dc2ce5b7c64bdb75b64384b7c94c049449b
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockLighting.java
-@@ -0,0 +1,77 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
++import net.pistonmaster.stackanvil.blocks.CustomBlockLighting;
 +import com.viaversion.viaversion.libs.gson.JsonObject;
 +
-+/** Material lighting retained on each authored face, independently of texture and culling identity. */
-+public record CustomBlockLighting(float ambientOcclusion, boolean faceDimming) {
++public final class BlockLightingJson {
 +
-+    public static final String KEY = "viabedrock_lighting";
++    private BlockLightingJson() { }
 +
-+    public CustomBlockLighting {
-+        if (!Float.isFinite(ambientOcclusion) || ambientOcclusion < 0F || ambientOcclusion > 10F) {
-+            throw new IllegalArgumentException("Invalid material ambient occlusion exponent");
-+        }
-+    }
-+
-+    public JsonObject json() {
++    public static JsonObject json(final CustomBlockLighting lighting) {
 +        final JsonObject json = new JsonObject();
-+        json.addProperty("ambient_occlusion", this.ambientOcclusion);
-+        json.addProperty("face_dimming", this.faceDimming);
++        json.addProperty("ambient_occlusion", lighting.ambientOcclusion());
++        json.addProperty("face_dimming", lighting.faceDimming());
 +        return json;
 +    }
 +
@@ -258,41 +55,13 @@ index 0000000000000000000000000000000000000000..fdfa6dc2ce5b7c64bdb75b64384b7c94
 +        return new CustomBlockLighting(json.get("ambient_occlusion").getAsFloat(), json.get("face_dimming").getAsBoolean());
 +    }
 +
-+    /** Combine native corner samples in Java's packed smooth-light representation without averaging or zero replacement. */
-+    public static int maximumLight(final int first, final int second, final int third, final int fourth) {
-+        final int block = Math.max(Math.max(first & 0xFF, second & 0xFF), Math.max(third & 0xFF, fourth & 0xFF));
-+        final int sky = Math.max(Math.max((first >>> 16) & 0xFF, (second >>> 16) & 0xFF), Math.max((third >>> 16) & 0xFF, (fourth >>> 16) & 0xFF));
-+        return block | (sky << 16);
-+    }
-+
-+    /**
-+     * Native emitter 0x1468c33f3 multiplies the dimming factor by powf(AO, exponent) and clamps the product.
-+     * Dimming stays outside the exponent; a disabled material uses factor 1.
-+     */
-+    public float shade(final float ambient, final float directional) {
-+        final float factor = (this.faceDimming ? directional : 1F) * (float) Math.pow(ambient, this.ambientOcclusion);
-+        return Math.clamp(factor, 0F, 1F);
-+    }
-+
-+    /**
-+     * Native dimming stage weights each normal component by the coefficient for its sign and returns the
-+     * length of the weighted vector. Axis-aligned normals give the cardinal coefficient unchanged.
-+     */
-+    public static float directional(final float nx, final float ny, final float nz, final float west, final float east,
-+                                    final float down, final float up, final float north, final float south) {
-+        final float x = nx * (nx < 0F ? west : east);
-+        final float y = ny * (ny < 0F ? down : up);
-+        final float z = nz * (nz < 0F ? north : south);
-+        return (float) Math.sqrt(x * x + y * y + z * z);
-+    }
-+
 +}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffset.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffset.java
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffsets.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffsets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4369898053f5dfd5631d3edb7e36ebfab3429fba
+index 0000000000000000000000000000000000000000..c256708cfb96c4d17f0402fe86fc6f0777364973
 --- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffset.java
-@@ -0,0 +1,109 @@
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffsets.java
+@@ -0,0 +1,49 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -312,29 +81,24 @@ index 0000000000000000000000000000000000000000..4369898053f5dfd5631d3edb7e36ebfa
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.blocks.CustomBlockOffset;
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.NumberTag;
 +
-+/** Native position-seeded block offsets. Ranges are stored in block units. */
-+public record CustomBlockOffset(Axis x, Axis y, Axis z) {
++import net.pistonmaster.stackanvil.blocks.CustomBlockOffset.Axis;
 +
-+    public static final Axis ZERO = new Axis(0, 0, 0);
-+    public static final CustomBlockOffset NONE = new CustomBlockOffset(ZERO, ZERO, ZERO);
++public final class CustomBlockOffsets {
 +
-+    public CustomBlockOffset {
-+        if (x == null || y == null || z == null) {
-+            throw new IllegalArgumentException("Missing custom block offset axis");
-+        }
-+    }
++    private CustomBlockOffsets() { }
 +
 +    public static CustomBlockOffset fromComponent(final CompoundTag component) {
-+        return component == null ? NONE : new CustomBlockOffset(axis(component, "x"), axis(component, "y"), axis(component, "z"));
++        return component == null ? CustomBlockOffset.NONE : new CustomBlockOffset(axis(component, "x"), axis(component, "y"), axis(component, "z"));
 +    }
 +
 +    private static Axis axis(final CompoundTag component, final String name) {
 +        final CompoundTag axis = component.getCompoundTag(name);
 +        if (axis == null) {
-+            return ZERO;
++            return CustomBlockOffset.ZERO;
 +        }
 +        final CompoundTag range = axis.getCompoundTag("range");
 +        final float min = range != null && range.get("min") instanceof NumberTag value ? value.asFloat() * 0.0625F : 0;
@@ -346,211 +110,13 @@ index 0000000000000000000000000000000000000000..4369898053f5dfd5631d3edb7e36ebfa
 +        return new Axis(min, max, steps);
 +    }
 +
-+    /** The native seed uses signed X/Z coordinates; height does not enter it. */
-+    public Offset at(final int blockX, final int blockY, final int blockZ) {
-+        final long raw = (long) blockZ * 0x6EBFFF5L ^ (long) blockX * 0x2FC20FL;
-+        final long seed = (long) (int) (raw * (raw * 0x285B825L + 11) >>> 16) ^ 0x6A09E667F3BCC909L;
-+        long a = mix(seed);
-+        long b = mix(seed + 0x9E3779B97F4A7C15L);
-+        if ((a | b) == 0) {
-+            a = 0x9E3779B97F4A7C15L;
-+            b = 0x6A09E667F3BCC909L;
-+        }
-+        final float offsetX = this.x.sample(unit(a, b));
-+        long difference = b ^ a;
-+        a = Long.rotateLeft(a, 49) ^ difference ^ difference << 21;
-+        b = Long.rotateLeft(difference, 28);
-+        final float offsetY = this.y.sample(unit(a, b));
-+        difference = b ^ a;
-+        a = Long.rotateLeft(a, 49) ^ difference ^ difference << 21;
-+        b = Long.rotateLeft(difference, 28);
-+        return new Offset(offsetX, offsetY, this.z.sample(unit(a, b)));
-+    }
-+
-+    private static long mix(long value) {
-+        value = (value ^ value >>> 30) * 0xBF58476D1CE4E5B9L;
-+        value = (value ^ value >>> 27) * 0x94D049BB133111EBL;
-+        return value ^ value >>> 31;
-+    }
-+
-+    private static float unit(final long a, final long b) {
-+        return (Long.rotateLeft(a + b, 17) + a >>> 40) * 0x1.0P-24F;
-+    }
-+
-+    public record Axis(float min, float max, long steps) {
-+        public Axis {
-+            if (!Float.isFinite(min) || !Float.isFinite(max) || steps < 0 || steps > 0xFFFFFFFFL) {
-+                throw new IllegalArgumentException("Invalid custom block offset range");
-+            }
-+        }
-+
-+        private float sample(final float unit) {
-+            if (this.min >= this.max) {
-+                return this.min;
-+            }
-+            if (this.steps == 1) {
-+                return (this.min + this.max) * 0.5F;
-+            }
-+            if (this.steps == 0) {
-+                return this.min + (this.max - this.min) * unit;
-+            }
-+            return this.min + (float) Math.floor(unit * (float) this.steps) * ((this.max - this.min) / (float) (this.steps - 1));
-+        }
-+    }
-+
-+    public record Offset(float x, float y, float z) {
-+    }
-+
-+}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockVisual.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockVisual.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..27f8c942e2f946add8817287b7e259592aee849b
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockVisual.java
-@@ -0,0 +1,40 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import java.util.List;
-+import java.util.Map;
-+import java.util.Objects;
-+
-+/** Immutable render and shape information for one reserved Java block state. */
-+public record CustomBlockVisual(String bedrockState, int javaState, String terrainTexture, String modelJson, String renderMethod,
-+                                List<Box> collisionBoxes, List<Box> selectionBoxes, boolean occluding, int lightEmission, int lightDampening, Map<String, String> textures, Map<String, String> textureRenderMethods, CustomBlockOffset randomOffset) {
-+
-+    public CustomBlockVisual {
-+        Objects.requireNonNull(randomOffset, "randomOffset");
-+        collisionBoxes = List.copyOf(collisionBoxes);
-+        selectionBoxes = List.copyOf(selectionBoxes);
-+        textures = Map.copyOf(textures);
-+        textureRenderMethods = Map.copyOf(textureRenderMethods);
-+    }
-+
-+    /** Block-local bounds in Java block units, after the Bedrock component transformation. */
-+    public record Box(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
-+    }
-+
-+}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockGeometry.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockGeometry.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..4e9c0dad704e17de5842a3ae81d26b2fd60a8c7b
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockGeometry.java
-@@ -0,0 +1,91 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import java.util.ArrayList;
-+import java.util.List;
-+import java.util.Objects;
-+
-+/** Native physical bounds and offsets, independent of a Java block carrier or resource pack. */
-+public record NativeBlockGeometry(List<CustomBlockVisual.Box> collisionBoxes, CustomBlockOffset randomOffset) {
-+
-+    public static final int MAX_BOXES = 512;
-+    public static final NativeBlockGeometry EMPTY = new NativeBlockGeometry(List.of(), CustomBlockOffset.NONE);
-+    private static final CustomBlockVisual.Box ZERO = new CustomBlockVisual.Box(0, 0, 0, 0, 0, 0);
-+
-+    public NativeBlockGeometry {
-+        Objects.requireNonNull(randomOffset, "randomOffset");
-+        if (collisionBoxes == null || collisionBoxes.size() > MAX_BOXES) {
-+            throw new IllegalArgumentException("Too many native block boxes");
-+        }
-+        final List<CustomBlockVisual.Box> normalized = new ArrayList<>(collisionBoxes.size());
-+        for (final CustomBlockVisual.Box box : collisionBoxes) {
-+            if (box == null || !Float.isFinite((float) box.minX()) || !Float.isFinite((float) box.minY())
-+                    || !Float.isFinite((float) box.minZ()) || !Float.isFinite((float) box.maxX())
-+                    || !Float.isFinite((float) box.maxY()) || !Float.isFinite((float) box.maxZ())
-+                    || box.minX() > box.maxX() || box.minY() > box.maxY() || box.minZ() > box.maxZ()) {
-+                throw new IllegalArgumentException("Invalid native block box");
-+            }
-+            normalized.add(new CustomBlockVisual.Box((float) box.minX(), (float) box.minY(), (float) box.minZ(),
-+                    (float) box.maxX(), (float) box.maxY(), (float) box.maxZ()));
-+        }
-+        collisionBoxes = List.copyOf(normalized);
-+    }
-+
-+    /** Native primary bounds retain collapsed planes; disabled collision returns the untranslated zero box. */
-+    public CustomBlockVisual.Box primaryBoundsAt(final int x, final int y, final int z) {
-+        return primaryBoundsAt(this.collisionBoxes, this.randomOffset, x, y, z);
-+    }
-+
-+    public List<CustomBlockVisual.Box> cameraBoxesAt(final int x, final int y, final int z) {
-+        return cameraBoxesAt(this.collisionBoxes, this.randomOffset, x, y, z);
-+    }
-+
-+    public static List<CustomBlockVisual.Box> cameraBoxesAt(final List<CustomBlockVisual.Box> boxes, final CustomBlockOffset randomOffset,
-+                                                           final int x, final int y, final int z) {
-+        final CustomBlockVisual.Box box = primaryBoundsAt(boxes, randomOffset, x, y, z);
-+        return box.minX() < box.maxX() && box.minY() < box.maxY() && box.minZ() < box.maxZ() ? List.of(box) : List.of();
-+    }
-+
-+    private static CustomBlockVisual.Box primaryBoundsAt(final List<CustomBlockVisual.Box> boxes, final CustomBlockOffset randomOffset,
-+                                                         final int x, final int y, final int z) {
-+        if (boxes.isEmpty()) {
-+            return ZERO;
-+        }
-+        float minX = Float.MAX_VALUE;
-+        float minY = Float.MAX_VALUE;
-+        float minZ = Float.MAX_VALUE;
-+        float maxX = -Float.MAX_VALUE;
-+        float maxY = -Float.MAX_VALUE;
-+        float maxZ = -Float.MAX_VALUE;
-+        for (final CustomBlockVisual.Box box : boxes) {
-+            minX = Math.min(minX, (float) box.minX());
-+            minY = Math.min(minY, (float) box.minY());
-+            minZ = Math.min(minZ, (float) box.minZ());
-+            maxX = Math.max(maxX, (float) box.maxX());
-+            maxY = Math.max(maxY, (float) box.maxY());
-+            maxZ = Math.max(maxZ, (float) box.maxZ());
-+        }
-+        final CustomBlockOffset.Offset offset = randomOffset.at(x, y, z);
-+        final float dx = x + offset.x();
-+        final float dy = y + offset.y();
-+        final float dz = z + offset.z();
-+        return new CustomBlockVisual.Box(minX + dx, minY + dy, minZ + dz, maxX + dx, maxY + dy, maxZ + dz);
-+    }
-+
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometry.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometry.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a0b689658c4e18708e0c723700c7cf1f42de249b
+index 0000000000000000000000000000000000000000..9ec722ed9b5ce99709b57113609d52128ff5071d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometry.java
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,312 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -570,6 +136,9 @@ index 0000000000000000000000000000000000000000..a0b689658c4e18708e0c723700c7cf1f
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.blocks.CustomBlockOffset;
++import net.pistonmaster.stackanvil.blocks.CustomBlockVisual;
++import net.pistonmaster.stackanvil.blocks.NativeBlockGeometry;
 +import java.util.List;
 +
 +/** Primary bounds from the pinned native class providers, independent of Java block shapes. */
@@ -862,10 +431,10 @@ index 0000000000000000000000000000000000000000..a0b689658c4e18708e0c723700c7cf1f
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeSlabGeometry.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeSlabGeometry.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b42b57728c116bfe53b3802e1ef80e2e0bfc0a1c
+index 0000000000000000000000000000000000000000..59515ce980199dc2df92dcefaddccfdf11b997a7
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeSlabGeometry.java
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,97 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -885,6 +454,9 @@ index 0000000000000000000000000000000000000000..b42b57728c116bfe53b3802e1ef80e2e
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.blocks.CustomBlockOffset;
++import net.pistonmaster.stackanvil.blocks.CustomBlockVisual;
++import net.pistonmaster.stackanvil.blocks.NativeBlockGeometry;
 +import java.util.List;
 +
 +/** Primary bounds for native hardcoded slabs and derived classes, independent of Java block shapes. */
@@ -962,7 +534,7 @@ index 0000000000000000000000000000000000000000..b42b57728c116bfe53b3802e1ef80e2e
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockCollision.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockCollision.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef64f7c065c4008297d1c12de591e4095dbf86ec
+index 0000000000000000000000000000000000000000..ce3450e345d8555b2b2b6b83f65be4f0064c29b2
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockCollision.java
 @@ -0,0 +1,94 @@
@@ -991,7 +563,7 @@ index 0000000000000000000000000000000000000000..ef64f7c065c4008297d1c12de591e409
 +import com.viaversion.nbt.tag.ListTag;
 +import com.viaversion.nbt.tag.StringTag;
 +import com.viaversion.nbt.tag.Tag;
-+import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++import net.pistonmaster.stackanvil.blocks.CustomBlockVisual;
 +
 +import java.util.ArrayList;
 +import java.util.List;
@@ -1062,7 +634,7 @@ index 0000000000000000000000000000000000000000..ef64f7c065c4008297d1c12de591e409
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockSelection.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockSelection.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8d3e21deee668b1289b6a27ec2c88b0c532232a8
+index 0000000000000000000000000000000000000000..60ef5f6e79fd864c59b6babbccc5e05364b5026c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockSelection.java
 @@ -0,0 +1,66 @@
@@ -1089,7 +661,7 @@ index 0000000000000000000000000000000000000000..8d3e21deee668b1289b6a27ec2c88b0c
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.FloatTag;
 +import com.viaversion.nbt.tag.ListTag;
-+import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++import net.pistonmaster.stackanvil.blocks.CustomBlockVisual;
 +
 +/**
 + * Native selection components use a reflected, clamped origin/size box rather than collision endpoints.
@@ -1134,7 +706,7 @@ index 0000000000000000000000000000000000000000..8d3e21deee668b1289b6a27ec2c88b0c
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockTransform.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockTransform.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e31f08817612a312f6bb14336e5e7f9110d0d415
+index 0000000000000000000000000000000000000000..07b1d7731ee249b58d08c38cf2da97437c98f87d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockTransform.java
 @@ -0,0 +1,201 @@
@@ -1160,7 +732,7 @@ index 0000000000000000000000000000000000000000..e31f08817612a312f6bb14336e5e7f91
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.FloatTag;
 +import com.viaversion.nbt.tag.IntTag;
-+import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++import net.pistonmaster.stackanvil.blocks.CustomBlockVisual;
 +
 +/**
 + * Physical block transforms selected by the protocol-2225 component decoder.
@@ -1341,10 +913,10 @@ index 0000000000000000000000000000000000000000..e31f08817612a312f6bb14336e5e7f91
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CustomBlockLightingTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CustomBlockLightingTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3bf540115597541fdfa25024673f1a4c7e6ae9e8
+index 0000000000000000000000000000000000000000..a550516cec10a61f57797fc58ffa81f72b018e2a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CustomBlockLightingTest.java
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,185 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1364,6 +936,8 @@ index 0000000000000000000000000000000000000000..3bf540115597541fdfa25024673f1a4c
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.blocks.CustomBlockFaceLighting;
++import net.pistonmaster.stackanvil.blocks.CustomBlockLighting;
 +import com.viaversion.viaversion.libs.gson.JsonParser;
 +import org.junit.jupiter.api.Test;
 +import org.junit.jupiter.api.Assumptions;
@@ -1523,66 +1097,17 @@ index 0000000000000000000000000000000000000000..3bf540115597541fdfa25024673f1a4c
 +                }
 +                assertEquals(1F, colors.get(corner * 4 + 3).getAsFloat());
 +            }
-+            assertEquals(lighting, CustomBlockLighting.fromJson(lighting.json()));
++            assertEquals(lighting, BlockLightingJson.fromJson(BlockLightingJson.json(lighting)));
 +        }
-+    }
-+
-+}
-diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockGeometryTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockGeometryTest.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..277105ab6db98d11d322a821f75d2377a27db893
---- /dev/null
-+++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockGeometryTest.java
-@@ -0,0 +1,43 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import org.junit.jupiter.api.Test;
-+import java.util.List;
-+import static org.junit.jupiter.api.Assertions.*;
-+
-+class NativeBlockGeometryTest {
-+
-+    @Test
-+    void envelopesPlanesBeforeWorldFloatRoundingAndRetainsTheCollapsedPrimary() {
-+        final var geometry = new NativeBlockGeometry(List.of(new CustomBlockVisual.Box(0, 0, 0, 0, 1, 1),
-+                new CustomBlockVisual.Box(1, 0, 0, 1, 1, 1)), CustomBlockOffset.NONE);
-+        assertEquals(new CustomBlockVisual.Box(0, 64, 0, 1, 65, 1), geometry.primaryBoundsAt(0, 64, 0));
-+        assertEquals(new CustomBlockVisual.Box(16777216, 64, 16777216, 16777216, 65, 16777216),
-+                geometry.primaryBoundsAt(16777216, 64, 16777216));
-+        assertTrue(geometry.cameraBoxesAt(16777216, 64, 16777216).isEmpty());
-+    }
-+
-+    @Test
-+    void disabledCollisionDoesNotTranslateTheZeroBoundsOrApplyOffsets() {
-+        final var offset = new CustomBlockOffset(new CustomBlockOffset.Axis(1, 1, 0), CustomBlockOffset.ZERO, CustomBlockOffset.ZERO);
-+        assertEquals(new CustomBlockVisual.Box(0, 0, 0, 0, 0, 0),
-+                new NativeBlockGeometry(List.of(), offset).primaryBoundsAt(-17, -64, 93));
 +    }
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometryTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ab87a47c62e2a98051140f978f04ee4c56096738
+index 0000000000000000000000000000000000000000..4993e78dbe74e8b696f83e01a2cb44a609f0edec
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometryTest.java
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,59 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1602,6 +1127,7 @@ index 0000000000000000000000000000000000000000..ab87a47c62e2a98051140f978f04ee4c
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.blocks.CustomBlockVisual;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.Map;
@@ -1643,10 +1169,10 @@ index 0000000000000000000000000000000000000000..ab87a47c62e2a98051140f978f04ee4c
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeSlabGeometryTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeSlabGeometryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ddb7781e012e485fdfb46417963cc5a54e8c0364
+index 0000000000000000000000000000000000000000..5feb83da110477a0ab99876a89a1e577a36fe0b4
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeSlabGeometryTest.java
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,61 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1666,6 +1192,7 @@ index 0000000000000000000000000000000000000000..ddb7781e012e485fdfb46417963cc5a5
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.blocks.CustomBlockVisual;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.Map;
