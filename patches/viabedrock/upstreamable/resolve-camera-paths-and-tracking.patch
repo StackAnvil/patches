@@ -5,6 +5,15 @@ Subject: [PATCH] feat(camera): resolve camera paths and tracking
 
 Resolve presets, follow targets and spline positions before applying camera packets.
 
+Bedrock 1.26.70.3 on protocol 2259 returned to the original free view
+after four-second linear camera paths. A controlled local scene used
+opposing walls with distinct markers. A named path, a replacement under
+the same name and an inline path all showed the opposite wall during
+playback and the original wall after expiry.
+
+Keep sampled path poses separate from the underlying preset and tracker.
+Retire only the override when playback ends, without an endpoint snap.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraFollowRuntime.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraFollowRuntime.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..18064c528d38669574f061b0cc51db66b71bc972
@@ -733,10 +742,10 @@ index 0000000000000000000000000000000000000000..44dd89aaa382995218a5dc8ea688651e
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntime.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntime.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c6747b2ef401fd0c98ccafe9a38f2e7b240eeeee
+index 0000000000000000000000000000000000000000..ad447d07fa1d994c561e80b2971f7c0bb7cc9a4e
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraTrackingRuntime.java
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,191 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -804,7 +813,12 @@ index 0000000000000000000000000000000000000000..c6747b2ef401fd0c98ccafe9a38f2e7b
 +            this.pendingSpline = null;
 +            return;
 +        }
-+        replacements.forEach((instance, playback) -> instance.spline = playback);
++        replacements.forEach((instance, playback) -> {
++            instance.spline = playback;
++            if (playback == null) {
++                instance.splineFrame = null;
++            }
++        });
 +        this.appliedSpline = this.pendingSpline.sequence();
 +        this.pendingSpline = null;
 +    }
@@ -829,10 +843,6 @@ index 0000000000000000000000000000000000000000..c6747b2ef401fd0c98ccafe9a38f2e7b
 +        for (final var preset : next.presets()) {
 +            final Instance instance = this.instances.computeIfAbsent(preset.id(), id -> new Instance(preset));
 +            if (!instance.preset.equals(preset)) {
-+                if (instance.preset.positionSequence() != preset.positionSequence()
-+                        || !instance.preset.position().equals(preset.position())) {
-+                    instance.position = preset.position();
-+                }
 +                if (instance.tracker == null && (instance.preset.rotationSequence() != preset.rotationSequence()
 +                        || instance.preset.pitch() != preset.pitch() || instance.preset.yaw() != preset.yaw())) {
 +                    instance.orientation = orientation(preset);
@@ -865,15 +875,13 @@ index 0000000000000000000000000000000000000000..c6747b2ef401fd0c98ccafe9a38f2e7b
 +        final var sample = actor != null && actor.lifetime.equals(this.lifetime) ? actor.sample : null;
 +        for (final Instance instance : this.instances.values()) {
 +            if (instance.tracker != null) {
-+                instance.orientation = instance.tracker.advance(delta, instance.position, sample, this.state.target().offset());
++                instance.orientation = instance.tracker.advance(delta, instance.position(), sample, this.state.target().offset());
 +            }
 +            if (instance.spline != null) {
-+                final var frame = instance.spline.advance(delta);
-+                if (frame == null) {
++                // A path temporarily overrides the free camera. Keep the underlying preset and tracker intact.
++                instance.splineFrame = instance.spline.advance(delta);
++                if (instance.splineFrame == null) {
 +                    instance.spline = null;
-+                } else {
-+                    instance.position = frame.position();
-+                    instance.orientation = frame.orientation();
 +                }
 +            }
 +        }
@@ -884,7 +892,7 @@ index 0000000000000000000000000000000000000000..c6747b2ef401fd0c98ccafe9a38f2e7b
 +            return null;
 +        }
 +        final Instance instance = this.instances.get(this.state.activePreset());
-+        return instance == null ? null : new CameraPose(instance.position, instance.orientation, fov, renderingMode);
++        return instance == null ? null : new CameraPose(instance.position(), instance.orientation(), fov, renderingMode);
 +    }
 +
 +    public void clear() {
@@ -909,15 +917,22 @@ index 0000000000000000000000000000000000000000..c6747b2ef401fd0c98ccafe9a38f2e7b
 +
 +    private static final class Instance {
 +        private CameraTrackingState.Preset preset;
-+        private Vector position;
 +        private Quaternion orientation;
 +        private CameraTargetTracker tracker;
 +        private CameraSplinePlayback spline;
++        private CameraSplinePlayback.Sample splineFrame;
 +
 +        private Instance(final CameraTrackingState.Preset preset) {
 +            this.preset = preset;
-+            this.position = preset.position();
-+            this.orientation = orientation(preset);
++            this.orientation = CameraTrackingRuntime.orientation(preset);
++        }
++
++        private Vector position() {
++            return this.splineFrame == null ? this.preset.position() : this.splineFrame.position();
++        }
++
++        private Quaternion orientation() {
++            return this.splineFrame == null ? this.orientation : this.splineFrame.orientation();
 +        }
 +    }
 +
@@ -1905,7 +1920,7 @@ index 0000000000000000000000000000000000000000..cc2cfef26fe4b748681b87bb4735c5e4
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraSplinePlaybackTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraSplinePlaybackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a8b4a4893d0bf6ef3e40b39a015e89e0c0085060
+index 0000000000000000000000000000000000000000..d2716ec3d2bb65153d1e85d754108f1169928715
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraSplinePlaybackTest.java
 @@ -0,0 +1,190 @@
@@ -1983,9 +1998,9 @@ index 0000000000000000000000000000000000000000..a8b4a4893d0bf6ef3e40b39a015e89e0
 +        runtime.accept(new CameraTrackingState(2, 2, 2, 1, 0, null, presets));
 +        assertEquals(2.5F, runtime.active(2, 70, 4).position().x(), .00001F);
 +        runtime.advance(.6F, id -> null);
-+        assertEquals(2.5F, runtime.active(2, 70, 4).position().x(), .00001F);
++        assertEquals(90, runtime.active(2, 70, 4).position().x(), .00001F);
 +        runtime.accept(new CameraTrackingState(3, 2, 3, 0, 0, null, presets));
-+        assertEquals(2.5F, runtime.active(3, 70, 4).position().x(), .00001F);
++        assertEquals(90, runtime.active(3, 70, 4).position().x(), .00001F);
 +        runtime.accept(new CameraSplineState(2, 2, 0, false, program()));
 +        runtime.advance(0, id -> null);
 +        assertEquals(0, runtime.active(3, 70, 4).position().x());
