@@ -1,7 +1,7 @@
 ## Suggested verification
 
-Compare a static persona layer with an animated layer. Check the atlas frame at the loop boundary.
+Load an animated character and check that each skin animation retains the image, type, frame count and expression from the assembled model.
 
 ## Local regression coverage
 
-`BedrockPersonaAnimationAtlasTest`, `BedrockPersonaModelTest`
+Run the Persona library tests and the add-on’s character profile tests.
