@@ -24,8 +24,16 @@ between a publisher update for -3152,13626 and the teleport to
 that chunk and sent the other 196 to Java while the world stayed empty.
 Native Bedrock players spawn into a visible world on the same server.
 
+Bedrock 1.26.70.3 receives the publisher position and unsigned block
+radius together in packet 121 (0x1479f4150). Apply the new radius
+before moving the center, without pruning the old view in between.
+Otherwise shrinking during a move can forget a retained destination
+chunk that the server has no reason to resend. Read the server-built
+chunk coordinates before changing view state so a truncated list
+cannot partially apply the update.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index e4a1b0e251629fb36fc50857215187da87f9a528..db325f51996043c5f92da6f86409dc8dc97054c2 100644
+index e4a1b0e251629fb36fc50857215187da87f9a528..5fbeafe19483a8da19fbcae231fcf588cde62886 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 @@ -34,6 +34,7 @@ import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
@@ -58,8 +66,43 @@ index e4a1b0e251629fb36fc50857215187da87f9a528..db325f51996043c5f92da6f86409dc8d
              final int sectionCount = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // sub chunk count
              final boolean requestSubChunks = wrapper.read(Types.BOOLEAN); // has client request limit
  
+@@ -550,23 +559,25 @@ public final class WorldPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.NETWORK_CHUNK_PUBLISHER_UPDATE, ClientboundPackets26_4.SET_CHUNK_CACHE_RADIUS, wrapper -> {
+             final BlockPosition position = wrapper.read(BedrockTypes.BLOCK_POSITION); // center position
+-            final int radius = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT) >> 4; // radius
++            final int radius = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT) >>> 4; // radius
++            final int count = wrapper.read(BedrockTypes.INT_LE); // server built chunks count
++            if (count < 0) {
++                throw new IllegalArgumentException("Negative server-built chunk count: " + count);
++            }
++            for (int i = 0; i < count; i++) {
++                wrapper.read(BedrockTypes.VAR_INT); // chunk x
++                wrapper.read(BedrockTypes.VAR_INT); // chunk z
++            }
++
+             wrapper.write(Types.VAR_INT, radius); // radius
+ 
+             final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
+-            chunkTracker.setRadius(radius);
+-            chunkTracker.setCenter(position.x() >> 4, position.z() >> 4);
++            chunkTracker.setPublisher(position.x() >> 4, position.z() >> 4, radius);
+ 
+             final PacketWrapper updateViewPosition = wrapper.create(ClientboundPackets26_4.SET_CHUNK_CACHE_CENTER);
+             updateViewPosition.write(Types.VAR_INT, position.x() >> 4); // chunk x
+             updateViewPosition.write(Types.VAR_INT, position.z() >> 4); // chunk z
+             updateViewPosition.send(BedrockProtocol.class);
+-
+-            final int count = wrapper.read(BedrockTypes.INT_LE); // server built chunks count
+-            for (int i = 0; i < count; i++) {
+-                wrapper.read(BedrockTypes.VAR_INT); // chunk x
+-                wrapper.read(BedrockTypes.VAR_INT); // chunk z
+-            }
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.CHUNK_RADIUS_UPDATED, ClientboundPackets26_4.SET_CHUNK_CACHE_RADIUS, new PacketHandlers() {
+             @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index 22bc740d7b7edd9aa784e63d8cf365a20300078b..2e57af7a363a4d350b8355d7185ba95566e7385d 100644
+index 22bc740d7b7edd9aa784e63d8cf365a20300078b..b24eccd545271133066db8b9b3ef419531d1ba4b 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 @@ -57,6 +57,7 @@ import net.raphimc.viabedrock.api.model.ChunkColumnState;
@@ -86,7 +129,20 @@ index 22bc740d7b7edd9aa784e63d8cf365a20300078b..2e57af7a363a4d350b8355d7185ba955
  
      private final ChunkMappingDiagnostics mappingDiagnostics = new ChunkMappingDiagnostics(ViaBedrock.getPlatform().getLogger());
  
-@@ -162,6 +165,14 @@ public class ChunkTracker extends StoredObject {
+@@ -152,6 +155,12 @@ public class ChunkTracker extends StoredObject {
+         this.radius = oldChunkTracker != null ? oldChunkTracker.radius : user.get(ClientSettingsStorage.class).viewDistance();
+     }
+ 
++    public void setPublisher(final int x, final int z, final int radius) {
++        // Evict only after both parts of the new view are known.
++        this.radius = radius;
++        this.setCenter(x, z);
++    }
++
+     public void setCenter(final int x, final int z) {
+         if (this.centerX != x || this.centerZ != z) {
+             this.centerX = x;
+@@ -162,6 +171,14 @@ public class ChunkTracker extends StoredObject {
              this.subChunkRequests.addAll(requests);
          }
          this.removeOutOfLoadDistanceChunks();
@@ -178,10 +234,10 @@ index 0000000000000000000000000000000000000000..f02dac9e8b784c0f94acb67bfe22d870
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..65674b23a7d8eafb9afc0008de91198de0ef807a
+index 0000000000000000000000000000000000000000..d1da3babcc3ca1c77bd01e6634a35090a0fec26d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,114 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -201,15 +257,70 @@ index 0000000000000000000000000000000000000000..65674b23a7d8eafb9afc0008de91198d
 + */
 +package net.raphimc.viabedrock.protocol.storage;
 +
++import com.google.common.collect.HashBiMap;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import net.raphimc.viabedrock.protocol.data.generated.java.RegistryKeys;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.List;
++import java.util.Map;
++import java.util.logging.Logger;
 +
 +import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertSame;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
 +
 +class ChunksAheadOfCenterTest {
++
++    @Test
++    void shrinkingAndMovingThePublisherKeepsChunksInsideBothViews() throws Exception {
++        final var mappings = BedrockProtocol.MAPPINGS.getClass().getDeclaredField("javaBlockStates");
++        mappings.setAccessible(true);
++        final Object previous = mappings.get(BedrockProtocol.MAPPINGS);
++        try (var via = mockStatic(ViaBedrock.class)) {
++            final var platform = mock(ViaBedrockPlatform.class);
++            via.when(ViaBedrock::getPlatform).thenReturn(platform);
++            when(platform.getLogger()).thenReturn(Logger.getAnonymousLogger());
++            mappings.set(BedrockProtocol.MAPPINGS, HashBiMap.create(Map.of(BlockState.fromString("minecraft:air"), 0)));
++            final var user = mock(UserConnection.class);
++            final var session = mock(GameSessionStorage.class);
++            final var packs = mock(ResourcePackStorage.class);
++            final var settings = mock(ClientSettingsStorage.class);
++            when(user.get(GameSessionStorage.class)).thenReturn(session);
++            when(user.get(ResourcePackStorage.class)).thenReturn(packs);
++            when(user.get(ClientSettingsStorage.class)).thenReturn(settings);
++            when(settings.viewDistance()).thenReturn(12);
++            final var registries = new CompoundTag();
++            final var dimensions = new CompoundTag();
++            final var overworld = new CompoundTag();
++            overworld.putInt("min_y", 0);
++            overworld.putInt("height", 256);
++            dimensions.put(Dimension.OVERWORLD.getKey(), overworld);
++            registries.put(RegistryKeys.DIMENSION_TYPE, dimensions);
++            registries.put(RegistryKeys.WORLDGEN_BIOME, new CompoundTag());
++            when(session.getJavaRegistries()).thenReturn(registries);
++            final var tracker = new ChunkTracker(user, Dimension.OVERWORLD);
++            final var destination = tracker.createChunk(-10, 4, 0);
++            assertNotNull(destination);
++
++            tracker.setPublisher(-9, 3, 3);
++
++            assertSame(destination, tracker.getChunk(-10, 4));
++        } finally {
++            mappings.set(BedrockProtocol.MAPPINGS, previous);
++        }
++    }
 +
 +    @Test
 +    void theTeleportDestinationChunkLoadsOnceTheCenterReachesIt() {
