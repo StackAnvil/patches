@@ -18,6 +18,7 @@
 package net.pistonmaster.stackanvil.maps;
 
 import java.util.BitSet;
+import java.util.function.IntToLongFunction;
 
 public final class MapPixels {
 
@@ -32,11 +33,68 @@ public final class MapPixels {
         float sample(int x, int z, int step, int[] colors);
     }
 
+    public interface SurfaceTerrain {
+        /** Supply step squared columns and return the height, or NaN for missing terrain. */
+        float sample(int x, int z, int step, Surfaces surfaces);
+    }
+
+    /** Reused for one pixel at a time. Water votes retain the full 3 by 3 biome tint sums. */
+    public static final class Surfaces {
+        private static final long WATER = 1L << 36;
+        private final long[] colors = new long[256];
+        private final IntToLongFunction sample = i -> this.colors[i];
+        private int depth;
+        private boolean incomplete;
+
+        /** Keep the elevation for shading the next row without uploading an unresolved color. */
+        public void heightOnly() {
+            this.incomplete = true;
+        }
+
+        private Surfaces() {
+        }
+
+        public void solid(final int index, final int color) {
+            this.colors[index] = color & 0xFFFFFF;
+        }
+
+        public void water(final int index, final int redSum, final int greenSum, final int blueSum, final int blocksBelow) {
+            this.colors[index] = WATER | (long) redSum << 24 | (long) greenSum << 12 | blueSum;
+            this.depth += blocksBelow;
+        }
+
+        private int shade(final int count, final float slope, final int parity) {
+            final long color = dominant(count, this.sample);
+            if ((color & WATER) == 0) {
+                return shadeColor((int) color, slope > 0.6F ? 255 : slope < -0.6F ? 180 : 220);
+            }
+
+            // Bedrock truncates the average depth, then compares the checkerboard bias at float precision.
+            final float level = (this.depth / count) * 0.1F + parity * 0.2F;
+            final int shade = level < 0.5F ? 255 : level > 0.9F ? 180 : 220;
+            // Tint the water base (#7184FF) before quantizing the shaded channels into map bytes.
+            final int red = (int) (color >> 24 & 4095) * 113 * shade / (9 * 255 * 255);
+            final int green = (int) (color >> 12 & 4095) * 132 * shade / (9 * 255 * 255);
+            final int blue = (int) (color & 4095) * shade / (9 * 255);
+            return red | green << 8 | blue << 16;
+        }
+    }
+
     public static BitSet paint(final int scale, final int originX, final int originZ, final double playerX, final double playerZ,
                                final int[] pixels, final BitSet sent, final Terrain terrain) {
+        final int[] colors = new int[256];
+        return paintSurfaces(scale, originX, originZ, playerX, playerZ, pixels, sent, (x, z, step, surfaces) -> {
+            final float height = terrain.sample(x, z, step, colors);
+            for (int i = 0; i < step * step; i++) surfaces.solid(i, colors[i]);
+            return height;
+        });
+    }
+
+    public static BitSet paintSurfaces(final int scale, final int originX, final int originZ, final double playerX, final double playerZ,
+                                       final int[] pixels, final BitSet sent, final SurfaceTerrain terrain) {
         final BitSet changed = new BitSet();
         if (scale < 0 || scale > 4 || pixels.length != SIDE * SIDE) return changed;
-        final int[] samples = new int[256];
+        final Surfaces samples = new Surfaces();
         final int step = 1 << scale;
         final long dx = (long) Math.floor(playerX) - originX;
         final long dz = (long) Math.floor(playerZ) - originZ;
@@ -58,6 +116,8 @@ public final class MapPixels {
 
                 final int worldX = (originX / step + x - SIDE / 2) * step;
                 final int worldZ = (originZ / step + z - SIDE / 2) * step;
+                samples.depth = 0;
+                samples.incomplete = false;
                 final float height = terrain.sample(worldX, worldZ, step, samples);
                 if (Float.isNaN(height)) {
                     previous = Float.NaN;
@@ -69,13 +129,11 @@ public final class MapPixels {
                 final float slope = (height - previous) * 4F / (step + 4) + (parity - 0.5F) * 0.4F;
                 previous = height;
                 // The row north of the texture contributes height only.
-                if (z < 0 || distance >= radius * radius || distance > (radius - 2) * (radius - 2) && parity == 0) {
+                if (samples.incomplete || z < 0 || distance >= radius * radius || distance > (radius - 2) * (radius - 2) && parity == 0) {
                     continue;
                 }
 
-                final int color = dominantColor(samples, step * step);
-                final int shade = slope > 0.6F ? 255 : slope < -0.6F ? 180 : 220;
-                pixels[index] = 0xFF000000 | shadeColor(color, shade);
+                pixels[index] = 0xFF000000 | samples.shade(step * step, slope, parity);
                 changed.set(index);
             }
         }
@@ -84,9 +142,10 @@ public final class MapPixels {
 
     private static int shadeColor(final int color, final int shade) {
         if (shade == 255) return color;
-        // Bedrock shades the original element colors before converting channels to bytes.
+        // Bedrock shades the original element and leaf colors before converting channels to bytes.
         // Scaling their bright map bytes loses precision. Use the measured level and dark shades.
         return switch (color) {
+            case 0x345234 -> shade == 220 ? 0x2D472D : 0x253A25;
             case 0x44B27A -> shade == 220 ? 0x3B9A69 : 0x307E56;
             case 0x54C6F9 -> shade == 220 ? 0x48ABD7 : 0x3B8CB0;
             case 0x8487BA -> shade == 220 ? 0x7274A0 : 0x5D5F83;
@@ -102,18 +161,23 @@ public final class MapPixels {
     }
 
     public static int dominantColor(final int[] samples, final int count) {
+        return (int) dominant(count, i -> samples[i]);
+    }
+
+    private static long dominant(final int count, final IntToLongFunction samples) {
         int best = 0;
-        int result = samples[0];
+        long result = samples.applyAsLong(0);
         for (int i = 0; i < count; i++) {
+            final long color = samples.applyAsLong(i);
             int matches = 1;
             for (int j = i + 1; j < count; j++) {
-                if (samples[i] == samples[j]) {
+                if (color == samples.applyAsLong(j)) {
                     matches++;
                 }
             }
             if (matches > best) {
                 best = matches;
-                result = samples[i];
+                result = color;
                 if (best > count / 2) {
                     break;
                 }
@@ -192,6 +256,7 @@ public final class MapPixels {
             case "yellow_terracotta" -> 0x2485BA;
             case "green_terracotta" -> 0x2A524C;
             case "decorated_pot", "red_terracotta" -> 0x2E3C8E;
+            case "birch_leaves" -> 0x2E5A45;
             case "mangrove_roots", "mangrove_shelf", "muddy_mangrove_roots", "podzol", "poplar_wood",
                     "spruce_double_slab", "spruce_fence", "spruce_fence_gate", "spruce_hanging_sign", "spruce_log",
                     "spruce_planks", "spruce_shelf", "spruce_slab", "spruce_stairs", "spruce_trapdoor", "spruce_wood",
@@ -200,7 +265,8 @@ public final class MapPixels {
                     "mangrove_fence_gate", "mangrove_hanging_sign", "mangrove_log", "mangrove_planks", "mangrove_slab",
                     "mangrove_stairs", "nether_wart_block", "polished_cinnabar", "polished_cinnabar_double_slab",
                     "polished_cinnabar_slab", "polished_cinnabar_stairs", "polished_cinnabar_wall", "red_concrete",
-                    "red_glazed_terracotta", "red_mushroom_block", "red_shulker_box", "red_stained_glass", "red_wool",
+                    "red_glazed_terracotta", "red_mushroom_block", "red_poplar_leaves", "red_shulker_box",
+                    "red_stained_glass", "red_wool",
                     "shroomlight", "sniffer_egg", "stripped_mangrove_log", "stripped_mangrove_wood" -> 0x333399;
             case "dark_oak_double_slab", "dark_oak_fence", "dark_oak_fence_gate", "dark_oak_hanging_sign",
                     "dark_oak_log", "dark_oak_planks", "dark_oak_shelf", "dark_oak_slab", "dark_oak_stairs",
@@ -223,8 +289,9 @@ public final class MapPixels {
                     "polished_sulfur_stairs", "polished_sulfur_wall", "sponge", "straw_bed", "stripped_bamboo_block",
                     "sulfur", "sulfur_brick_double_slab", "sulfur_brick_slab", "sulfur_brick_stairs",
                     "sulfur_brick_wall", "sulfur_bricks", "sulfur_double_slab", "sulfur_slab", "sulfur_stairs",
-                    "sulfur_wall", "wet_sponge", "yellow_concrete", "yellow_glazed_terracotta", "yellow_shulker_box",
-                    "yellow_stained_glass", "yellow_wool" -> 0x33E5E5;
+                    "sulfur_wall", "wet_sponge", "yellow_concrete", "yellow_glazed_terracotta",
+                    "yellow_poplar_leaves", "yellow_shulker_box", "yellow_stained_glass", "yellow_wool" -> 0x33E5E5;
+            case "spruce_leaves" -> 0x345234;
             case "lime_terracotta" -> 0x357567;
             case "slime" -> 0x38B27F;
             case "emerald_block" -> 0x3AD900;
@@ -321,10 +388,10 @@ public final class MapPixels {
                     "sandstone_slab", "sandstone_stairs", "sandstone_wall", "smooth_sandstone",
                     "smooth_sandstone_double_slab", "smooth_sandstone_slab", "smooth_sandstone_stairs",
                     "stripped_birch_log", "stripped_birch_wood", "turtle_egg" -> 0xA3E9F7;
-            case "hard_pink_stained_glass", "pearlescent_froglight", "pink_concrete", "pink_glazed_terracotta",
-                    "pink_shulker_box", "pink_stained_glass", "pink_wool" -> 0xA57FF2;
+            case "cherry_leaves", "hard_pink_stained_glass", "pearlescent_froglight", "pink_concrete",
+                    "pink_glazed_terracotta", "pink_shulker_box", "pink_stained_glass", "pink_wool" -> 0xA57FF2;
             case "copper_trapdoor", "exposed_copper_trapdoor", "heavy_core", "iron_block", "iron_trapdoor",
-                    "netherreactor", "oxidized_copper_trapdoor", "waxed_copper_trapdoor",
+                    "netherreactor", "oxidized_copper_trapdoor", "pale_oak_leaves", "waxed_copper_trapdoor",
                     "waxed_exposed_copper_trapdoor", "waxed_oxidized_copper_trapdoor",
                     "waxed_weathered_copper_trapdoor", "weathered_copper_trapdoor" -> 0xA7A7A7;
             case "blue_concrete", "blue_glazed_terracotta", "blue_shulker_box", "blue_stained_glass", "blue_wool",

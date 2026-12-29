@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:27:30 +0100
+Subject: [PATCH] fix(chunks): extend surface biomes above explicit sections
+
+A trailing 0xFF biome marker extends each column's highest cell. Copying all sixteen layers tiled underground biomes through the sky. Project the top layer once per run and keep each section independently writable.
+
+In a protocol 2259 column with explicit biomes through Y 79, all 4,608 Bedrock server samples at 18 elevations matched the extension. Repeating the volume missed 429. Native 1.26.70.3 maps at Y 101 and 119 also agreed across all 751 exposed water pixels at a river boundary.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/datapalette/BedrockDataPalette.java b/src/main/java/net/raphimc/viabedrock/api/chunk/datapalette/BedrockDataPalette.java
+index 385f8b920bfeaba1c061e81c791c363031091137..396bf0f9dbdeb84bd0631915868cc2ff107977f5 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/chunk/datapalette/BedrockDataPalette.java
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/datapalette/BedrockDataPalette.java
+@@ -134,6 +134,21 @@ public class BedrockDataPalette implements DefaultedDataPalette {
+         return new BedrockDataPalette(new IntArrayList(this.palette), this.bitArray.copy());
+     }
+ 
++    public BedrockDataPalette copyTopLayer() {
++        final BedrockDataPalette result = this.copy();
++        if (this.size() > 1) {
++            for (int x = 0; x < 16; x++) {
++                for (int z = 0; z < 16; z++) {
++                    final int top = this.paletteIndexAt(this.index(x, 15, z));
++                    for (int y = 0; y < 15; y++) {
++                        result.setPaletteIndexAt(result.index(x, y, z), top);
++                    }
++                }
++            }
++        }
++        return result;
++    }
++
+     public BitArray getBitArray() {
+         return this.bitArray;
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 0faaea4f8ab5851738920d8f6893ffcb5254ab52..dc56ba61b82acc35c6ccadb47a854b02c8046e2c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -299,15 +299,22 @@ public final class WorldPackets {
+                             }
+                         } else {
+                             // Biomes cover the dimension height, independently of the block section count.
+-                            for (int i = 0; i < sections.length; i++) {
+-                                BedrockDataPalette biomePalette = BedrockTypes.RUNTIME_DATA_PALETTE.read(dataBuf); // biome palette
+-                                if (biomePalette == null) {
+-                                    if (i == 0) {
+-                                        throw new RuntimeException("First biome palette can not point to previous biome palette");
++                            BedrockDataPalette previous = null;
++                            boolean extended = false;
++                            for (final BedrockChunkSection section : sections) {
++                                BedrockDataPalette palette = BedrockTypes.RUNTIME_DATA_PALETTE.read(dataBuf);
++                                if (palette == null) {
++                                    if (previous == null) {
++                                        throw new IllegalArgumentException("First biome palette can not point to previous biome palette");
+                                     }
+-                                    biomePalette = ((BedrockDataPalette) sections[i - 1].palette(PaletteType.BIOMES)).copy();
++                                    // Above the explicit volume, extend each column's top biome instead of tiling its caves.
++                                    palette = extended ? previous.copy() : previous.copyTopLayer();
++                                    extended = true;
++                                } else {
++                                    extended = false;
+                                 }
+-                                sections[i].addPalette(PaletteType.BIOMES, biomePalette);
++                                section.addPalette(PaletteType.BIOMES, palette);
++                                previous = palette;
+                             }
+                         }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ChunkColumnAnnouncementTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ChunkColumnAnnouncementTest.java
+index 3be2aaa50d7088d84ef095504e8c545a814a2022..c1284bd4468893043143be06f11d0d29a0a12f2c 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ChunkColumnAnnouncementTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ChunkColumnAnnouncementTest.java
+@@ -21,6 +21,7 @@ import com.vdurmont.semver4j.Semver;
+ import com.viaversion.viaversion.api.ViaManager;
+ import com.viaversion.viaversion.api.connection.ProtocolInfo;
+ import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.chunks.PaletteType;
+ import com.viaversion.viaversion.api.protocol.ProtocolManager;
+ import com.viaversion.viaversion.api.protocol.ProtocolPipeline;
+ import com.viaversion.viaversion.api.protocol.packet.PacketType;
+@@ -35,6 +36,7 @@ import io.netty.buffer.UnpooledByteBufAllocator;
+ import io.netty.channel.Channel;
+ import net.raphimc.viabedrock.ViaManagerOverride;
+ import net.raphimc.viabedrock.api.chunk.BedrockChunk;
++import net.raphimc.viabedrock.api.chunk.datapalette.BedrockDataPalette;
+ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
+ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
+ import net.raphimc.viabedrock.api.model.ChunkColumnState;
+@@ -62,6 +64,21 @@ final class ChunkColumnAnnouncementTest {
+     private static final int CHUNK_X = 937;
+     private static final int CHUNK_Z = -938;
+ 
++    @Test
++    void extendsEachSurfaceBiomeAboveTheLastExplicitSection() throws Exception {
++        final var fixture = new Fixture(true);
++        final var surface = new BedrockDataPalette();
++        surface.addId(29);
++        surface.setIdAt(4, 15, 8, 7);
++        surface.setIdAt(5, 7, 8, 7);
++        fixture.levelChunk(9, surface);
++        final var sections = fixture.tracker.getChunk(CHUNK_X, CHUNK_Z).getSections();
++        assertEquals(29, sections[8].palette(PaletteType.BIOMES).idAt(4, 7, 8));
++        assertEquals(7, sections[9].palette(PaletteType.BIOMES).idAt(4, 0, 8));
++        assertEquals(7, sections[11].palette(PaletteType.BIOMES).idAt(4, 7, 8));
++        assertEquals(29, sections[11].palette(PaletteType.BIOMES).idAt(5, 7, 8));
++    }
++
+     @Test
+     void announcesRequestModeColumnBeforeItsSubchunksArrive() throws Exception {
+         final var fixture = new Fixture(true);
+@@ -148,6 +165,10 @@ final class ChunkColumnAnnouncementTest {
+         }
+ 
+         private void levelChunk(final int requestLimit) throws Exception {
++            this.levelChunk(requestLimit, null);
++        }
++
++        private void levelChunk(final int requestLimit, final BedrockDataPalette surface) throws Exception {
+             final var protocol = mock(BedrockProtocol.class);
+             WorldPackets.register(protocol);
+             final var handler = ArgumentCaptor.forClass(PacketHandler.class);
+@@ -164,7 +185,11 @@ final class ChunkColumnAnnouncementTest {
+                 BedrockTypes.LONG_ARRAY.write(packet, new Long[0]);
+                 final ByteBuf data = Unpooled.buffer();
+                 for (int i = 0; i < 24; i++) {
+-                    data.writeByte(i == 0 ? 1 : 255); // one biome palette, then "previous palette" markers
++                    if (i == 8 && surface != null) {
++                        BedrockTypes.RUNTIME_DATA_PALETTE.write(data, surface);
++                        continue;
++                    }
++                    data.writeByte(i == 0 ? 1 : 255);
+                     if (i == 0) {
+                         BedrockTypes.VAR_INT.writePrimitive(data, 1);
+                     }
