@@ -33,6 +33,8 @@ Accept protocol 2259 EmoteList hints before AddPlayer through the
 direct provider. As at 0x1479d6320 in Bedrock 1.26.70.3, a hint
 can prepare assets independently of the actor's current lifetime.
 
+Delegate metadata, playback timing and movement cancellation to bedrock-emotes. The client owns the animation sampler and connection lifetime.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 0d52ee882d559adf59bc4752e14c5076c6a7a2d4..650b991c43fe064b6016edf230e3c90b7112b825 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -185,64 +187,12 @@ index 71aa52e04ceb43e6a815f3d67460371a1c10671c..064071c2743e174d9001ffe38c83f9d5
      /**
       * The per-tick position change. Target 1.26.60.5 ground_speed and vertical_speed read this delta (component
       * 0xf96968b0). Java's delta movement only follows motion packets, so it stays at zero for remote mobs that walk.
-diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteMessages.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteMessages.java
-index 36402b334c2e92c575e4ce7d5ab52f54e8be2338..0190cf70e9d0c5f00b8d869d66ff200432376244 100644
---- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteMessages.java
-+++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteMessages.java
-@@ -28,7 +28,7 @@ import java.util.Locale;
- import java.util.Map;
- import java.util.UUID;
- 
--/** Pack-local announcement translations and the target client's repeat rules. */
-+/** Pack-local emote translations and the target client's announcement repeat rules. */
- public final class BedrockEmoteMessages {
-     private final Map<String, Map<String, String>> languages;
- 
-@@ -54,11 +54,12 @@ public final class BedrockEmoteMessages {
-                 final int equals = line.indexOf('=');
-                 if (equals < 0) continue;
-                 final String key = line.substring(0, equals).strip();
--                if (!key.equals("persona.emote.chat_message")
-+                if (!key.equals("persona.offer.title")
-+                        && !key.equals("persona.emote.chat_message")
-                         && !key.equals("persona.emote.easter_egg")) continue;
-                 final String value = line.substring(equals + 1).strip();
-                 if (value.length() > 4096)
--                    throw new IOException("The emote announcement is too long");
-+                    throw new IOException("The emote translation is too long");
-                 messages.put(key, value);
-             }
-             final var previous = languages.putIfAbsent(language, Map.copyOf(messages));
-@@ -70,13 +71,16 @@ public final class BedrockEmoteMessages {
- 
-     String message(final String language, final boolean alternate, final String player) {
-         final String key = alternate ? "persona.emote.easter_egg" : "persona.emote.chat_message";
--        final String template =
--                languages
--                        .getOrDefault(language.toLowerCase(Locale.ROOT), Map.of())
--                        .getOrDefault(
--                                key,
--                                languages.getOrDefault("en_us", Map.of()).getOrDefault(key, ""));
--        return format(template, player);
-+        return format(translation(language, key), player);
-+    }
-+
-+    String title(final String language) {
-+        return translation(language, "persona.offer.title");
-+    }
-+
-+    private String translation(final String language, final String key) {
-+        return languages.getOrDefault(language.toLowerCase(Locale.ROOT), Map.of()).getOrDefault(
-+                key, languages.getOrDefault("en_us", Map.of()).getOrDefault(key, ""));
-     }
- 
-     static String format(final String template, final String player) {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c11f56a48b
+index 0000000000000000000000000000000000000000..1b45e9a2927c91f26a68fca0eb4e09d710868a46
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,570 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -266,6 +216,8 @@ index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c1
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import net.pistonmaster.stackanvil.emotes.BedrockEmoteMessages;
++import net.pistonmaster.stackanvil.emotes.EmotePlayback;
 +import com.google.gson.JsonParser;
 +import com.mojang.blaze3d.platform.InputConstants;
 +import com.mojang.serialization.JsonOps;
@@ -312,7 +264,8 @@ index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c1
 +                    "key.viafabricplus-bedrock.emote",
 +                    InputConstants.KEY_B,
 +                    KeyMapping.Category.MULTIPLAYER);
-+    private static final Map<UUID, Playing> PLAYING = new HashMap<>();
++    private static final EmotePlayback<BedrockBoneAnimation.Playback, Vec3> PLAYING =
++            new EmotePlayback<>(BedrockBoneAnimation.Playback::stopped, Vec3::distanceToSqr);
 +    private static final Map<UUID, BedrockCharacterProfiles.WardrobeItem> ITEMS = new HashMap<>();
 +    private static final Map<UUID, CompletableFuture<BedrockEmotes.Emote>> ASSETS = new LinkedHashMap<>();
 +    private static final Map<UUID, String> NATIVE_NAMES = new HashMap<>();
@@ -446,7 +399,7 @@ index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c1
 +            if (enabled() && minecraft.gui.screen() == null)
 +                minecraft.gui.setScreen(new BedrockEmoteWheelScreen());
 +        }
-+        PLAYING.entrySet().removeIf(entry -> entry.getValue().expired(System.nanoTime()));
++        PLAYING.tick(System.nanoTime());
 +        if (minecraft.player != null) {
 +            final var input = minecraft.player.input.keyPresses;
 +            if (!enabled()
@@ -459,7 +412,7 @@ index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c1
 +                    || minecraft.options.keyAttack.isDown()
 +                    || minecraft.options.keyUse.isDown())
 +                PLAYING.remove(minecraft.player.getUUID());
-+            localEmoting = PLAYING.containsKey(minecraft.player.getUUID());
++            localEmoting = playing(minecraft.player.getUUID());
 +        } else localEmoting = false;
 +        if (sentLocalEmote && !localEmoting) {
 +            if (enabled()) ClientPlayNetworking.send(new NativeEmoteActionPayload(new EmoteAction.Stop()));
@@ -783,15 +736,11 @@ index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c1
 +            final long received,
 +            final long ticks) {
 +        REQUESTS.remove(player);
-+        final float duration = ticks > 0 ? ticks / 20F : Float.POSITIVE_INFINITY;
-+        final Playing playing =
-+                new Playing(emote.id(), emote.animation().playback(), received, duration, null);
-+        if (!playing.expired(System.nanoTime())) PLAYING.put(player, playing);
++        PLAYING.start(player, emote.id(), emote.animation().playback(), received, ticks, System.nanoTime());
 +    }
 +
 +    public static boolean playing(final UUID player) {
-+        final Playing playing = PLAYING.get(player);
-+        return playing != null && !playing.expired(System.nanoTime());
++        return PLAYING.current(player, System.nanoTime()) != null;
 +    }
 +
 +    public static Map<String, BedrockBoneAnimation.Transform> sample(
@@ -799,26 +748,11 @@ index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c1
 +            final Map<String, ?> queries, final boolean eventsEnabled,
 +            final Consumer<BedrockAnimationSound> sounds,
 +            final Consumer<BedrockAnimationParticle.Cue> particles) {
-+        Playing playing = PLAYING.get(player);
 +        final long now = System.nanoTime();
++        final var playing = PLAYING.sample(player, position, now);
 +        if (playing == null) return Map.of();
-+        if (playing.expired(now)
-+                || playing.origin() != null && playing.origin().distanceToSqr(position) > 0.0004) {
-+            PLAYING.remove(player);
-+            return Map.of();
-+        }
-+        if (playing.origin() == null) {
-+            playing =
-+                    new Playing(
-+                            playing.id(),
-+                            playing.animation(),
-+                            playing.started(),
-+                            playing.duration(),
-+                            position);
-+            PLAYING.put(player, playing);
-+        }
 +        final var pose =
-+                playing.animation().sample((now - playing.started()) / 1_000_000_000F, queries, eventsEnabled, sounds, particles);
++                playing.animation().sample(playing.seconds(now), queries, eventsEnabled, sounds, particles);
 +        if (playing.animation().stopped()) PLAYING.remove(player);
 +        return pose;
 +    }
@@ -828,25 +762,13 @@ index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c1
 +
 +    private record Pending(
 +            Connection owner, UserConnection user, UUID player, UUID emote, long received, long ticks, int flags) {}
-+
-+    private record Playing(
-+            UUID id,
-+            BedrockBoneAnimation.Playback animation,
-+            long started,
-+            float duration,
-+            Vec3 origin) {
-+        boolean expired(final long now) {
-+            return this.animation.stopped()
-+                    || (now - this.started) / 1_000_000_000D >= this.duration;
-+        }
-+    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotes.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotes.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..75ae94f9c43d9f81efcb26f4cb3336c341c83555
+index 0000000000000000000000000000000000000000..36a1f3216ec47afc48b49c42f3312afb5c7569e1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotes.java
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,109 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -870,13 +792,12 @@ index 0000000000000000000000000000000000000000..75ae94f9c43d9f81efcb26f4cb3336c3
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
-+import com.google.gson.JsonObject;
-+import com.google.gson.JsonParser;
-+
++import net.pistonmaster.stackanvil.emotes.BedrockEmoteMessages;
++import net.pistonmaster.stackanvil.emotes.EmotePack;
++import net.pistonmaster.stackanvil.marketplace.MarketplaceCatalog;
 +import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
 +
 +import java.io.IOException;
-+import java.nio.charset.StandardCharsets;
 +import java.util.UUID;
 +import java.util.concurrent.CompletableFuture;
 +
@@ -906,7 +827,7 @@ index 0000000000000000000000000000000000000000..75ae94f9c43d9f81efcb26f4cb3336c3
 +                () -> {
 +                    try {
 +                        final String product =
-+                                catalogProduct(
++                                EmotePack.catalogProduct(
 +                                        BedrockMarketplaceAssets.searchPack(account, id), id);
 +                        return loadPublished(account, product, id.toString());
 +                    } catch (Exception failure) {
@@ -920,58 +841,14 @@ index 0000000000000000000000000000000000000000..75ae94f9c43d9f81efcb26f4cb3336c3
 +            final BedrockAuthManager account, final String product, final String pack)
 +            throws Exception {
 +        final var published = BedrockMarketplaceAssets.published(account, product);
-+        validateCatalog(published, product, pack);
++        EmotePack.validateCatalog(published, product, pack);
 +        // Native previews include locked and paid emotes. They use the account's existing receipt
 +        // keys without acquiring an entitlement or saving a recipe.
 +        return read(
 +                BedrockMarketplaceAssets.decode(
-+                        BedrockMarketplaceAssets.download(published, "personabinary"),
++                        MarketplaceCatalog.download(published, "personabinary"),
 +                        pack,
 +                        BedrockMarketplaceAssets.accountKeys(account).values()));
-+    }
-+
-+    static String catalogProduct(final JsonObject response, final UUID pack) throws IOException {
-+        try {
-+            final var items = response.getAsJsonObject("data").getAsJsonArray("Items");
-+            if (items.size() > 2)
-+                throw new IOException("The emote search exceeded its result limit");
-+            String product = null;
-+            for (final var entry : items) {
-+                final var item = entry.getAsJsonObject();
-+                final String candidate = item.get("Id").getAsString();
-+                validateCatalog(item, candidate, pack.toString());
-+                if (product != null && !product.equals(candidate))
-+                    throw new IOException("The emote search returned ambiguous products");
-+                product = candidate;
-+            }
-+            if (product == null)
-+                throw new IOException("This emote is not available in the catalog");
-+            return product;
-+        } catch (RuntimeException invalid) {
-+            throw new IOException("Invalid Bedrock emote search response", invalid);
-+        }
-+    }
-+
-+    static void validateCatalog(final JsonObject item, final String product, final String pack)
-+            throws IOException {
-+        try {
-+            if (!UUID.fromString(product).toString().equals(item.get("Id").getAsString())
-+                    || !"PersonaDurable".equals(item.get("ContentType").getAsString()))
-+                throw new IOException("The catalog returned a different emote product");
-+            final var properties = item.getAsJsonObject("DisplayProperties");
-+            if (!"persona_emote".equals(properties.get("pieceType").getAsString()))
-+                throw new IOException("The catalog product is not an emote");
-+            for (final var entry : properties.getAsJsonArray("packIdentity")) {
-+                final var identity = entry.getAsJsonObject();
-+                if ("persona_piece".equals(identity.get("type").getAsString())
-+                        && UUID.fromString(pack)
-+                                .toString()
-+                                .equals(identity.get("uuid").getAsString())) return;
-+            }
-+            throw new IOException("The catalog returned a different emote pack");
-+        } catch (RuntimeException invalid) {
-+            throw new IOException("Invalid Bedrock emote catalog metadata", invalid);
-+        }
 +    }
 +
 +    public static boolean isBuiltin(final String id) {
@@ -991,40 +868,11 @@ index 0000000000000000000000000000000000000000..75ae94f9c43d9f81efcb26f4cb3336c3
 +    }
 +
 +    static Emote read(final BedrockMarketplaceAssets.Pack pack) throws IOException {
++        final var definition = EmotePack.read(pack.id(), pack.files());
 +        try {
-+            Emote result = null;
-+            for (final var file : pack.files().entrySet()) {
-+                if (!file.getKey().endsWith(".meta.json")) continue;
-+                final var metadata =
-+                        JsonParser.parseString(new String(file.getValue(), StandardCharsets.UTF_8))
-+                                .getAsJsonObject();
-+                if (!"persona_emote".equals(metadata.get("piece_type").getAsString())) continue;
-+                if (result != null) throw new IOException("The emote pack has ambiguous metadata");
-+                final var sources = metadata.getAsJsonArray("animation_sources");
-+                if (sources == null || sources.isEmpty())
-+                    throw new IOException("The emote has no animation sources");
-+                // Bedrock 1.26.51.1 selects the first declared source for an emote.
-+                final var source = sources.get(0).getAsJsonObject();
-+                final String path = source.get("animationFile").getAsString();
-+                final byte[] bytes = pack.files().get(path);
-+                if (bytes == null || bytes.length > 2 * 1024 * 1024)
-+                    throw new IOException("The emote animation file is missing or too large");
-+                final var definitions =
-+                        JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
-+                                .getAsJsonObject()
-+                                .getAsJsonObject("animations");
-+                final var animation = definitions.getAsJsonObject(source.get("name").getAsString());
-+                if (animation == null) throw new IOException("The emote animation name is missing");
-+                result =
-+                        new Emote(
-+                                UUID.fromString(pack.id()),
-+                                BedrockBoneAnimation.parse(animation),
-+                                BedrockEmoteMessages.read(pack.files()));
-+            }
-+            if (result == null) throw new IOException("The pack has no emote animation");
-+            return result;
-+        } catch (RuntimeException e) {
-+            throw new IOException("Invalid Bedrock emote metadata", e);
++            return new Emote(definition.id(), BedrockBoneAnimation.parse(definition.animation()), definition.messages());
++        } catch (RuntimeException invalid) {
++            throw new IOException("Invalid Bedrock emote metadata", invalid);
 +        }
 +    }
 +
@@ -4555,16 +4403,17 @@ index 0000000000000000000000000000000000000000..4fd17162580b83d8193aa125b6498f2a
 +
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockClassicSkinPackScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockClassicSkinPackScreen.java
-index 3b9abe059a64ff6a8ab543b220caa2490ef65290..2cc86de85557bb0ba8a86993d65b86e4d90ef80f 100644
+index 3b9abe059a64ff6a8ab543b220caa2490ef65290..65638d023c17e5819addbf30d565209762afce4d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockClassicSkinPackScreen.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockClassicSkinPackScreen.java
-@@ -22,6 +22,10 @@
+@@ -21,7 +21,11 @@
+ 
  package com.viaversion.viafabricplus.bedrock.screen;
  
++import net.pistonmaster.stackanvil.marketplace.OwnedSkinPacks;
  import com.viaversion.viafabricplus.bedrock.appearance.BedrockAppearanceStore;
 +import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockCharacterProfiles;
-+import com.viaversion.viafabricplus.bedrock.appearance.BedrockOwnedSkinPacks;
 +import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
  import com.viaversion.viafabricplus.bedrock.render.BedrockPlayerSkins;
  import com.viaversion.viafabricplus.bedrock.appearance.BedrockClassicSkinPack;
@@ -4579,7 +4428,7 @@ index 3b9abe059a64ff6a8ab543b220caa2490ef65290..2cc86de85557bb0ba8a86993d65b86e4
  
      private final BedrockDressingRoomScreen dressingRoom;
      private final BedrockClassicSkinPack pack;
-+    private final BedrockOwnedSkinPacks.Item owned;
++    private final OwnedSkinPacks.Item owned;
 +    private final BedrockAuthManager account = ViaFabricPlusBedrock.impl().account().get();
 +    private final String accountId = BedrockAppearanceStore.accountId(this.account);
 +    private Button previous;
@@ -4595,7 +4444,7 @@ index 3b9abe059a64ff6a8ab543b220caa2490ef65290..2cc86de85557bb0ba8a86993d65b86e4
  
 -    public BedrockClassicSkinPackScreen(final BedrockDressingRoomScreen dressingRoom, final BedrockClassicSkinPack pack) {
 +    public BedrockClassicSkinPackScreen(final BedrockDressingRoomScreen dressingRoom, final BedrockClassicSkinPack pack,
-+                                       final BedrockOwnedSkinPacks.Item owned) {
++                                       final OwnedSkinPacks.Item owned) {
          super(Component.literal(pack.name()), true);
          this.dressingRoom = dressingRoom;
          this.pack = pack;
@@ -5222,7 +5071,7 @@ index 0000000000000000000000000000000000000000..6c5db87365401268131ef3cca9351c34
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockOwnedSkinPacksScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockOwnedSkinPacksScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6b8f560f008eef67cb81e13986594e3a3700db90
+index 0000000000000000000000000000000000000000..983ae55f8fd5f0d37122090754cae275403857f0
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockOwnedSkinPacksScreen.java
 @@ -0,0 +1,319 @@
@@ -5253,7 +5102,7 @@ index 0000000000000000000000000000000000000000..6b8f560f008eef67cb81e13986594e3a
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockAppearanceStore;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockOwnedSkinPacks;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockMarketplaceTransactions;
-+import com.viaversion.viafabricplus.bedrock.appearance.BedrockOwnedSkinPacks.Item;
++import net.pistonmaster.stackanvil.marketplace.OwnedSkinPacks.Item;
 +import com.viaversion.viafabricplus.screen.base.VFPScreen;
 +
 +import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -7957,10 +7806,10 @@ index 0000000000000000000000000000000000000000..630267394a3dec80895516839cefcf1d
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fd8aeaf55cf8ac527a950032c40fd9117ea4a407
+index 0000000000000000000000000000000000000000..409defa803bef1960c06f47526b5126801404cce
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,150 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -7984,6 +7833,7 @@ index 0000000000000000000000000000000000000000..fd8aeaf55cf8ac527a950032c40fd911
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import net.pistonmaster.stackanvil.emotes.BedrockEmoteMessages;
 +import com.google.gson.JsonParser;
 +import com.viaversion.viafabricplus.ViaFabricPlus;
 +import com.viaversion.viaversion.api.connection.UserConnection;
@@ -8110,33 +7960,12 @@ index 0000000000000000000000000000000000000000..fd8aeaf55cf8ac527a950032c40fd911
 +        assertArrayEquals(new UUID[4], BedrockEmotePlayback.wheelIds(List.of("")), "A short wheel leaves its remaining slots empty");
 +    }
 +}
-diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteMessagesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteMessagesTest.java
-index 5d24eb8599658156e2d2bd00dddca9e184255be2..dfade9f0a5086416544f11984b0d21b501aea26c 100644
---- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteMessagesTest.java
-+++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteMessagesTest.java
-@@ -52,10 +52,15 @@ final class BedrockEmoteMessagesTest {
-         files.put(
-                 "en_US.lang",
-                 bytes(
--                        "\uFEFFpersona.emote.chat_message=@ &hello&.\r\n"
-+                        "\uFEFFpersona.offer.title=Title @&=literal\r\n"
-+                                + "persona.emote.chat_message=@ &hello&.\r\n"
-                                 + "persona.emote.easter_egg=@ again.\t###{LOCKED}\r\n"));
-         files.put("texts/de_DE.lang", bytes("persona.emote.chat_message=@ hallo=ja.\n"));
-         var messages = BedrockEmoteMessages.read(files);
-+        assertEquals("Title @&=literal", messages.title("de_de"));
-+        files.put("texts/de_DE.lang", bytes("persona.offer.title=\n"));
-+        assertEquals("", BedrockEmoteMessages.read(files).title("de_de"));
-+        files.put("texts/de_DE.lang", bytes("persona.emote.chat_message=@ hallo=ja.\n"));
-         assertEquals("§bPlayer§r hallo=ja.", messages.message("de_de", false, "Player"));
-         assertEquals("§bPlayer§r again.", messages.message("de_de", true, "Player"));
-         assertEquals("§bPlayer§r §ahello§r.", messages.message("fr_fr", false, "Player"));
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteQueriesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteQueriesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..05c5e93c12e16a149dd70df00e48eb122c9b2b4a
+index 0000000000000000000000000000000000000000..81f9561e3b78b52912d8a815bcc62f4d564c834c
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteQueriesTest.java
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,146 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -8160,6 +7989,7 @@ index 0000000000000000000000000000000000000000..05c5e93c12e16a149dd70df00e48eb12
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import net.pistonmaster.stackanvil.emotes.BedrockEmoteMessages;
 +import com.google.gson.JsonParser;
 +import java.util.List;
 +import java.util.Map;
@@ -8284,10 +8114,10 @@ index 0000000000000000000000000000000000000000..05c5e93c12e16a149dd70df00e48eb12
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2053c71048722152d28b09dd31758618a76dd1ea
+index 0000000000000000000000000000000000000000..d13ab8070508b04c44c538ccea5f20fe4a986456
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotesTest.java
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,273 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -8311,6 +8141,7 @@ index 0000000000000000000000000000000000000000..2053c71048722152d28b09dd31758618
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import net.pistonmaster.stackanvil.emotes.EmotePack;
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +import com.google.gson.JsonArray;
@@ -8350,28 +8181,28 @@ index 0000000000000000000000000000000000000000..2053c71048722152d28b09dd31758618
 +        data.add("Items", items);
 +        final var response = new JsonObject();
 +        response.add("data", data);
-+        assertThrows(IOException.class, () -> BedrockEmotes.catalogProduct(response, pack));
++        assertThrows(IOException.class, () -> EmotePack.catalogProduct(response, pack));
 +        items.add(item);
 +        assertEquals(
 +                UUID.fromString(product),
-+                UUID.fromString(BedrockEmotes.catalogProduct(response, pack)));
++                UUID.fromString(EmotePack.catalogProduct(response, pack)));
 +        assertThrows(
-+                IOException.class, () -> BedrockEmotes.catalogProduct(response, UUID.randomUUID()));
++                IOException.class, () -> EmotePack.catalogProduct(response, UUID.randomUUID()));
 +        items.add(item.deepCopy());
 +        assertEquals(
 +                UUID.fromString(product),
-+                UUID.fromString(BedrockEmotes.catalogProduct(response, pack)));
++                UUID.fromString(EmotePack.catalogProduct(response, pack)));
 +        items.get(1).getAsJsonObject().addProperty("Id", UUID.randomUUID().toString());
-+        assertThrows(IOException.class, () -> BedrockEmotes.catalogProduct(response, pack));
++        assertThrows(IOException.class, () -> EmotePack.catalogProduct(response, pack));
 +        items.remove(1);
 +        properties.addProperty("pieceType", "persona_skin");
-+        assertThrows(IOException.class, () -> BedrockEmotes.catalogProduct(response, pack));
++        assertThrows(IOException.class, () -> EmotePack.catalogProduct(response, pack));
 +        properties.addProperty("pieceType", "persona_emote");
 +        items.add(item.deepCopy());
 +        items.add(item.deepCopy());
-+        assertThrows(IOException.class, () -> BedrockEmotes.catalogProduct(response, pack));
++        assertThrows(IOException.class, () -> EmotePack.catalogProduct(response, pack));
 +        response.remove("data");
-+        assertThrows(IOException.class, () -> BedrockEmotes.catalogProduct(response, pack));
++        assertThrows(IOException.class, () -> EmotePack.catalogProduct(response, pack));
 +    }
 +
 +    @Test
@@ -8391,24 +8222,24 @@ index 0000000000000000000000000000000000000000..2053c71048722152d28b09dd31758618
 +        item.add("DisplayProperties", properties);
 +        for (final int price : new int[] {0, 660}) {
 +            properties.addProperty("price", price);
-+            BedrockEmotes.validateCatalog(item, product, pack);
++            EmotePack.validateCatalog(item, product, pack);
 +        }
 +        assertThrows(
 +                IOException.class,
-+                () -> BedrockEmotes.validateCatalog(item, UUID.randomUUID().toString(), pack));
++                () -> EmotePack.validateCatalog(item, UUID.randomUUID().toString(), pack));
 +        assertThrows(
 +                IOException.class,
-+                () -> BedrockEmotes.validateCatalog(item, product, UUID.randomUUID().toString()));
++                () -> EmotePack.validateCatalog(item, product, UUID.randomUUID().toString()));
 +        properties.addProperty("pieceType", "persona_skin");
-+        assertThrows(IOException.class, () -> BedrockEmotes.validateCatalog(item, product, pack));
++        assertThrows(IOException.class, () -> EmotePack.validateCatalog(item, product, pack));
 +        properties.addProperty("pieceType", "persona_emote");
 +        identity.addProperty("type", "skin_pack");
-+        assertThrows(IOException.class, () -> BedrockEmotes.validateCatalog(item, product, pack));
++        assertThrows(IOException.class, () -> EmotePack.validateCatalog(item, product, pack));
 +        identity.addProperty("type", "persona_piece");
 +        item.addProperty("ContentType", "MarketplaceDurableCatalog_V1.2");
-+        assertThrows(IOException.class, () -> BedrockEmotes.validateCatalog(item, product, pack));
++        assertThrows(IOException.class, () -> EmotePack.validateCatalog(item, product, pack));
 +        item.remove("DisplayProperties");
-+        assertThrows(IOException.class, () -> BedrockEmotes.validateCatalog(item, product, pack));
++        assertThrows(IOException.class, () -> EmotePack.validateCatalog(item, product, pack));
 +    }
 +
 +    @Test
