@@ -2,7 +2,7 @@ Complete the remaining Bedrock 1.26.60 compatibility work on top of upstream [#4
 The upstream base supplies protocol 2225, generated data, packet layouts, actor hand fields, and full-height biome decoding.
 This patch preserves those changes and the newer upstream player metadata.
 
-The remaining changes apply dimension cloud settings, accept all 57 player UI inventory entries, and preserve legacy block connections.
+The remaining changes validate dimension bounds, accept all 57 player UI inventory entries, and preserve legacy block connections.
 They also decode resource-pack response variants, supplement generated packet IDs from matching schemas, and share actor swing encoding.
 The passenger tests use the upstream codec.
 The converted vanilla pack retains its native glyph images.
