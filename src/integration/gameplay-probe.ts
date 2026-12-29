@@ -13,6 +13,8 @@ import type { IncomingProjectileObservation } from "./projectile-observation.ts"
 import {
   chestViewport,
   containerPoint,
+  containerScales,
+  javaInventoryViewport,
   nativeContainerScale,
   type ContainerWindow,
 } from "./container-viewport.ts";
@@ -38,6 +40,7 @@ const gameplayCaseIds = [
   "drop-custom-transfer",
   "drop-remainder",
   "inventory-script-slot",
+  "inventory-to-hotbar",
   "creative-select",
   "creative-replace",
   "creative-replace-main",
@@ -124,6 +127,7 @@ export function gameplayCasesForBackend(geyser: boolean): GameplayCaseId[] {
           (id) =>
             !id.startsWith("anvil-") &&
             (id === "drop-item" || !id.startsWith("drop-")) &&
+            id !== "inventory-to-hotbar" &&
             id !== "offhand-close-cursor" &&
             id !== "command-execute-completion" &&
             id !== "command-marker-completion" &&
@@ -401,14 +405,10 @@ async function shiftClickGui(
 
 /**
  * A point in an authored native workstation panel, which opens beside its recipe book at
- * UI scale 1 in the lab. Offsets use native units from the window center; the first hotbar slot is at (3, 70).
+ * the selected UI scale. Offsets use native units from the window center; the first hotbar slot is at (3, 70).
  */
-function nativePanelPoint(
-  window: { width: number; height: number },
-  dx: number,
-  dy: number,
-): [number, number] {
-  const scale = nativeContainerScale(window);
+function nativePanelPoint(window: ContainerWindow, dx: number, dy: number): [number, number] {
+  const scale = window.containerScale ?? nativeContainerScale(window);
   return [
     (window.width / 2 + dx * scale) / window.width,
     (window.height / 2 + dy * scale) / window.height,
@@ -1818,6 +1818,7 @@ async function driveGameplay(
       await uiKey(ui, "f");
       return;
     }
+    case "inventory-to-hotbar":
     case "drop-transfer":
     case "drop-custom-transfer":
     case "offhand-remove":
@@ -1826,21 +1827,41 @@ async function driveGameplay(
       if (transfer) await uiKey(ui, "q");
       await uiKey(ui, "e");
       try {
-        const window = await javaWindow(ui);
-        await waitForPanel(
-          () => nativePanelVisible(ui, window),
-          "The player inventory did not open.",
-        );
-        const click = nativePanelClick(ui, window);
-        if (transfer) await click(3, 70);
-        else await click(75, -13);
+        let window: ContainerWindow = await javaWindow(ui);
+        let native: ContainerWindow | undefined;
+        await waitForPanel(async () => {
+          for (const containerScale of containerScales(window)) {
+            const panel = { ...window, containerScale };
+            if (await nativePanelVisible(ui, panel)) {
+              native = panel;
+              return true;
+            }
+          }
+          const java = await javaInventoryViewport(window, async (x, y) =>
+            (await ui(["ui", "pixel", String(x), String(y), "--client", "java"]))
+              .trim()
+              .split(/\s+/u)
+              .map(Number),
+          );
+          if (!java) return false;
+          window = java;
+          return true;
+        }, "The player inventory did not open.");
+        const click = nativePanelClick(ui, native ?? window);
+        const main = () => (native ? click(3, 12) : clickGui(ui, window, 176, 166, 16, 92));
+        const hotbar = () => (native ? click(3, 70) : clickGui(ui, window, 176, 166, 16, 150));
+        const offhand = () => (native ? click(75, -13) : clickGui(ui, window, 176, 166, 85, 70));
+        if (id === "inventory-to-hotbar") await main();
+        else if (transfer) await hotbar();
+        else await offhand();
         await Bun.sleep(350);
         await capture?.("cursor");
         if (id === "offhand-close-cursor") {
           if (!start) throw new Error("Missing offhand cursor check.");
           await start();
         } else {
-          await click(3, 12);
+          if (id === "inventory-to-hotbar") await hotbar();
+          else await main();
           await Bun.sleep(500);
         }
       } finally {

@@ -68,6 +68,7 @@ That list also contains the [complex gameplay](#complex-gameplay) cases and the 
 | `command-time`, `command-completion`, `command-denied` | Submit `/time set day`, including Tab completion | Time changes for an allowed player and stays at night for a denied player. |
 | `command-execute-completion`, `command-marker-completion` | On Bedrock Dedicated Server, use Tab to complete `set` in `/execute run time set day` and `next` in `/time set day next` | Both commands change night to day. |
 | `respawn`, `dimension-change` | The pack kills or moves the player | The server reports a respawn or a change to the Nether while Java remains connected. |
+| `inventory-to-hotbar` | Move four emeralds from the first main inventory slot to the first hotbar slot on Bedrock Dedicated Server. | The source slot is empty and all four emeralds are in the first hotbar slot. |
 | `chest-transfer` | Move emeralds from a chest into the hotbar | The chest is empty and the player has four emeralds. |
 | `chest-authored-one-empty`, `chest-authored-one-merge` | Place and open the named probe chest, click an omitted slot, then activate its authored count-one slot. | Three source emeralds and both hidden diamonds remain. Exactly one emerald reaches the empty hotbar cell or merges into slot 15. |
 | `chest-rapid-transfer` | Shift-click emeralds and diamonds from two chest slots in quick succession | The chest is empty and the player has four emeralds and three diamonds. |
