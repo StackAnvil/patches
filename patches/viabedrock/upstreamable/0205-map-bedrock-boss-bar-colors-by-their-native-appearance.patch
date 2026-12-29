@@ -35,9 +35,19 @@ color for Add and Update_Style. The Update_Properties case goes
 straight to the return path. Reusing the style fields there
 recolored a green bar to red in a protocol 2259 replay.
 
-Keep the Java projection of the five defined overlay values. Fall
-back to the plain bar for an unknown overlay so Java never reads
-an invalid overlay ordinal.
+Read the overlay byte without projecting it to Java notches. The
+1.26.70.3 HUD at 0x1467c0c90 stores color but does not apply the
+overlay. With protocol 2259 overlay 1 on Add and 3 on Update_Style,
+the Bedrock client showed uninterrupted green and red progress on a
+gray background. Passing those ordinals through added dividers and
+a colored background in Java.
+
+Read the full protocol 2259 BossEventPacketPayload before mutating a
+bar or replying. Reject non-finite progress on Add and Update_Percent
+so it cannot reach HUD rendering. Bedrock 1.26.70.3 at 0x1479e95f0
+acknowledges registration changes only. A BDS 1.26.71.1 test with
+eight events confirmed no reply for an unknown actor or a duplicate
+Add and byte-exact defaults for both local registration replies.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBossBarTints.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBossBarTints.java
 new file mode 100644
@@ -133,7 +143,7 @@ index 0000000000000000000000000000000000000000..fcdc8e5c7f8ed3f257de9c91551a7292
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index 88c12f0f49474a0b10816bd6f2b77c679b00f87c..5d7d3a515e03457670a33d7577d02bd465c374fe 100644
+index 88c12f0f49474a0b10816bd6f2b77c679b00f87c..2bfb03fd815a754221334b72b386f6ea48720584 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 @@ -43,6 +43,7 @@ import net.lenni0451.mcstructs_bedrock.text.components.RootBedrockComponent;
@@ -225,25 +235,65 @@ index 88c12f0f49474a0b10816bd6f2b77c679b00f87c..5d7d3a515e03457670a33d7577d02bd4
                  bossEvent.write(Types.VAR_INT, bar.overlay()); // overlay
              }
              default -> {
-@@ -602,8 +660,8 @@ public final class HudPackets {
-             final String bossName = wrapper.read(BedrockTypes.STRING);
-             final String filteredBossName = wrapper.read(BedrockTypes.STRING); // filtered boss name
-             final float healthPercent = wrapper.read(BedrockTypes.FLOAT_LE);
+@@ -591,19 +649,29 @@ public final class HudPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.BOSS_EVENT, null, wrapper -> {
+             wrapper.cancel();
+-            final long bossEntityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // boss entity unique id
+-            final int rawUpdateType = wrapper.read(Types.BYTE); // update type
+-            final BossEventUpdateType updateType = BossEventUpdateType.getByValue(rawUpdateType);
+-            if (updateType == null) {
+-                ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Unknown BossEventUpdateType: " + rawUpdateType);
++            final long bossEntityUniqueId;
++            final BossEventUpdateType updateType;
++            final String bossName;
++            final String filteredBossName;
++            final float healthPercent;
++            final int color;
++            try {
++                bossEntityUniqueId = wrapper.read(BedrockTypes.VAR_LONG);
++                updateType = BossEventUpdateType.getByValue(wrapper.read(Types.BYTE));
++                bossName = wrapper.read(BedrockTypes.STRING);
++                filteredBossName = wrapper.read(BedrockTypes.STRING);
++                healthPercent = wrapper.read(BedrockTypes.FLOAT_LE);
++                color = wrapper.read(Types.BYTE) & 0xFF;
++                wrapper.read(Types.BYTE); // Bedrock always draws a continuous bar, regardless of the overlay.
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0 || updateType == null) {
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                return;
++            }
++            if ((updateType == BossEventUpdateType.Add || updateType == BossEventUpdateType.Update_Percent) && !Float.isFinite(healthPercent)) {
+                 return;
+             }
+-
+-            final String bossName = wrapper.read(BedrockTypes.STRING);
+-            final String filteredBossName = wrapper.read(BedrockTypes.STRING); // filtered boss name
+-            final float healthPercent = wrapper.read(BedrockTypes.FLOAT_LE);
 -            final int color = MathUtil.getOrFallback(wrapper.read(Types.BYTE), 0, 5, 0);
 -            final int overlay = wrapper.read(Types.BYTE);
-+            final int color = wrapper.read(Types.BYTE) & 0xFF;
-+            final int overlay = BossBarOverlay.getByValue(wrapper.read(Types.BYTE), BossBarOverlay.PROGRESS).getValue();
  
              final UserConnection user = wrapper.user();
              final Entity entity = user.get(EntityTracker.class).getEntityByUid(bossEntityUniqueId);
-@@ -646,16 +704,17 @@ public final class HudPackets {
+@@ -614,7 +682,7 @@ public final class HudPackets {
+             final NativeHudBossBars.Bar bar = bossBars.get(bossEntityUniqueId);
+             switch (updateType) {
+                 case Add -> {
+-                    if (!bossBars.add(bossEntityUniqueId, bossName, healthPercent, color, overlay)) {
++                    if (!bossBars.add(bossEntityUniqueId, bossName, healthPercent, color, BossBarOverlay.PROGRESS.getValue())) {
+                         return;
+                     }
+                     acknowledgeBossEvent(wrapper, bossEntityUniqueId, BossEventUpdateType.PlayerAdded, bossName, filteredBossName);
+@@ -646,16 +714,17 @@ public final class HudPackets {
                      }
                      bar.setName(bossName);
                  }
 -                case Update_Properties, Update_Style -> {
 +                case Update_Style -> {
                      if (bar != null) {
-                         bar.setStyle(color, overlay);
+-                        bar.setStyle(color, overlay);
++                        bar.setStyle(color, BossBarOverlay.PROGRESS.getValue());
                          if (entity.hasBossBar()) {
                              sendJavaBossEvent(user, entity, BossEventOperationType.UPDATE_STYLE, bar);
 +                            sendBossBarTints(user);
@@ -374,10 +424,10 @@ index 0000000000000000000000000000000000000000..450feb10bd339c24fb20fc816cd5928d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3166c86bbaf206e775eb98eb1f8aaf30d0dd1d2
+index 0000000000000000000000000000000000000000..75fcdd90c5100093723bd4cd6414c540e7c318c4
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,163 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -425,21 +475,51 @@ index 0000000000000000000000000000000000000000..a3166c86bbaf206e775eb98eb1f8aaf3
 +final class BossEventAcknowledgementTest {
 +
 +    private static final long LOCAL_PLAYER = 36357902279722580L;
++    // Galaxite's 1.26.60 load probe for the local player, and the official client's replies.
++    private static final String ADD = "a899caa2b9d49581010003c2a77203c2a772000000000000";
++    private static final String REMOVE = "a899caa2b9d4958101020000000000000000";
++    private static final String PLAYER_ADDED = "a899caa2b9d49581010103c2a77203c2a772000000000100";
++    private static final String PLAYER_REMOVED = "a899caa2b9d4958101030000000000000100";
++    private static final String UPDATE_PERCENT = "a899caa2b9d49581010400000000003f0000";
 +
 +    @Test
-+    void changesTheBarOnlyOnStyleUpdatesAndKeepsUnknownOverlaysOutOfJava() throws Exception {
++    void malformedBossEventsLeaveRegistrationAndProgressIntact() throws Exception {
++        final var fixture = new Fixture(LOCAL_PLAYER);
++        final var bars = fixture.user.get(NativeHudBossBars.class);
++        fixture.receive(ADD + "00");
++        fixture.receive(ADD.substring(0, ADD.length() - 2));
++        assertNull(bars.get(LOCAL_PLAYER));
++        assertTrue(fixture.sent.isEmpty());
++
++        fixture.receive(ADD);
++        fixture.receive(UPDATE_PERCENT + "00");
++        fixture.receive("a899caa2b9d49581010400000000c07f0000");
++        fixture.receive(REMOVE + "00");
++        assertEquals(0F, bars.get(LOCAL_PLAYER).progress());
++        assertEquals(List.of(PLAYER_ADDED), fixture.sent);
++
++        fixture.receive(UPDATE_PERCENT);
++        assertEquals(0.5F, bars.get(LOCAL_PLAYER).progress());
++        fixture.receive(REMOVE);
++        assertNull(bars.get(LOCAL_PLAYER));
++        assertEquals(List.of(PLAYER_ADDED, PLAYER_REMOVED), fixture.sent);
++    }
++
++    @Test
++    void keepsTheBarSmoothAndChangesColorOnlyOnStyleUpdates() throws Exception {
 +        final var fixture = new Fixture(LOCAL_PLAYER);
 +        final String actor = "a899caa2b9d4958101";
-+        fixture.receive(actor + "00014101420000003f0300");
++        fixture.receive(actor + "00014101420000003f0301");
 +        final var bar = fixture.user.get(NativeHudBossBars.class).get(LOCAL_PLAYER);
 +
++        assertEquals(0, bar.overlay());
 +        fixture.receive(actor + "060000000000000203");
 +        assertEquals(3, bar.color());
 +        assertEquals(0, bar.overlay());
 +
-+        fixture.receive(actor + "070000000000000102");
++        fixture.receive(actor + "070000000000000103");
 +        assertEquals(1, bar.color());
-+        assertEquals(2, bar.overlay());
++        assertEquals(0, bar.overlay());
 +
 +        fixture.receive(actor + "0700000000000002ff");
 +        assertEquals(2, bar.color());
@@ -462,7 +542,7 @@ index 0000000000000000000000000000000000000000..a3166c86bbaf206e775eb98eb1f8aaf3
 +                    ChannelStorage.class, new ChannelStorage());
 +            ConnectionFixtures.bindStorage(this.user, storage);
 +            when(this.user.has(any())).thenAnswer(call -> storage.containsKey(call.getArgument(0)));
-+            final var info = mock(ProtocolInfo.class);
++            final var info = mock(ProtocolInfo.class, RETURNS_DEEP_STUBS);
 +            when(info.getClientState()).thenReturn(State.PLAY);
 +            when(this.user.getProtocolInfo()).thenReturn(info);
 +        }
