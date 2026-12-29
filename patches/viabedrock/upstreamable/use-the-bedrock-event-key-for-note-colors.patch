@@ -13,11 +13,22 @@ Emit the Java note particle directly using the key divided by 24
 as the color input. Keep playback on LevelSoundEvent, which BDS
 1.26.71.1 sends separately on activation.
 
+Clients advertising native particles can use the authored note
+emitter. Bedrock 1.26.70.3 at 0x14651964e divides the key by 24,
+offsets the channels by thirds and truncates each phase to a 16-bit
+sine index. At 0x1465196ee it scales by 0.65 and adds 0.35 before
+binding variable.note_color. The vanilla note emitter consumes
+its r, g and b members. Preserve the Java packet as a fallback.
+
+In paired 2259 recordings at GUI scale two, the native path
+reproduced the green, purple, green sequence and the smaller
+authored particle size over the same block.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-index 173a0a82990caa816fb219bf9c36ca03dca878e9..be8278d6370b590b27f937d668d3bd47038eba80 100644
+index 173a0a82990caa816fb219bf9c36ca03dca878e9..4d5603614de6f0e8b73ba6dcacb625bd18516aa3 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-@@ -779,15 +779,19 @@ public final class WorldEffectPackets {
+@@ -779,15 +779,32 @@ public final class WorldEffectPackets {
                      }
                  }
                  case CustomBlockTags.NOTE_BLOCK -> {
@@ -39,16 +50,42 @@ index 173a0a82990caa816fb219bf9c36ca03dca878e9..be8278d6370b590b27f937d668d3bd47
 +                    final Particle note = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:note"));
 +                    final Position3f origin = new Position3f(position.x() + 0.5F, position.y() + 1.2F, position.z() + 0.5F);
 +                    PacketFactory.writeJavaLevelParticles(wrapper, origin, new BedrockMappingData.JavaParticle(note, data / 24F, 0F, 0F, 1F, 0));
++                    if (NativeParticlePlaybackMessage.supports(wrapper.user())) {
++                        final int dimension = chunkTracker.getDimension().ordinal();
++                        final float phase = data / 24F;
++                        final String variables = """
++                                [{"name":"variable.note_color","value":{"type":"member_array","value":[
++                                 {"name":"r","value":{"type":"float","value":%s}},
++                                 {"name":"g","value":{"type":"float","value":%s}},
++                                 {"name":"b","value":{"type":"float","value":%s}},
++                                 {"name":"a","value":{"type":"float","value":1.0}}]}}]"""
++                                .formatted(noteColor(phase), noteColor(phase + 1F / 3F), noteColor(phase + 2F / 3F));
++                        final var effect = new SpawnParticleEffect(dimension, SpawnParticleEffect.WORLD, origin, "minecraft:note_particle", variables);
++                        writeNativeParticle(wrapper, effect, origin, null, true);
++                    }
 +                    return;
                  }
                  case CustomBlockTags.MOB_SPAWNER -> {
                      if (type == 1) { // set spawn delay
+@@ -819,6 +836,12 @@ public final class WorldEffectPackets {
+         });
+     }
+ 
++    private static float noteColor(final float phase) {
++        // Bedrock truncates each channel's phase to a 16-bit sine table index.
++        final int index = (int) (phase * (float) Math.PI * 2F * 10430.378F) & 0xFFFF;
++        return 0.35F + 0.65F * (float) Math.sin(index * (2D * Math.PI / 65536D));
++    }
++
+     static void writeGroundDust(final PacketWrapper wrapper, final Entity actor) {
+         final float distance = actor.fallDistance();
+         if (!(distance >= 3F)) {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NoteBlockEventTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NoteBlockEventTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..52c97e928f2debfeb54d949717d6c152a5df0887
+index 0000000000000000000000000000000000000000..5d056f78739049694d2d2ca5b00726c04abdbb8e
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NoteBlockEventTest.java
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,119 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -79,10 +116,14 @@ index 0000000000000000000000000000000000000000..52c97e928f2debfeb54d949717d6c152
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import io.netty.buffer.Unpooled;
 +import java.util.Map;
++import net.raphimc.viabedrock.api.model.MolangVariables;
++import net.raphimc.viabedrock.api.model.NativeParticlePlaybackMessage;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
 +import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
 +import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
 +import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
@@ -106,6 +147,9 @@ index 0000000000000000000000000000000000000000..52c97e928f2debfeb54d949717d6c152
 +        final var states = mock(BlockStateRewriter.class);
 +        when(user.get(ChunkTracker.class)).thenReturn(chunks);
 +        when(user.get(BlockStateRewriter.class)).thenReturn(states);
++        final var channels = mock(ChannelStorage.class);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        when(chunks.getDimension()).thenReturn(Dimension.OVERWORLD);
 +        final var position = new BlockPosition(1, 111, 4);
 +        when(chunks.getBlockState(position)).thenReturn(7);
 +        when(states.tag(7)).thenReturn(CustomBlockTags.NOTE_BLOCK);
@@ -133,6 +177,27 @@ index 0000000000000000000000000000000000000000..52c97e928f2debfeb54d949717d6c152
 +                } finally {
 +                    input.release();
 +                }
++            }
++
++            when(channels.hasChannel(NativeParticlePlaybackMessage.CHANNEL)).thenReturn(true);
++            final var input = Unpooled.buffer();
++            try {
++                BedrockTypes.BLOCK_POSITION.write(input, position);
++                BedrockTypes.VAR_INT.write(input, 6);
++                BedrockTypes.VAR_INT.write(input, 12);
++                final var packet = new PacketWrapperImpl(ClientboundPackets26_4.BLOCK_EVENT, input, user);
++                handler.getValue().handle(packet);
++                final var message = packet.get(NativeParticlePlaybackMessage.TYPE, 0);
++                assertEquals("minecraft:note_particle", message.effect().identifier());
++                assertTrue(message.fallback().length > 0);
++                final var tint = message.variables().entries().getFirst();
++                assertEquals("variable.note_color", tint.name());
++                final var rgb = assertInstanceOf(MolangVariables.Members.class, tint.value()).entries();
++                assertEquals(0.35F, assertInstanceOf(MolangVariables.Scalar.class, rgb.get(0).value()).value(), 0.001F);
++                assertEquals(-0.213F, assertInstanceOf(MolangVariables.Scalar.class, rgb.get(1).value()).value(), 0.001F);
++                assertEquals(0.913F, assertInstanceOf(MolangVariables.Scalar.class, rgb.get(2).value()).value(), 0.001F);
++            } finally {
++                input.release();
 +            }
 +        } finally {
 +            particles.set(BedrockProtocol.MAPPINGS, previous);
