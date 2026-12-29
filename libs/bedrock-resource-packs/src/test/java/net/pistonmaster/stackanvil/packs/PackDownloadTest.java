@@ -35,4 +35,17 @@ final class PackDownloadTest {
         pack.verify();
         assertArrayEquals(bytes, pack.data());
     }
+
+    @Test
+    void malformedChunksCannotOverwriteNeighborsOrCompleteAnArchiveWithHoles() {
+        var pack = new PackDownload<>(new byte[32], false, "resources", 2, new boolean[3], new byte[5]);
+        assertFalse(pack.acceptDataChunk(1, new byte[]{3, 4}));
+        assertThrows(IndexOutOfBoundsException.class, () -> pack.acceptDataChunk(0, new byte[]{1, 2, 9}));
+        assertThrows(IndexOutOfBoundsException.class, () -> pack.acceptDataChunk(0, new byte[]{1}));
+        assertThrows(IndexOutOfBoundsException.class, () -> pack.acceptDataChunk(2, new byte[0]));
+        assertArrayEquals(new byte[]{0, 0, 3, 4, 0}, pack.data());
+        assertFalse(pack.acceptDataChunk(0, new byte[]{1, 2}));
+        assertTrue(pack.acceptDataChunk(2, new byte[]{5}));
+        assertArrayEquals(new byte[]{1, 2, 3, 4, 5}, pack.data());
+    }
 }

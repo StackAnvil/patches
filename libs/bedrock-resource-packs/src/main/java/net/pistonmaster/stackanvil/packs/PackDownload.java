@@ -70,7 +70,12 @@ public class PackDownload<T> {
             throw new IllegalStateException("Received duplicate chunk");
         }
 
-        System.arraycopy(data, 0, this.data, Math.toIntExact(chunk * this.chunkSize), data.length);
+        final int offset = Math.toIntExact(chunk * this.chunkSize);
+        final long expected = Math.min(this.chunkSize, this.data.length - offset);
+        if (data.length != expected) {
+            throw new IndexOutOfBoundsException("Expected " + expected + " bytes for chunk " + chunk + ", got " + data.length);
+        }
+        System.arraycopy(data, 0, this.data, offset, data.length);
         this.receivedChunks[index] = true;
         if (index < this.nextRequest) {
             this.pendingRequests--;

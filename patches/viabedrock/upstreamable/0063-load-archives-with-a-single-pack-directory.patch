@@ -8,6 +8,8 @@ Request identity encoding in a single GET. CubeCraft serves plain ZIP bytes labe
 
 Delegate chunk verification and download limits to bedrock-resource-packs.
 
+Packet 82 in protocol 2259 supplies a file size and a chunk size. A zero-byte archive has no chunks to request and cannot finish through the chunk handler. Reject it before changing the tracker. Reserve only the increase when a descriptor repeats, so a failed replacement cannot discard accepted chunks or release their budget to a concurrent HTTP download.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
 index 001e7eaf96874faa181603bf4b5761b9591be321..6905a4e46794b341c37d3908baf38b0f55e1be72 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
@@ -75,10 +77,10 @@ index 001e7eaf96874faa181603bf4b5761b9591be321..6905a4e46794b341c37d3908baf38b0f
          connection.setRequestProperty("User-Agent", "libhttpclient/1.0.0.0");
          connection.setRequestProperty("Cache-Control", "no-cache");
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
-index e7e13ad370e528e277bc298bfbed41e088e1391d..ac89bd14cfe1af57a5d206afd3c5235668fdfb85 100644
+index e7e13ad370e528e277bc298bfbed41e088e1391d..9a0917594367aa42f4926cde4eda373ac4e63c54 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
-@@ -17,26 +17,58 @@
+@@ -17,26 +17,65 @@
   */
  package net.raphimc.viabedrock.protocol.storage;
  
@@ -114,15 +116,23 @@ index e7e13ad370e528e277bc298bfbed41e088e1391d..ac89bd14cfe1af57a5d206afd3c52356
 +
 +    /** Allocates a server-declared pack only while every pack of the connection stays within the download budget. */
      public Download add(final String key, final long size, final long chunkSize, final byte[] hash, final boolean premium, final PackType type) {
+-        final Download download = new Download(hash, premium, type, chunkSize, new boolean[Math.toIntExact((long) Math.ceil((double) size / chunkSize))], new byte[Math.toIntExact(size)]);
 +        if (chunkSize <= 0) {
 +            throw new IllegalStateException("Invalid resource pack chunk size");
 +        }
-+        final Download replaced = this.downloads.remove(key);
-+        if (replaced != null) {
-+            this.release(replaced.data().length);
++        if (size <= 0 || size > Integer.MAX_VALUE) {
++            throw new IllegalStateException("Invalid resource pack size");
 +        }
-+        this.reserve(size);
-         final Download download = new Download(hash, premium, type, chunkSize, new boolean[Math.toIntExact((long) Math.ceil((double) size / chunkSize))], new byte[Math.toIntExact(size)]);
++        final Download replaced = this.downloads.get(key);
++        final long delta = size - (replaced != null ? replaced.data().length : 0);
++        if (delta > 0) {
++            this.reserve(delta);
++        }
++        final int chunks = Math.toIntExact(Math.ceilDiv(size, chunkSize));
++        final Download download = new Download(hash, premium, type, chunkSize, new boolean[chunks], new byte[Math.toIntExact(size)]);
++        if (delta < 0) {
++            this.release(-delta);
++        }
          this.downloads.put(key, download);
          return download;
      }
@@ -139,7 +149,7 @@ index e7e13ad370e528e277bc298bfbed41e088e1391d..ac89bd14cfe1af57a5d206afd3c52356
      public Download get(final String key) {
          return this.downloads.get(key);
      }
-@@ -46,62 +78,10 @@ public class ResourcePackDownloadTracker implements StorableObject {
+@@ -46,62 +85,10 @@ public class ResourcePackDownloadTracker implements StorableObject {
      }
  
      /** Chunk assembly is owned by the event loop; a completed buffer is read only by its decoder. */
@@ -204,14 +214,15 @@ index e7e13ad370e528e277bc298bfbed41e088e1391d..ac89bd14cfe1af57a5d206afd3c52356
          }
  
          /** Retained for integrations using synchronous decoding; packet handlers use acceptDataChunk. */
-@@ -110,53 +90,34 @@ public class ResourcePackDownloadTracker implements StorableObject {
+@@ -110,53 +97,34 @@ public class ResourcePackDownloadTracker implements StorableObject {
          }
  
          public ResourcePack verifyAndParse() {
 -            if (!this.isComplete()) {
 -                throw new IllegalStateException("Resource pack data is incomplete");
 -            }
--            try {
++            this.verify();
+             try {
 -                final MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
 -                final byte[] hash = sha256.digest(this.data);
 -                if (!Arrays.equals(hash, this.hash)) {
@@ -220,8 +231,7 @@ index e7e13ad370e528e277bc298bfbed41e088e1391d..ac89bd14cfe1af57a5d206afd3c52356
 -            } catch (final Throwable e) {
 -                throw new RuntimeException("Failed to verify data hash", e);
 -            }
-+            this.verify();
-             try {
+-            try {
 -                return new ResourcePack(new ZipContent(this.data));
 +                return new ResourcePack(new ZipContent(this.data()));
              } catch (final Throwable e) {
@@ -366,7 +376,7 @@ index 0000000000000000000000000000000000000000..92ce4490a3d337da8220a0cd70317420
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
-index 92ae240c68a19df3a974dbf02395083741b98dc3..1457a37cd1910059e85d9cd66895b3d86d9efadf 100644
+index 92ae240c68a19df3a974dbf02395083741b98dc3..37be8edfb15eebcdeacdd5cbcde30d17ffb1f035 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
 @@ -33,6 +33,21 @@ import static org.junit.jupiter.api.Assertions.*;
@@ -391,10 +401,28 @@ index 92ae240c68a19df3a974dbf02395083741b98dc3..1457a37cd1910059e85d9cd66895b3d8
      @Test
      void largeDownloadsRefillOneRequestPerAcceptedChunkEvenWhenRepliesArriveOutOfOrder() {
          final var tracker = new ResourcePackDownloadTracker();
-@@ -136,6 +151,20 @@ class ResourcePackDownloadTrackerTest {
+@@ -136,6 +151,38 @@ class ResourcePackDownloadTrackerTest {
          assertArrayEquals(new byte[]{1, 2, 3}, download.processDataChunk(0, archive).content().get("payload"));
      }
  
++    @Test
++    void rejectedReplacementPreservesReceivedChunksAndTheirBudget() {
++        final var tracker = new ResourcePackDownloadTracker(6);
++        final var first = tracker.add("pack", 4, 2, new byte[32], false, PackType.Resources);
++        assertFalse(first.acceptDataChunk(0, new byte[]{1, 2}));
++        tracker.reserve(2);
++        assertThrows(IllegalStateException.class, () -> tracker.add("pack", 5, 2, new byte[32], false, PackType.Resources));
++        assertSame(first, tracker.get("pack"));
++        assertThrows(IllegalStateException.class, () -> tracker.reserve(1));
++        assertThrows(IllegalStateException.class, () -> tracker.add("pack", 0, 2, new byte[32], false, PackType.Resources));
++        assertTrue(tracker.get("pack").acceptDataChunk(1, new byte[]{3, 4}));
++        assertArrayEquals(new byte[]{1, 2, 3, 4}, first.data());
++
++        tracker.add("pack", 1, 2, new byte[32], false, PackType.Resources);
++        tracker.reserve(3);
++        assertThrows(IllegalStateException.class, () -> tracker.reserve(1));
++    }
++
 +    @Test
 +    void packsOfOneConnectionShareTheDownloadLimitBeforeAllocating() {
 +        final var tracker = new ResourcePackDownloadTracker(100);
