@@ -15,6 +15,17 @@ player slot at 0x147a53a10, which supplies three interpolation steps at
 known vehicle and head-only movement must not start a walk. Preserve
 the absolute/delta cache and the countdown of an interrupted effect.
 
+Apply the same movement clock to the optional LevelSoundEvent fire
+position. In 1.26.70.3 the client at 0x1479d4fd0 drops unresolved
+actors and holds ten sound records per actor, separate from actor
+events. The sound system at 0x14772f9a0 uses the same half-block
+target and current-position comparisons and countdown.
+
+Queue the original playback coordinates and arguments separately
+from the trigger point. Recheck actor identity on release and replay
+without the trigger to avoid requeueing or consuming local sound
+predictions before the event is due.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeMovementSources.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeMovementSources.java
 index 1ad4506657eede77cebb83244f1e71dce144fa13..b89cfdba9e30037a4a988de644c312414083cea0 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeMovementSources.java
@@ -32,7 +43,7 @@ index 1ad4506657eede77cebb83244f1e71dce144fa13..b89cfdba9e30037a4a988de644c31241
          if (next.action() == ActorSpatialCommand.Action.CLEAR_INTERPOLATION) {
              this.interpolation = Interpolation.EMPTY;
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
-index 6539b7aced7e3ec73cf97fa5257dc51b61e41bc6..786ddbd0ad3bc3d70795631be7ffd23411261a66 100644
+index 6539b7aced7e3ec73cf97fa5257dc51b61e41bc6..142d0df5b6a0ae4dbee9495526fce2ee0c8a6cfd 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 @@ -118,6 +118,7 @@ public class Entity {
@@ -43,7 +54,7 @@ index 6539b7aced7e3ec73cf97fa5257dc51b61e41bc6..786ddbd0ad3bc3d70795631be7ffd234
      private long spatialRevision;
      private ActorSpatialCommand publishedSpatialCommand;
      /**
-@@ -194,8 +195,39 @@ public class Entity {
+@@ -194,8 +195,58 @@ public class Entity {
          }
      }
  
@@ -59,31 +70,50 @@ index 6539b7aced7e3ec73cf97fa5257dc51b61e41bc6..786ddbd0ad3bc3d70795631be7ffd234
 +    }
 +
 +    public final void queueActorEvent(final short event, final int data, final Position3f position) {
-+        this.synchedEvents().enqueue(event, data, position);
++        this.synchedEvents().enqueueEvent(position, () -> this.fireActorEvent(event, data));
 +    }
 +
-+    private void fireActorEvent(final SynchedActorEvents.Pending entry) {
++    public final void queueSoundEvent(final Position3f fireAt, final String sound, final Position3f position, final int data,
++                                      final String identifier, final boolean baby, final boolean global) {
++        this.synchedEvents().enqueueSound(fireAt, () -> {
++            if (this.user.get(EntityTracker.class).getEntityByUid(this.uniqueId()) != this) {
++                return;
++            }
++            final PacketWrapper packet = PacketWrapper.create(ClientboundBedrockPackets.LEVEL_SOUND_EVENT, this.user);
++            packet.write(BedrockTypes.STRING, sound);
++            packet.write(BedrockTypes.POSITION_3F, position);
++            packet.write(BedrockTypes.VAR_INT, data);
++            packet.write(BedrockTypes.STRING, identifier);
++            packet.write(Types.BOOLEAN, baby);
++            packet.write(Types.BOOLEAN, global);
++            packet.write(BedrockTypes.LONG_LE, this.uniqueId());
++            packet.write(BedrockTypes.OPTIONAL_POSITION_3F, null);
++            packet.send(BedrockProtocol.class, false);
++        });
++    }
++
++    private void fireActorEvent(final short event, final int data) {
 +        if (this.user.get(EntityTracker.class).getEntityByRid(this.runtimeId) != this) {
 +            return;
 +        }
 +        // Re-enter the normal event handler with no position so it reads current metadata exactly once.
 +        final PacketWrapper packet = PacketWrapper.create(ClientboundBedrockPackets.ENTITY_EVENT, this.user);
 +        packet.write(BedrockTypes.UNSIGNED_VAR_LONG, this.runtimeId);
-+        packet.write(Types.UNSIGNED_BYTE, entry.event);
-+        packet.write(BedrockTypes.VAR_INT, entry.data);
++        packet.write(Types.UNSIGNED_BYTE, event);
++        packet.write(BedrockTypes.VAR_INT, data);
 +        packet.write(BedrockTypes.OPTIONAL_POSITION_3F, null);
 +        packet.send(BedrockProtocol.class, false);
 +    }
 +
      public void tick() {
          this.age++;
-+        if (this.synchedEvents != null && this.synchedEvents.tick(this::fireActorEvent)) {
++        if (this.synchedEvents != null && this.synchedEvents.tick()) {
 +            this.synchedEvents = null;
 +        }
          this.tickClientSounds();
      }
  
-@@ -389,6 +421,7 @@ public class Entity {
+@@ -389,6 +440,7 @@ public class Entity {
      }
  
      public void remove() {
@@ -91,7 +121,7 @@ index 6539b7aced7e3ec73cf97fa5257dc51b61e41bc6..786ddbd0ad3bc3d70795631be7ffd234
          if (this.publishedNativeState != null && this.nativeStateAvailable()) {
              this.sendNativeActorMessage(new NativeActorMessage.Remove(this.javaUuid(), this.nativeLifetime, this instanceof ClientPlayerEntity));
              this.publishedNativeState = null;
-@@ -593,12 +626,19 @@ public class Entity {
+@@ -593,12 +645,19 @@ public class Entity {
          this.admittedMovementFlags = flags;
          this.admittedInterpolationTicks = interpolationTicks;
          this.spatialRevision = Math.incrementExact(this.spatialRevision);
@@ -113,10 +143,10 @@ index 6539b7aced7e3ec73cf97fa5257dc51b61e41bc6..786ddbd0ad3bc3d70795631be7ffd234
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEvents.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEvents.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..33ff3492191be239d5e2a604e22276a946b99a4d
+index 0000000000000000000000000000000000000000..734955209b0028fecf11c9177e5cde9b9b82b76c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEvents.java
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,119 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -142,14 +172,14 @@ index 0000000000000000000000000000000000000000..33ff3492191be239d5e2a604e22276a9
 +
 +import java.util.ArrayList;
 +import java.util.List;
-+import java.util.function.Consumer;
 +
-+/** ClientSynchedActorEventComponent. Each event follows its own interpolation countdown. */
++/** Actor events and sounds have separate capacities and share the movement sample. */
 +final class SynchedActorEvents {
 +
 +    private static final int CAPACITY = 10;
 +    private static final float RADIUS = 0.5F;
-+    private final List<Pending> pending = new ArrayList<>();
++    private final List<Pending> events = new ArrayList<>();
++    private final List<Pending> sounds = new ArrayList<>();
 +    private NativeMovementSources movement;
 +    private Position3f current;
 +
@@ -171,30 +201,27 @@ index 0000000000000000000000000000000000000000..33ff3492191be239d5e2a604e22276a9
 +        this.movement = null;
 +    }
 +
-+    void enqueue(final short event, final int data, final Position3f position) {
-+        if (this.pending.size() == CAPACITY) {
-+            this.pending.removeFirst();
-+        }
-+        this.pending.add(new Pending(event, data, position));
++    void enqueueEvent(final Position3f position, final Runnable fire) {
++        enqueue(this.events, position, fire);
 +    }
 +
-+    boolean tick(final Consumer<Pending> fire) {
++    void enqueueSound(final Position3f position, final Runnable fire) {
++        enqueue(this.sounds, position, fire);
++    }
++
++    private static void enqueue(final List<Pending> queue, final Position3f position, final Runnable fire) {
++        if (queue.size() == CAPACITY) {
++            queue.removeFirst();
++        }
++        queue.add(new Pending(position, fire));
++    }
++
++    boolean tick() {
 +        final var interpolation = this.movement == null ? NativeMovementSources.Interpolation.EMPTY : this.movement.interpolation();
 +        final int steps = interpolation.positionSteps();
 +        final Position3f target = interpolation.target();
-+        for (final var iterator = this.pending.iterator(); iterator.hasNext(); ) {
-+            final Pending entry = iterator.next();
-+            if (steps > entry.remaining && entry.remaining != 0 && steps > 0
-+                    && entry.position.distanceTo(target) <= RADIUS && entry.position.distanceTo(this.current) > RADIUS) {
-+                entry.remaining = steps + 1;
-+            }
-+            if (entry.remaining > 0) {
-+                entry.remaining--;
-+            } else {
-+                iterator.remove();
-+                fire.accept(entry);
-+            }
-+        }
++        this.tick(this.events, steps, target);
++        this.tick(this.sounds, steps, target);
 +        if (this.movement != null && steps <= 0) {
 +            this.movement = null;
 +        } else if (steps > 0) {
@@ -206,20 +233,36 @@ index 0000000000000000000000000000000000000000..33ff3492191be239d5e2a604e22276a9
 +                this.movement = null;
 +            }
 +        }
-+        return this.pending.isEmpty() && this.movement == null;
++        return this.events.isEmpty() && this.sounds.isEmpty() && this.movement == null;
 +    }
 +
-+    static final class Pending {
-+        final short event;
-+        final int data;
++    private void tick(final List<Pending> queue, final int steps, final Position3f target) {
++        for (final var iterator = queue.iterator(); iterator.hasNext(); ) {
++            final Pending entry = iterator.next();
++            if (steps > entry.remaining && entry.remaining != 0 && steps > 0
++                    && entry.position.distanceTo(target) <= RADIUS && entry.position.distanceTo(this.current) > RADIUS) {
++                entry.remaining = steps + 1;
++            }
++            if (entry.remaining > 0) {
++                entry.remaining--;
++            } else {
++                iterator.remove();
++                entry.fire.run();
++            }
++        }
++    }
++
++    private static final class Pending {
++
 +        private final Position3f position;
++        private final Runnable fire;
 +        private int remaining = -1;
 +
-+        private Pending(final short event, final int data, final Position3f position) {
-+            this.event = event;
-+            this.data = data;
++        private Pending(final Position3f position, final Runnable fire) {
 +            this.position = position;
++            this.fire = fire;
 +        }
++
 +    }
 +
 +}
@@ -262,12 +305,33 @@ index a21315f12ed4c0b007fa383b71f26fe443f28d79..55bd77af29b41c9d7d4b98d036b80771
              entity.setPosition(position);
              entity.setRotation(rotation);
              entity.setOnGround(onGround);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index f710a34614437bb0ca7975cd88006c64a9f13298..568278f0e10b56c72ba014953ed106750981f9f5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -249,7 +249,15 @@ public final class WorldEffectPackets {
+             final boolean isBabyMob = wrapper.read(Types.BOOLEAN); // is baby mob
+             final boolean isGlobal = wrapper.read(Types.BOOLEAN); // is global sound
+             final long actorUniqueId = wrapper.read(BedrockTypes.LONG_LE); // entity unique id
+-            wrapper.read(BedrockTypes.OPTIONAL_POSITION_3F); // fire at position
++            final Position3f fireAt = wrapper.read(BedrockTypes.OPTIONAL_POSITION_3F);
++            if (fireAt != null) {
++                final Entity actor = wrapper.user().get(EntityTracker.class).getEntityByUid(actorUniqueId);
++                if (actor != null) {
++                    actor.queueSoundEvent(fireAt, soundEvent, position, data, entityIdentifier, isBabyMob, isGlobal);
++                }
++                wrapper.cancel();
++                return;
++            }
+ 
+             final BlockInteractionSoundTracker soundTracker = wrapper.user().get(BlockInteractionSoundTracker.class);
+             final ClientPlayerEntity localPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEventsTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEventsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eed64ef10e0ef0b7599672c3e6126fe60b76d0ac
+index 0000000000000000000000000000000000000000..23482ccc76c6cf8d6f2944ac5bc1c398adc80948
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEventsTest.java
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,201 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -287,9 +351,23 @@ index 0000000000000000000000000000000000000000..eed64ef10e0ef0b7599672c3e6126fe6
 + */
 +package net.raphimc.viabedrock.api.model.entity;
 +
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.model.ActorSpatialCommand;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.packet.WorldEffectPackets;
++import net.raphimc.viabedrock.protocol.storage.BlockInteractionSoundTracker;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +
 +import java.util.ArrayList;
 +import java.util.List;
@@ -298,6 +376,7 @@ index 0000000000000000000000000000000000000000..eed64ef10e0ef0b7599672c3e6126fe6
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.*;
 +
 +final class SynchedActorEventsTest {
 +
@@ -306,11 +385,65 @@ index 0000000000000000000000000000000000000000..eed64ef10e0ef0b7599672c3e6126fe6
 +    private final List<Integer> delivered = new ArrayList<>();
 +
 +    @Test
++    void releasesSoundsAtTheirOriginalPositionOnlyWhileTheActorIsCurrent() {
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        final var actor = new Entity(user, 91, 2, "minecraft:pig", 3, UUID.randomUUID(), EntityTypes26_4.PIG);
++        when(tracker.getEntityByUid(91L)).thenReturn(actor);
++        final var sound = mock(PacketWrapper.class);
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(ClientboundBedrockPackets.LEVEL_SOUND_EVENT, user)).thenReturn(sound);
++            actor.queueSoundEvent(TARGET, "step", Position3f.ZERO, 5, "minecraft:pig", true, false);
++            verifyNoInteractions(sound);
++            actor.tick();
++            verify(sound).write(BedrockTypes.POSITION_3F, Position3f.ZERO);
++            verify(sound).write(BedrockTypes.OPTIONAL_POSITION_3F, null);
++            verify(sound).write(BedrockTypes.LONG_LE, 91L);
++            verify(sound).send(BedrockProtocol.class, false);
++
++            actor.queueSoundEvent(TARGET, "step", Position3f.ZERO, 5, "minecraft:pig", true, false);
++            when(tracker.getEntityByUid(91L)).thenReturn(null);
++            actor.tick();
++            verify(sound, times(1)).send(BedrockProtocol.class, false);
++        }
++    }
++
++    @Test
++    void dropsPositionedSoundsForUnknownActorsBeforeConsumingLocalPredictions() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        WorldEffectPackets.register(protocol);
++        final var packet = ClientboundBedrockPackets.LEVEL_SOUND_EVENT;
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(packet), eq(ClientboundPackets26_4.SOUND), handler.capture());
++        final var user = mock(UserConnection.class);
++        when(user.get(EntityTracker.class)).thenReturn(mock(EntityTracker.class));
++        final var predictions = mock(BlockInteractionSoundTracker.class);
++        when(user.get(BlockInteractionSoundTracker.class)).thenReturn(predictions);
++        when(predictions.consumeLocallyPlayed("step", Position3f.ZERO)).thenReturn(true);
++        final var buffer = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING.write(buffer, "step");
++            BedrockTypes.POSITION_3F.write(buffer, Position3f.ZERO);
++            BedrockTypes.VAR_INT.write(buffer, 5);
++            BedrockTypes.STRING.write(buffer, "minecraft:pig");
++            buffer.writeBoolean(false).writeBoolean(false).writeLongLE(91L);
++            BedrockTypes.OPTIONAL_POSITION_3F.write(buffer, TARGET);
++            final var wrapper = new PacketWrapperImpl(packet, buffer, user);
++            handler.getValue().handle(wrapper);
++            assertTrue(wrapper.isCancelled());
++            verifyNoInteractions(predictions);
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
 +    void delaysOnlyMatchingDestinationsAndLetsOtherEventsPass() {
 +        this.move(Position3f.ZERO, 3, 1);
-+        this.events.enqueue((short) 2, 1, TARGET.add(0, 0.5F, 0));
-+        this.events.enqueue((short) 2, 2, TARGET.add(0, 0.501F, 0));
-+        this.events.enqueue((short) 2, 3, TARGET);
++        this.enqueue(1, TARGET.add(0, 0.5F, 0));
++        this.enqueue(2, TARGET.add(0, 0.501F, 0));
++        this.enqueue(3, TARGET);
 +        assertFalse(this.tick());
 +        assertEquals(List.of(2), this.delivered);
 +        for (int tick = 0; tick < 3; tick++) {
@@ -326,10 +459,10 @@ index 0000000000000000000000000000000000000000..eed64ef10e0ef0b7599672c3e6126fe6
 +        final var initial = new ActorSpatialCommand(ActorSpatialCommand.Action.MOVE, 1, new UUID(0, 1), new UUID(0, 2),
 +                false, 0, Position3f.ZERO, (short) 0, 0, false, true, false, 0);
 +        this.events.movePlayer(initial, Position3f.ZERO, TARGET);
-+        this.events.enqueue((short) 21, 1, TARGET);
++        this.enqueue(1, TARGET);
 +        this.tick();
 +        this.events.clearInterpolation();
-+        this.events.enqueue((short) 21, 2, Position3f.ZERO);
++        this.enqueue(2, Position3f.ZERO);
 +        this.tick();
 +        this.tick();
 +        this.tick();
@@ -342,7 +475,7 @@ index 0000000000000000000000000000000000000000..eed64ef10e0ef0b7599672c3e6126fe6
 +    void nearbyActorsDoNotWaitAndOverflowDropsOnlyTheOldest() {
 +        this.move(TARGET.add(-0.5F, 0, 0), 5, 1);
 +        for (int id = 0; id <= 10; id++) {
-+            this.events.enqueue((short) 2, id, TARGET);
++            this.enqueue(id, TARGET);
 +        }
 +        this.tick();
 +        assertEquals(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), this.delivered);
@@ -354,7 +487,7 @@ index 0000000000000000000000000000000000000000..eed64ef10e0ef0b7599672c3e6126fe6
 +    @Test
 +    void extendsAnActiveDelayButNeverRestartsAnExpiredOne() {
 +        this.move(Position3f.ZERO, 3, 1);
-+        this.events.enqueue((short) 2, -42, TARGET);
++        this.enqueue(-42, TARGET);
 +        this.tick();
 +        this.move(Position3f.ZERO, 4, 2);
 +        this.tick();
@@ -367,8 +500,31 @@ index 0000000000000000000000000000000000000000..eed64ef10e0ef0b7599672c3e6126fe6
 +        assertEquals(List.of(-42), this.delivered);
 +    }
 +
++    @Test
++    void queuedSoundsWaitForMovementWithoutEvictingActorEvents() {
++        this.move(Position3f.ZERO, 3, 1);
++        this.enqueue(-1, Position3f.ZERO);
++        for (int id = 0; id <= 10; id++) {
++            final int sound = id;
++            this.events.enqueueSound(sound == 10 ? TARGET : Position3f.ZERO, () -> this.delivered.add(sound));
++        }
++        this.tick();
++        assertEquals(List.of(-1, 1, 2, 3, 4, 5, 6, 7, 8, 9), this.delivered);
++        this.delivered.clear();
++        for (int tick = 0; tick < 3; tick++) {
++            this.tick();
++        }
++        assertTrue(this.delivered.isEmpty());
++        assertTrue(this.tick());
++        assertEquals(List.of(10), this.delivered);
++    }
++
++    private void enqueue(final int id, final Position3f position) {
++        this.events.enqueueEvent(position, () -> this.delivered.add(id));
++    }
++
 +    private boolean tick() {
-+        return this.events.tick(entry -> this.delivered.add(entry.data));
++        return this.events.tick();
 +    }
 +
 +    private void move(final Position3f position, final int steps, final long revision) {
