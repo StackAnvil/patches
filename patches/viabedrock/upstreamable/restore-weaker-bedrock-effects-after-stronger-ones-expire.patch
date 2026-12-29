@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:36:05 +0100
+Subject: [PATCH] fix(effects): restore weaker Bedrock effects after stronger
+ ones expire
+
+Bedrock 1.26.70.3 calls 0x140c9c410 for an occupied effect slot. Compare amplifier before duration, treat -1 as infinite, and keep the latest flags at equal strength without shortening the timer. The same merge runs for a replayed event via 0x14140e3a0.
+
+A weaker effect can arrive first or second. Keep longer effects by amplifier, count down their remaining time and promote the strongest survivor. Clear the whole stack on explicit removal. Only bind a prediction tick when the packet produces a Java update.
+
+Protocol 2259 controls on BDS 1.26.71.1 showed an indefinite Hunger effect surviving a short ambient replacement and Haste returning to its weaker nonambient state after a stronger effect ended.
+
+Apply 1.26.70.3's local clock rule at 0x14523af10 for updates outside
+the replay window. Leave retained events to prediction replay and
+preserve untimed, infinite, future and remote effects. In the BDS
+1.26.71.1 test an old tick-1 Hunger update with a 60-tick duration
+left the existing indefinite effect and its nonambient border intact.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
+index e130d0de5058a264b3331f51cca95d16d79145e2..9925dd284aea2f9b118e03ea5b2a0b7d3d4153ae 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
+@@ -45,6 +45,7 @@ public class LivingEntity extends Entity {
+ 
+     protected final Map<String, EntityAttribute> attributes = new HashMap<>();
+     protected final Map<String, EntityEffect> effects = new HashMap<>();
++    private final Map<String, NavigableMap<Integer, EntityEffect>> hiddenEffects = new HashMap<>();
+ 
+     public LivingEntity(final UserConnection user, final long uniqueId, final long runtimeId, final String type, final int javaId, final UUID javaUuid, final EntityTypes26_4 javaType) {
+         super(user, uniqueId, runtimeId, type, javaId, javaUuid, javaType);
+@@ -55,14 +56,26 @@ public class LivingEntity extends Entity {
+     public void tick() {
+         super.tick();
+ 
+-        final Set<String> effectsToRemove = new HashSet<>();
+-        for (EntityEffect effect : this.effects.values()) {
+-            if (effect.duration().get() != -1 && effect.duration().decrementAndGet() <= 0) {
+-                effectsToRemove.add(effect.identifier());
++        // Weaker effects continue counting down while a stronger one is visible.
++        for (final var hidden : this.hiddenEffects.values()) {
++            hidden.values().removeIf(LivingEntity::tickEffect);
++        }
++        final Set<String> expired = new HashSet<>();
++        for (final EntityEffect effect : this.effects.values()) {
++            if (tickEffect(effect)) {
++                expired.add(effect.identifier());
+             }
+         }
+-        // Bedrock client removes effects clientside, but Java Edition doesn't, so we need to send a remove packet for each effect
+-        for (String identifier : effectsToRemove) {
++        for (final String identifier : expired) {
++            final var hidden = this.hiddenEffects.get(identifier);
++            if (hidden != null && !hidden.isEmpty()) {
++                final EntityEffect next = hidden.pollLastEntry().getValue();
++                this.effects.put(identifier, next);
++                final PacketWrapper update = PacketWrapper.create(ClientboundPackets26_4.UPDATE_MOB_EFFECT, this.user);
++                this.writeEffect(next, update, false);
++                update.send(BedrockProtocol.class);
++                continue;
++            }
+             final PacketWrapper removeMobEffect = PacketWrapper.create(ClientboundPackets26_4.REMOVE_MOB_EFFECT, this.user);
+             this.removeEffect(identifier, removeMobEffect);
+             removeMobEffect.send(BedrockProtocol.class);
+@@ -135,10 +148,28 @@ public class LivingEntity extends Entity {
+         packet.send(BedrockProtocol.class);
+     }
+ 
++    private static boolean tickEffect(final EntityEffect effect) {
++        return effect.duration().get() != -1 && effect.duration().decrementAndGet() <= 0;
++    }
++
++    private static boolean outlasts(final EntityEffect first, final EntityEffect second) {
++        final int duration = first.duration().get();
++        final int other = second.duration().get();
++        return other != -1 && (duration == -1 || duration > other);
++    }
++
++    private void hideEffect(final EntityEffect effect) {
++        final var hidden = this.hiddenEffects.computeIfAbsent(effect.identifier(), ignored -> new TreeMap<>());
++        final EntityEffect previous = hidden.putIfAbsent(effect.amplifier(), effect);
++        if (previous != null && outlasts(effect, previous)) {
++            previous.duration().set(effect.duration().get());
++        }
++    }
++
+     public final void sendEffects() {
+         for (EntityEffect effect : this.effects.values()) {
+             final PacketWrapper updateMobEffect = PacketWrapper.create(ClientboundPackets26_4.UPDATE_MOB_EFFECT, this.user);
+-            this.updateEffect(effect, updateMobEffect, false);
++            this.writeEffect(effect, updateMobEffect, false);
+             updateMobEffect.send(BedrockProtocol.class);
+         }
+     }
+@@ -148,7 +179,28 @@ public class LivingEntity extends Entity {
+      *              darkness in over about one second and nausea over several seconds after an add event.
+      */
+     public final void updateEffect(final EntityEffect effect, final PacketWrapper javaEffect, final boolean blend) {
++        final EntityEffect active = this.effects.get(effect.identifier());
++        if (active != null) {
++            if (effect.amplifier() < active.amplifier()) {
++                if (outlasts(effect, active)) {
++                    this.hideEffect(effect);
++                }
++                javaEffect.cancel();
++                return;
++            }
++            if (outlasts(active, effect)) {
++                if (effect.amplifier() == active.amplifier()) {
++                    effect.duration().set(active.duration().get());
++                } else {
++                    this.hideEffect(active);
++                }
++            }
++        }
+         this.effects.put(effect.identifier(), effect);
++        this.writeEffect(effect, javaEffect, blend);
++    }
++
++    private void writeEffect(final EntityEffect effect, final PacketWrapper javaEffect, final boolean blend) {
+         javaEffect.write(Types.VAR_INT, this.javaId); // entity id
+         javaEffect.write(Types.VAR_INT, BedrockProtocol.MAPPINGS.getJavaEffects().get(BedrockProtocol.MAPPINGS.getBedrockToJavaEffects().get(effect.identifier()))); // effect id
+         javaEffect.write(Types.VAR_INT, effect.amplifier()); // amplifier
+@@ -168,12 +220,14 @@ public class LivingEntity extends Entity {
+ 
+     public final void removeEffect(final String identifier, final PacketWrapper javaEffect) {
+         this.effects.remove(identifier);
++        this.hiddenEffects.remove(identifier);
+         javaEffect.write(Types.VAR_INT, this.javaId); // entity id
+         javaEffect.write(Types.VAR_INT, BedrockProtocol.MAPPINGS.getJavaEffects().get(BedrockProtocol.MAPPINGS.getBedrockToJavaEffects().get(identifier))); // effect id
+     }
+ 
+     public final void clearEffects() {
+         this.effects.clear();
++        this.hiddenEffects.clear();
+     }
+ 
+     public boolean isDead() {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index faa1f2f9793be07796d1fe599fb260b454e3f0f8..469f02f59fd6a4a52205d45b529673270e3f36fc 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -1041,21 +1041,27 @@ public final class EntityPackets {
+                 wrapper.cancel();
+                 return;
+             }
+-            final EntityEffect effect = new EntityEffect(bedrockIdentifier, amplifier, duration, showParticles, ambient);
+-            if (event != MobEffectPacketPayload_Event.Invalid) {
+-                // Bind the Java update that follows to the packet tick.
+-                PlayerModeStorage.effectChanged(wrapper.user(), entityRuntimeId, tick);
+-            }
+             switch (event) {
+                 case Invalid -> wrapper.cancel();
+-                case Add -> livingEntity.updateEffect(effect, wrapper, true);
+-                case Update -> livingEntity.updateEffect(effect, wrapper, false);
++                case Add, Update -> {
++                    final int remaining = remainingEffectDuration(wrapper.user(), entityRuntimeId, tick, duration);
++                    if (remaining == 0 && duration > 0) {
++                        wrapper.cancel();
++                        return;
++                    }
++                    final EntityEffect effect = new EntityEffect(bedrockIdentifier, amplifier, remaining, showParticles, ambient);
++                    livingEntity.updateEffect(effect, wrapper, event == MobEffectPacketPayload_Event.Add);
++                }
+                 case Remove -> {
+                     wrapper.setPacketType(ClientboundPackets26_4.REMOVE_MOB_EFFECT);
+                     livingEntity.removeEffect(bedrockIdentifier, wrapper);
+                 }
+                 default -> throw new IllegalStateException("Unhandled MobEffectPacketPayload_Event: " + event);
+             }
++            if (!wrapper.isCancelled()) {
++                // A suppressed effect has no corresponding Java update to bind to this tick.
++                PlayerModeStorage.effectChanged(wrapper.user(), entityRuntimeId, tick);
++            }
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.ANIMATE, ClientboundPackets26_4.ANIMATE, wrapper -> {
+             final AnimatePacketPayload_Action action = AnimatePacketPayload_Action.getByValue(wrapper.read(Types.UNSIGNED_BYTE), AnimatePacketPayload_Action.NoAction); // action
+@@ -1375,6 +1381,22 @@ public final class EntityPackets {
+                 entity.nativeActorSnapshot().lifetime(), vehicleEpoch, timing, motion));
+     }
+ 
++    private static int remainingEffectDuration(final UserConnection user, final long runtimeId, final long tick, final int duration) {
++        if (tick == 0 || duration <= 0) {
++            return duration;
++        }
++        final var player = user.get(EntityTracker.class).getClientPlayer();
++        if (player == null || player.runtimeId() != runtimeId) {
++            return duration;
++        }
++        final PlayerPredictionStorage predictions = user.get(PlayerPredictionStorage.class);
++        // Retained changes already count down when the add-on replays subsequent inputs.
++        if (predictions == null || Long.compareUnsigned(tick, predictions.inputTick()) >= 0 || predictions.timing(tick) != null) {
++            return duration;
++        }
++        return Math.max(0, duration + (int) (tick - predictions.inputTick()));
++    }
++
+     private static void writeEntityMotion(final PacketWrapper wrapper, final long runtimeId, final Position3f motion) {
+         final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(runtimeId);
+         if (entity == null) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MobEffectPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MobEffectPacketTest.java
+index 5b37f99d79491fc444e5761c9a8cb3690fe2d236..470c771d52b827ede744b5e9d57ec0fe7832d7e4 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/MobEffectPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MobEffectPacketTest.java
+@@ -29,11 +29,13 @@ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.LivingEntity;
+ import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+ import org.mockito.ArgumentCaptor;
+@@ -50,6 +52,85 @@ import static org.mockito.Mockito.*;
+ 
+ class MobEffectPacketTest {
+ 
++    @Test
++    void weakerUpdatesCannotShortenAnInfiniteEffectOrChangeItsFlags() throws Exception {
++        try (var fixture = new Fixture()) {
++            fixture.receive(1, 1, 0, 2, -1, false);
++            final var weaker = fixture.receive(2, 1, 0, 1, 45, true);
++            assertTrue(weaker.isCancelled());
++            final var speed = fixture.entity.effects().get("minecraft:speed");
++            assertEquals(2, speed.amplifier());
++            assertEquals(-1, speed.duration().get());
++            assertFalse(speed.ambient());
++
++            final var same = fixture.receive(2, 1, 0, 2, 45, true);
++            assertFalse(same.isCancelled());
++            assertEquals(-1, same.get(Types.VAR_INT, 3));
++            assertTrue(fixture.entity.effects().get("minecraft:speed").ambient());
++        }
++    }
++
++    @Test
++    void aShorterStrongerEffectRevealsOnlyTheRemainingTimeOfItsPredecessor() throws Exception {
++        try (var fixture = new Fixture();
++             var packets = mockStatic(PacketWrapper.class)) {
++            final var restored = mock(PacketWrapper.class);
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.UPDATE_MOB_EFFECT, fixture.user)).thenReturn(restored);
++            fixture.receive(1, 1, 0, 0, 10, true);
++            fixture.receive(2, 1, 0, 2, 2, false);
++            fixture.entity.tick();
++            assertEquals(2, fixture.entity.effects().get("minecraft:speed").amplifier());
++            fixture.entity.tick();
++            final var speed = fixture.entity.effects().get("minecraft:speed");
++            assertEquals(0, speed.amplifier());
++            assertEquals(8, speed.duration().get());
++            assertTrue(speed.ambient());
++            verify(restored).send(BedrockProtocol.class);
++        }
++    }
++
++    @Test
++    void removingAnEffectDiscardsLongerWeakerUpdatesToo() throws Exception {
++        try (var fixture = new Fixture();
++             var packets = mockStatic(PacketWrapper.class)) {
++            final var removed = mock(PacketWrapper.class);
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.REMOVE_MOB_EFFECT, fixture.user)).thenReturn(removed);
++            fixture.receive(1, 1, 0, 2, 2, true);
++            assertTrue(fixture.receive(2, 1, 0, 1, -1, false).isCancelled());
++            fixture.receive(3, 1);
++            fixture.receive(1, 1, 0, 2, 1, true);
++            fixture.entity.tick();
++            assertTrue(fixture.entity.effects().isEmpty());
++            verify(removed).send(BedrockProtocol.class);
++        }
++    }
++
++    @Test
++    void lateLocalEffectsOutsideReplayHistoryLoseElapsedTicksWithoutReplacingLiveEffects() throws Exception {
++        try (var fixture = new Fixture()) {
++            final var predictions = new PlayerPredictionStorage();
++            predictions.remember(500, null);
++            when(fixture.user.get(PlayerPredictionStorage.class)).thenReturn(predictions);
++            final var local = mock(ClientPlayerEntity.class);
++            when(local.runtimeId()).thenReturn(2L);
++            when(fixture.user.get(EntityTracker.class).getClientPlayer()).thenReturn(local);
++
++            fixture.tick = 1;
++            assertFalse(fixture.receive(1, 1, 0, 0, -1, false).isCancelled());
++            assertTrue(fixture.receive(2, 1, 0, 2, 499, true).isCancelled());
++            final var speed = fixture.entity.effects().get("minecraft:speed");
++            assertNotNull(speed);
++            assertEquals(-1, speed.duration().get());
++            assertFalse(speed.ambient());
++            assertEquals(31, fixture.receive(2, 1, 0, 2, 530, true).get(Types.VAR_INT, 3));
++            fixture.tick = 501;
++            assertEquals(60, fixture.receive(2, 1, 0, 2, 60, false).get(Types.VAR_INT, 3));
++            when(local.runtimeId()).thenReturn(3L);
++            fixture.tick = 1;
++            assertEquals(80, fixture.receive(1, 1, 0, 3, 80, false).get(Types.VAR_INT, 3));
++        }
++    }
++
+     @Test
+     void malformedUpdatesAndRemovalsLeaveThePreviousEffectIntact() throws Exception {
+         try (var fixture = new Fixture()) {
+@@ -114,6 +195,7 @@ class MobEffectPacketTest {
+         private final UserConnection user = mock(UserConnection.class);
+         private final LivingEntity entity = new LivingEntity(this.user, 1, 2, "minecraft:player", 3, null, EntityTypes26_4.PLAYER);
+         private final PacketHandler handler;
++        private long tick;
+ 
+         private Fixture() throws Exception {
+             this.mapping("bedrockEffects", registry("bedrock", 1));
+@@ -163,16 +245,21 @@ class MobEffectPacketTest {
+         }
+ 
+         private PacketWrapper receive(final int event, final int effect, final int extraBytes) throws Exception {
++            return this.receive(event, effect, extraBytes, 1, 1200, false);
++        }
++
++        private PacketWrapper receive(final int event, final int effect, final int extraBytes, final int amplifier,
++                                      final int duration, final boolean ambient) throws Exception {
+             final var input = Unpooled.buffer();
+             try {
+                 BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, 2);
+                 input.writeByte(event);
+                 BedrockTypes.VAR_INT.writePrimitive(input, effect);
+-                BedrockTypes.VAR_INT.writePrimitive(input, 1);
+-                input.writeBoolean(false);
+-                BedrockTypes.VAR_INT.writePrimitive(input, 1200);
+-                BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, 0);
++                BedrockTypes.VAR_INT.writePrimitive(input, amplifier);
+                 input.writeBoolean(false);
++                BedrockTypes.VAR_INT.writePrimitive(input, duration);
++                BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, this.tick);
++                input.writeBoolean(ambient);
+                 if (extraBytes > 0) {
+                     input.writeByte(0);
+                 } else if (extraBytes < 0) {
