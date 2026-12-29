@@ -198,6 +198,10 @@ test.each([
   "bedrock-particles",
   "json-ui",
   "bedrock-assets",
+  "bedrock-realms",
+  "bedrock-social",
+  "bedrock-emotes",
+  "bedrock-marketplace",
 ])("changes in libs/%s check the consuming add-on", (library) => {
   expect(
     affectedProjects(
@@ -214,6 +218,7 @@ test.each([
   "bedrock-forms",
   "bedrock-environment",
   "bedrock-blocks",
+  "bedrock-inventory",
 ])("%s changes check both clients and the shared ViaBedrock adapter", (library) => {
   const targets = ["viabedrock", "viafabricplus-bedrock", "viaproxy"];
   expect(affectedProjects([`libs/${library}/build.gradle`], targets)).toEqual(targets);
