@@ -41,7 +41,7 @@ Each save keeps only the archives it just wrote, because loaded packs stay in me
 
 ## Validation
 
-The production patch does not apply on its own to the [pinned ViaBedrock base](https://github.com/ViaVersionAddons/ViaBedrock/commit/94ec00fb2630dbfbe13bfd718f27ee3ad9442ae2).
+The production patch did not apply on its own to the [ViaBedrock base used for this test](https://github.com/ViaVersionAddons/ViaBedrock/commit/94ec00fb2630dbfbe13bfd718f27ee3ad9442ae2).
 The HTTP server, packet handler and provider all need earlier changes.
 After a [clean replay of the full stack](https://github.com/StackAnvil/patches/commit/279c8b559b5a072592ac07ac8b95d550904b1778), 105 focused tests passed on Java 25 with the bundled 1.26.70.3 UI and images.
 The 28 conversion cache tests cover concurrent reuse, reopening the cache, eviction, source changes, metadata restoration, damaged archives and partial writes.
