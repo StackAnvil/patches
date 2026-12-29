@@ -19,6 +19,15 @@ Invalidate cached assignments from before this change.
 
 Read layered culling rules through CubeConverter before applying the world-dependent neighbor checks.
 
+Validate the custom count against the shape vector. Bedrock 1.26.70.3
+installs the vector and name map separately at 0x1479d98ae, then
+subtracts the custom count from the vector size at 0x14a4b9e35.
+Protocol 2259 captures contain 287 shape records but only 220 names.
+
+Reject truncated and invalid registries at the packet boundary in
+configuration and play. Keep the last complete snapshot available to
+custom block compilation and allow a later valid replacement.
+
 diff --git a/Data Asset Sources.md b/Data Asset Sources.md
 index e92a63fbac1bc5038d8564ffa400b21a75e39b46..a01225866a27fc4d0aa4f22ffda2424088227fb2 100644
 --- a/Data Asset Sources.md	
@@ -1864,10 +1873,10 @@ index 3e8db126eee9a1ec210b32bd370b259e4852f9f0..71129009fac6c188851d7571d9bc947c
          resourcePack.write(Types.STRING, ViaBedrock.getResourcePackServer().getUrl() + "?token=" + httpToken); // url
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/VoxelShapePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/VoxelShapePackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ea898c1ac78406d9fc73bb8e25f79db092624bd7
+index 0000000000000000000000000000000000000000..d2a722aeae60d85a5095c77fccafe245b43f4aed
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/VoxelShapePackets.java
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,50 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1906,6 +1915,9 @@ index 0000000000000000000000000000000000000000..ea898c1ac78406d9fc73bb8e25f79db0
 +            final var input = Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
 +            try {
 +                wrapper.user().get(VoxelShapeRegistry.class).read(input);
++            } catch (final IllegalArgumentException | IndexOutOfBoundsException | NegativeArraySizeException malformed) {
++                // The registry publishes only complete snapshots. Keep the last valid shapes.
++                return;
 +            } finally {
 +                input.release();
 +            }
@@ -4577,7 +4589,7 @@ index ffe37ec67a985f8dc198c32c9b8f9739db298253..74c17bd99762184b0ea062ec48210a5f
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/VoxelShapeRegistry.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/VoxelShapeRegistry.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e8533aca8b6c4a087acf84ce667297c1b433dbe
+index 0000000000000000000000000000000000000000..db666b131e544508fbbf0fb723cdfa66fcd57ed6
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/VoxelShapeRegistry.java
 @@ -0,0 +1,137 @@
@@ -4649,7 +4661,7 @@ index 0000000000000000000000000000000000000000..4e8533aca8b6c4a087acf84ce667297c
 +            }
 +        }
 +        final int customCount = input.readUnsignedShortLE();
-+        if (customCount > MAX_CUSTOM_SHAPES || customCount > names.size() || input.isReadable()) {
++        if (customCount > MAX_CUSTOM_SHAPES || customCount > shapes.size() || input.isReadable()) {
 +            throw new IllegalArgumentException("Invalid voxel shape registry trailer");
 +        }
 +        this.snapshot = new Snapshot(shapes, names, customCount);
@@ -12275,10 +12287,10 @@ index 28aba4583773baff649c4d0ad368564de72a2d6b..9420d05a6af872ded43b12e82366eda9
          final BedrockDataPalette palette = new BedrockDataPalette();
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/VoxelShapeRegistryTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/VoxelShapeRegistryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..666ae60902cbcb1728879024053ee8f1c161908a
+index 0000000000000000000000000000000000000000..bad0b15613c359260cabf2dd80fe62758f98a45d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/VoxelShapeRegistryTest.java
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,208 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -12298,14 +12310,57 @@ index 0000000000000000000000000000000000000000..666ae60902cbcb1728879024053ee8f1
 + */
 +package net.raphimc.viabedrock.protocol.storage;
 +
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.packet.VoxelShapePackets;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
++import static org.mockito.Mockito.doReturn;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
 +
 +class VoxelShapeRegistryTest {
++
++    @Test
++    void incompletePlayUpdateKeepsTheShapesReceivedDuringConfiguration() throws Exception {
++        final var protocol = new BedrockProtocol() {
++            void translate(final UserConnection user, final ByteBuf input) throws Exception {
++                final var type = ClientboundBedrockPackets.VOXEL_SHAPES;
++                final var packet = new PacketWrapperImpl(type, input, user);
++                this.clientboundMappings.mappedPacket(type.state(), type.getId()).handler().handle(packet);
++                assertTrue(packet.isCancelled());
++            }
++        };
++        VoxelShapePackets.register(protocol);
++        final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
++        final var registry = new VoxelShapeRegistry();
++        doReturn(registry).when(user).get(VoxelShapeRegistry.class);
++        final var buffer = asymmetric();
++        try {
++            when(user.getProtocolInfo().getServerState()).thenReturn(State.CONFIGURATION);
++            protocol.translate(user, buffer);
++            final var before = registry.snapshot();
++            assertFalse(before.shapes().isEmpty());
++
++            when(user.getProtocolInfo().getServerState()).thenReturn(State.PLAY);
++            protocol.translate(user, buffer.clear().writeByte(1).writeByte(1));
++            assertSame(before, registry.snapshot());
++            protocol.translate(user, buffer.clear().writeInt(0x01010101).writeByte(1));
++            assertSame(before, registry.snapshot());
++            protocol.translate(user, buffer.clear().writeInt(0));
++            assertTrue(registry.snapshot().shapes().isEmpty());
++        } finally {
++            buffer.release();
++        }
++    }
 +
 +    @Test
 +    void decodesNativeAsymmetricGridWithoutChangingItsCoordinateSystem() {
@@ -12402,7 +12457,27 @@ index 0000000000000000000000000000000000000000..666ae60902cbcb1728879024053ee8f1
 +        }
 +    }
 +
++    @Test
++    void customCountTracksShapeRecordsIndependentlyOfNameAliases() {
++        final var registry = new VoxelShapeRegistry();
++        final var unnamed = asymmetric(1);
++        final var aliases = asymmetric(2, "test:first", "test:second");
++        try {
++            registry.read(unnamed);
++            assertTrue(registry.snapshot().shapes().getFirst().occupied(0, 0, 0));
++            assertThrows(IllegalArgumentException.class, () -> registry.read(aliases));
++            assertTrue(registry.snapshot().names().isEmpty());
++        } finally {
++            unnamed.release();
++            aliases.release();
++        }
++    }
++
 +    private static ByteBuf asymmetric() {
++        return asymmetric(1, "test:asymmetric");
++    }
++
++    private static ByteBuf asymmetric(final int customCount, final String... names) {
 +        final ByteBuf input = Unpooled.buffer();
 +        BedrockTypes.UNSIGNED_VAR_INT.write(input, 1);
 +        input.writeByte(3).writeByte(4).writeByte(4);
@@ -12414,9 +12489,12 @@ index 0000000000000000000000000000000000000000..666ae60902cbcb1728879024053ee8f1
 +                input.writeFloatLE(coordinate);
 +            }
 +        }
-+        BedrockTypes.UNSIGNED_VAR_INT.write(input, 1);
-+        BedrockTypes.STRING.write(input, "test:asymmetric");
-+        input.writeShortLE(0).writeShortLE(1);
++        BedrockTypes.UNSIGNED_VAR_INT.write(input, names.length);
++        for (final String name : names) {
++            BedrockTypes.STRING.write(input, name);
++            input.writeShortLE(0);
++        }
++        input.writeShortLE(customCount);
 +        return input;
 +    }
 +
