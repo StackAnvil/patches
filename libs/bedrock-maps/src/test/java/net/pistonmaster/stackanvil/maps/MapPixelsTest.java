@@ -82,6 +82,18 @@ final class MapPixelsTest {
     }
 
     @Test
+    void paintsWheatAndDryGrassAcrossAChangeInElevation() {
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 0 || z < -1 || z > 1) return Float.NaN;
+            colors[0] = MapPixels.color(z == 0 ? "wheat" : "short_dry_grass");
+            return z == 0 ? 119 : 117;
+        });
+        assertEquals(0xFF33E5E5, pixels[64 * 128 + 64]);
+        assertEquals(0xFF00B4B4, pixels[65 * 128 + 64]);
+    }
+
+    @Test
     void shadesBothAzaleaLeafVariantsBySurfaceHeight() {
         for (final String leaves : new String[]{"azalea_leaves", "azalea_leaves_flowered"}) {
             final int[] pixels = new int[128 * 128];

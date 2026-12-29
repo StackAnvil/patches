@@ -289,9 +289,9 @@ public final class MapPixels {
                     "orange_wool_slab", "orange_wool_stairs", "oxidized_copper_bars", "oxidized_copper_chain",
                     "packed_ice_brick_double_slab", "packed_ice_brick_slab", "packed_ice_brick_stairs",
                     "packed_ice_brick_wall", "packed_ice_bricks", "piglin_head", "pink_concrete_double_slab",
-                    "pink_concrete_slab", "pink_concrete_stairs", "pink_stained_glass_pane", "pink_wool_double_slab",
-                    "pink_wool_slab", "pink_wool_stairs", "player_head", "pointed_dripstone", "polished_calcite",
-                    "polished_calcite_brick_double_slab", "polished_calcite_brick_slab",
+                    "pink_concrete_slab", "pink_concrete_stairs", "pink_petals", "pink_stained_glass_pane",
+                    "pink_wool_double_slab", "pink_wool_slab", "pink_wool_stairs", "player_head", "pointed_dripstone",
+                    "polished_calcite", "polished_calcite_brick_double_slab", "polished_calcite_brick_slab",
                     "polished_calcite_brick_stairs", "polished_calcite_brick_wall", "polished_calcite_bricks",
                     "polished_calcite_double_slab", "polished_calcite_slab", "polished_calcite_stairs",
                     "polished_calcite_wall", "purple_concrete_double_slab", "purple_concrete_slab",
@@ -310,10 +310,12 @@ public final class MapPixels {
                     "yellow_wool_double_slab", "yellow_wool_slab", "yellow_wool_stairs", "zombie_head" -> TRANSPARENT;
             // Bedrock 1.26.70.3 map colors, packed in little-endian RGB order.
             case "chiseled_nether_bricks", "cracked_nether_bricks", "crimson_double_slab", "crimson_fence",
-                    "crimson_pressure_plate", "crimson_slab", "magma", "nether_brick", "nether_brick_double_slab",
-                    "nether_brick_fence", "nether_brick_slab", "nether_brick_stairs", "nether_brick_wall",
-                    "nether_gold_ore", "netherrack", "quartz_ore", "red_nether_brick", "red_nether_brick_double_slab",
-                    "red_nether_brick_slab", "red_nether_brick_stairs", "red_nether_brick_wall" -> 0x000270;
+                    "crimson_fungus", "crimson_pressure_plate", "crimson_roots", "crimson_slab", "magma",
+                    "nether_brick", "nether_brick_double_slab", "nether_brick_fence", "nether_brick_slab",
+                    "nether_brick_stairs", "nether_brick_wall", "nether_gold_ore", "netherrack", "quartz_ore",
+                    "red_nether_brick", "red_nether_brick_double_slab", "red_nether_brick_slab",
+                    "red_nether_brick_stairs", "red_nether_brick_wall" -> 0x000270;
+            case "short_dry_grass", "tall_dry_grass" -> 0x00FFFF;
             case "black_terracotta" -> 0x101625;
             case "ancient_debris", "basalt", "black_carpet", "black_concrete", "black_glazed_terracotta",
                     "black_stained_glass", "black_wool", "blackstone", "blackstone_double_slab", "blackstone_slab",
@@ -339,10 +341,12 @@ public final class MapPixels {
             case "closed_eyeblossom", "green_terracotta" -> 0x2A524C;
             case "decorated_pot", "red_terracotta" -> 0x2E3C8E;
             case "acacia_sapling", "allium", "azalea", "azalea_leaves", "azalea_leaves_flowered", "azure_bluet",
-                    "birch_sapling", "blue_orchid", "cornflower", "dandelion", "dark_oak_sapling", "flowering_azalea",
-                    "jungle_sapling", "lily_of_the_valley", "oak_sapling", "orange_tulip", "oxeye_daisy",
-                    "pink_tulip", "poppy", "red_tulip", "spruce_sapling", "sweet_berry_bush", "torchflower",
-                    "white_tulip", "wither_rose" -> 0x007C00;
+                    "beetroot", "big_dripleaf", "birch_sapling", "blue_orchid", "bush", "carrots", "cornflower",
+                    "dandelion", "dark_oak_sapling", "flowering_azalea", "golden_dandelion", "jungle_sapling",
+                    "large_fern", "lilac", "lily_of_the_valley", "mangrove_propagule", "melon_stem", "oak_sapling",
+                    "orange_tulip", "oxeye_daisy", "peony", "pink_tulip", "pitcher_crop", "pitcher_plant", "poppy",
+                    "potatoes", "pumpkin_stem", "red_tulip", "rose_bush", "spruce_sapling", "sunflower",
+                    "sweet_berry_bush", "tall_grass", "torchflower", "white_tulip", "wildflowers", "wither_rose" -> 0x007C00;
             case "birch_leaves" -> 0x2E5A45;
             case "crimson_nylium" -> 0x3130BD;
             case "mangrove_roots", "mangrove_shelf", "muddy_mangrove_roots", "podzol", "poplar_wood",
@@ -355,11 +359,11 @@ public final class MapPixels {
                     "cinnabar_stairs", "cinnabar_wall", "enchanting_table", "hard_red_stained_glass",
                     "mangrove_double_slab", "mangrove_fence", "mangrove_fence_gate", "mangrove_hanging_sign",
                     "mangrove_log", "mangrove_planks", "mangrove_pressure_plate", "mangrove_slab", "mangrove_stairs",
-                    "mangrove_wood", "nether_wart_block", "polished_cinnabar", "polished_cinnabar_double_slab",
-                    "polished_cinnabar_slab", "polished_cinnabar_stairs", "polished_cinnabar_wall", "red_carpet",
-                    "red_concrete", "red_glazed_terracotta", "red_mushroom", "red_mushroom_block",
-                    "red_poplar_leaves", "red_shulker_box", "red_stained_glass", "red_wool", "shroomlight",
-                    "sniffer_egg", "stripped_mangrove_log", "stripped_mangrove_wood" -> 0x333399;
+                    "mangrove_wood", "nether_wart", "nether_wart_block", "polished_cinnabar",
+                    "polished_cinnabar_double_slab", "polished_cinnabar_slab", "polished_cinnabar_stairs",
+                    "polished_cinnabar_wall", "red_carpet", "red_concrete", "red_glazed_terracotta", "red_mushroom",
+                    "red_mushroom_block", "red_poplar_leaves", "red_shulker_box", "red_stained_glass", "red_wool",
+                    "shroomlight", "sniffer_egg", "stripped_mangrove_log", "stripped_mangrove_wood" -> 0x333399;
             case "brown_carpet", "brown_concrete", "brown_glazed_terracotta", "brown_mushroom", "brown_stained_glass",
                     "brown_wool", "dark_oak_double_slab", "dark_oak_fence", "dark_oak_fence_gate",
                     "dark_oak_hanging_sign", "dark_oak_log", "dark_oak_planks", "dark_oak_pressure_plate",
@@ -374,13 +378,13 @@ public final class MapPixels {
                     "cut_copper_stairs", "cut_red_sandstone", "cut_red_sandstone_double_slab",
                     "cut_red_sandstone_slab", "double_cut_copper_slab", "hard_orange_stained_glass", "hardened_clay",
                     "honey_block", "honeycomb_block", "lightning_rod", "lit_pumpkin", "open_eyeblossom",
-                    "orange_carpet", "orange_concrete", "orange_glazed_terracotta", "orange_stained_glass",
-                    "orange_wool", "pumpkin", "raw_copper_block", "red_sandstone", "red_sandstone_double_slab",
-                    "red_sandstone_slab", "red_sandstone_stairs", "red_sandstone_wall", "smooth_red_sandstone",
-                    "smooth_red_sandstone_double_slab", "smooth_red_sandstone_slab", "smooth_red_sandstone_stairs",
-                    "stripped_acacia_log", "waxed_chiseled_copper", "waxed_copper", "waxed_copper_bulb",
-                    "waxed_copper_chest", "waxed_copper_golem_statue", "waxed_copper_grate", "waxed_copper_lantern",
-                    "waxed_cut_copper", "waxed_cut_copper_slab", "waxed_cut_copper_stairs",
+                    "orange_carpet", "orange_concrete", "orange_glazed_terracotta", "orange_poplar_leaves",
+                    "orange_stained_glass", "orange_wool", "pumpkin", "raw_copper_block", "red_sandstone",
+                    "red_sandstone_double_slab", "red_sandstone_slab", "red_sandstone_stairs", "red_sandstone_wall",
+                    "smooth_red_sandstone", "smooth_red_sandstone_double_slab", "smooth_red_sandstone_slab",
+                    "smooth_red_sandstone_stairs", "stripped_acacia_log", "waxed_chiseled_copper", "waxed_copper",
+                    "waxed_copper_bulb", "waxed_copper_chest", "waxed_copper_golem_statue", "waxed_copper_grate",
+                    "waxed_copper_lantern", "waxed_cut_copper", "waxed_cut_copper_slab", "waxed_cut_copper_stairs",
                     "waxed_double_cut_copper_slab" -> 0x337FD8;
             case "bamboo_block", "bamboo_double_slab", "bamboo_fence", "bamboo_fence_gate", "bamboo_hanging_sign",
                     "bamboo_mosaic", "bamboo_mosaic_double_slab", "bamboo_mosaic_slab", "bamboo_mosaic_stairs",
@@ -390,8 +394,9 @@ public final class MapPixels {
                     "polished_sulfur_stairs", "polished_sulfur_wall", "sponge", "straw_bed", "stripped_bamboo_block",
                     "sulfur", "sulfur_brick_double_slab", "sulfur_brick_slab", "sulfur_brick_stairs",
                     "sulfur_brick_wall", "sulfur_bricks", "sulfur_double_slab", "sulfur_slab", "sulfur_stairs",
-                    "sulfur_wall", "wet_sponge", "yellow_carpet", "yellow_concrete", "yellow_glazed_terracotta",
-                    "yellow_poplar_leaves", "yellow_shulker_box", "yellow_stained_glass", "yellow_wool" -> 0x33E5E5;
+                    "sulfur_wall", "wet_sponge", "wheat", "yellow_carpet", "yellow_concrete",
+                    "yellow_glazed_terracotta", "yellow_poplar_leaves", "yellow_shulker_box", "yellow_stained_glass",
+                    "yellow_wool" -> 0x33E5E5;
             case "spruce_leaves" -> 0x345234;
             case "lime_terracotta" -> 0x357567;
             case "slime" -> 0x38B27F;
@@ -490,7 +495,8 @@ public final class MapPixels {
             case "cyan_carpet", "cyan_concrete", "cyan_glazed_terracotta", "cyan_stained_glass", "cyan_wool",
                     "hard_cyan_stained_glass", "nether_sprouts", "prismarine", "prismarine_double_slab",
                     "prismarine_slab", "prismarine_stairs", "prismarine_wall", "warped_double_slab", "warped_fence",
-                    "warped_hanging_sign", "warped_pressure_plate", "warped_slab", "warped_trapdoor" -> 0x997F4C;
+                    "warped_fungus", "warped_hanging_sign", "warped_pressure_plate", "warped_roots", "warped_slab",
+                    "warped_trapdoor" -> 0x997F4C;
             case "hard_light_gray_stained_glass", "jigsaw", "light_gray_carpet", "light_gray_concrete",
                     "light_gray_stained_glass", "light_gray_wool", "pale_moss_block", "pale_moss_carpet",
                     "poplar_double_slab", "poplar_fence", "poplar_fence_gate", "poplar_hanging_sign", "poplar_log",
@@ -518,10 +524,10 @@ public final class MapPixels {
                     "blue_wool", "hard_blue_stained_glass", "tube_coral_block" -> 0xB24C33;
             case "clay" -> 0xB8A8A4;
             case "mushroom_stem", "web" -> 0xC7C7C7;
-            case "amethyst_block", "amethyst_cluster", "budding_amethyst", "hard_purple_stained_glass",
-                    "large_amethyst_bud", "medium_amethyst_bud", "mycelium", "purple_carpet", "purple_concrete",
-                    "purple_glazed_terracotta", "purple_shulker_box", "purple_stained_glass", "purple_wool",
-                    "small_amethyst_bud", "undyed_shulker_box" -> 0xCD5A99;
+            case "amethyst_block", "amethyst_cluster", "budding_amethyst", "chorus_flower", "chorus_plant",
+                    "hard_purple_stained_glass", "large_amethyst_bud", "medium_amethyst_bud", "mycelium",
+                    "purple_carpet", "purple_concrete", "purple_glazed_terracotta", "purple_shulker_box",
+                    "purple_stained_glass", "purple_wool", "small_amethyst_bud", "undyed_shulker_box" -> 0xCD5A99;
             case "dark_prismarine", "dark_prismarine_double_slab", "dark_prismarine_slab", "dark_prismarine_stairs",
                     "diamond_block", "prismarine_brick_double_slab", "prismarine_brick_slab", "prismarine_bricks",
                     "prismarine_bricks_stairs" -> 0xD5DB5C;
