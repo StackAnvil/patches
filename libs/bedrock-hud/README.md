@@ -1,6 +1,6 @@
 # bedrock-hud
 
-Track boss bars and toast transitions, and project locator markers without a renderer.
+Track titles, action bars, boss bars and toast transitions, and project locator markers without a renderer.
 
 ## Gradle setup
 

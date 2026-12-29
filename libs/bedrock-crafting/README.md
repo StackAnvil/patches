@@ -1,6 +1,6 @@
 # bedrock-crafting
 
-Search recipe names and count how many times a recipe can use shared ingredient stacks.
+Search recipe names, order cooking recipes and count how many times a recipe can use shared ingredient stacks.
 
 ## Gradle setup
 
