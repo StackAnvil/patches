@@ -75,12 +75,30 @@ public final class MapPixels {
 
                 final int color = dominantColor(samples, step * step);
                 final int shade = slope > 0.6F ? 255 : slope < -0.6F ? 180 : 220;
-                pixels[index] = 0xFF000000 | (color & 255) * shade / 255
-                        | (color >> 8 & 255) * shade / 255 << 8 | (color >> 16 & 255) * shade / 255 << 16;
+                pixels[index] = 0xFF000000 | shadeColor(color, shade);
                 changed.set(index);
             }
         }
         return changed;
+    }
+
+    private static int shadeColor(final int color, final int shade) {
+        if (shade == 255) return color;
+        // Bedrock shades the original element colors before converting channels to bytes.
+        // Scaling their bright map bytes loses precision. Use the measured level and dark shades.
+        return switch (color) {
+            case 0x44B27A -> shade == 220 ? 0x3B9A69 : 0x307E56;
+            case 0x54C6F9 -> shade == 220 ? 0x48ABD7 : 0x3B8CB0;
+            case 0x8487BA -> shade == 220 ? 0x7274A0 : 0x5D5F83;
+            case 0x8CAAB2 -> shade == 220 ? 0x79939A : 0x63787E;
+            case 0xC1A533 -> shade == 220 ? 0xA78E2C : 0x887524;
+            case 0xCC4C7F -> shade == 220 ? 0xB0426E : 0x90365A;
+            case 0xE29EEF -> shade == 220 ? 0xC388CE : 0xA06FA9;
+            case 0xE57C56 -> shade == 220 ? 0xC66B4A : 0xA2583D;
+            case 0xFC7CCE -> shade == 220 ? 0xD96BB2 : 0xB25891;
+            default -> (color & 255) * shade / 255
+                    | (color >> 8 & 255) * shade / 255 << 8 | (color >> 16 & 255) * shade / 255 << 16;
+        };
     }
 
     public static int dominantColor(final int[] samples, final int count) {
@@ -313,6 +331,20 @@ public final class MapPixels {
             case "compound_creator", "element_constructor", "hard_white_stained_glass", "lodestone", "snow", "target",
                     "white_concrete", "white_glazed_terracotta", "white_shulker_box", "white_stained_glass",
                     "white_wool" -> 0xFFFFFF;
+            case "element_12", "element_20", "element_38", "element_4", "element_56", "element_88" -> 0xC1A533;
+            case "element_11", "element_19", "element_3", "element_37", "element_55", "element_87" -> 0xE57C56;
+            case "element_1", "element_15", "element_16", "element_34", "element_6", "element_7", "element_8" -> 0x44B27A;
+            case "element_100", "element_101", "element_102", "element_103", "element_89", "element_90", "element_91",
+                    "element_92", "element_93", "element_94", "element_95", "element_96", "element_97",
+                    "element_98", "element_99" -> 0xCC4C7F;
+            case "element_113", "element_114", "element_115", "element_116", "element_13", "element_31", "element_49",
+                    "element_50", "element_81", "element_82", "element_83" -> 0x8CAAB2;
+            case "element_14", "element_32", "element_33", "element_5", "element_51", "element_52", "element_84" -> 0x8487BA;
+            case "element_10", "element_118", "element_18", "element_2", "element_36", "element_54", "element_86" -> 0xFC7CCE;
+            case "element_57", "element_58", "element_59", "element_60", "element_61", "element_62", "element_63",
+                    "element_64", "element_65", "element_66", "element_67", "element_68", "element_69", "element_70",
+                    "element_71" -> 0xE29EEF;
+            case "element_117", "element_17", "element_35", "element_53", "element_85", "element_9" -> 0x54C6F9;
             default -> UNKNOWN;
         };
     }

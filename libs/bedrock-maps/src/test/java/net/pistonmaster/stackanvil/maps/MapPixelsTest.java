@@ -25,6 +25,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class MapPixelsTest {
     @Test
+    void paintsElementShadesBeforeRoundingToMapBytes() {
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 0 || z < -1 || z > 2) return Float.NaN;
+            colors[0] = MapPixels.color(z < 0 ? "gold_block" : "element_1");
+            if (colors[0] == MapPixels.UNKNOWN) return Float.NaN;
+            return z < 0 ? 118 : z == 2 ? 120 : 122;
+        });
+        assertEquals(0xFF44B27A, pixels[64 * 128 + 64]);
+        assertEquals(0xFF3B9A69, pixels[65 * 128 + 64]);
+        assertEquals(0xFF307E56, pixels[66 * 128 + 64]);
+    }
+
+    @Test
     void keepsServerPixelsAndSkipsMissingTerrain() {
         final int[] pixels = new int[128 * 128];
         final BitSet sent = new BitSet();
