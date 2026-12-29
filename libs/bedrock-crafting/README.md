@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-crafting:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-crafting:0.4.0")
 }
 ```
 
@@ -34,6 +34,8 @@ class CraftingExample {
 ```
 
 ## Host responsibilities
+
+Pass candidates in native priority order to `RecipeChoice.select`. Supply a function that counts the available ingredients for the first round.
 
 Use `IngredientAllocation.plan` to reserve quantities across sources before changing any stack.
 

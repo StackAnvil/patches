@@ -8,12 +8,12 @@ Use Java 25. Add these entries to `build.gradle.kts`.
 repositories {
     mavenCentral()
     maven("https://stackanvil-maven.pistonmaster.net/") {
-        content { includeModule("net.pistonmaster.stackanvil", "bedrock-maps") }
+        content { includeGroup("net.pistonmaster.stackanvil") }
     }
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-maps:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-maps:0.2.0")
 }
 ```
 
@@ -30,6 +30,8 @@ class MapIconsExample {
 ```
 
 ## Host responsibilities
+
+The map palette uses `bedrock-biomes` for climate colors. Supply the temperature and downfall for each sample.
 
 Supply terrain heights and colors to `MapPixels.paint`. Keep server pixels in the sent mask and draw the returned icon region from your texture atlas.
 

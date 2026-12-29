@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-containers:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-containers:0.2.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class ContainersExample {
 ```
 
 ## Host responsibilities
+
+Use `Cartography.priority` to identify the primary map. Pass map eligibility checks to `Cartography.action` before selecting a recipe.
 
 Send the trade request and call `offersReplaced()` when the server refreshes stock. Apply `respond()` only for a matching request. Supply slot access and swap callbacks for bundles.
 

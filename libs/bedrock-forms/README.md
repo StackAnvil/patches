@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-forms:0.4.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-forms:0.5.0")
 }
 ```
 
@@ -37,6 +37,8 @@ class FormExample {
 ```
 
 ## Host responsibilities
+
+Use `FormDataStore` for server variables and collection updates. Track unacknowledged edits with `FieldEdits` until the matching screen accepts them.
 
 Pass pack files to `DataDrivenScreen` in increasing priority order. Supply the current data store and translation callbacks when resolving a screen.
 

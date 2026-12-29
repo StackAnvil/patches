@@ -65,9 +65,7 @@ The original notices remain in the sources. See [LICENSE](LICENSE) and
 ## Development builds
 
 CI builds and tests the native engine for six platforms. It stages the three Maven modules after the add-on passes.
-The Maven publisher imports successful main builds hourly. The version uses the Git tree ID of this directory.
-Run `git rev-parse HEAD:libs/oreui` and prefix the result with `0.1.1-dev.` to get the exact version.
-Identical trees reuse the same version. The stable example above remains pinned.
+From the repository root, run `bun run libs versions`. Read the `oreui` entry in `libs/build/releases.properties` for the development version.
 
 To stage the modules locally, merge the six engine directories into one directory that contains `assets/`.
 Run `./gradlew -PoreUiEngines=/absolute/path/to/engines publishAllPublicationsToStagingRepository`.

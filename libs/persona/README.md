@@ -21,10 +21,14 @@ dependencies { implementation("net.pistonmaster.stackanvil:persona:0.3.0") }
 ```java
 import net.pistonmaster.stackanvil.persona.PersonaModel;
 
-var preview = PersonaModel.convert(glbBytes);
-var atlas = preview.atlas();
-String geometry = preview.geometry();
-String patch = preview.resourcePatch();
+class PersonaExample {
+    static void decode(byte[] glbBytes) throws Exception {
+        var preview = PersonaModel.convert(glbBytes);
+        var atlas = preview.atlas();
+        String geometry = preview.geometry();
+        String patch = preview.resourcePatch();
+    }
+}
 ```
 
 For equipped characters, implement `PersonaStyle` with the selected recipes, arm width, body size and skin color. Supply one `PersonaPack` per authorized piece. The host provides layer order, validates pack paths and decodes images and masks.
