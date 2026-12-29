@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-forms:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-forms:0.2.0")
 }
 ```
 
@@ -37,6 +37,8 @@ class FormExample {
 ```
 
 ## Host responsibilities
+
+Initialize `CustomFormState` with the form and its resolved input scene. Apply edits by input index and call `responseValues()` before sending.
 
 The example returns `[true]`. Keep the original form and its request ID. Render labels and controls in your client. Send the serialized response with the request ID, or handle cancellation separately.
 

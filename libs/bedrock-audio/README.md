@@ -13,7 +13,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-audio:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-audio:0.2.0")
 }
 ```
 
@@ -29,13 +29,15 @@ It returns interleaved, signed 16-bit little-endian PCM. The caller owns the byt
 The sample count and loop positions use frames per channel. The loop end is exclusive. Zero means no loop.
 The decoder throws `IOException` for invalid data, unsupported formats, inputs over 32 MiB or decoded audio over 64 MiB.
 
+
+Use `PlaybackSchedule` and `BedrockSoundEnvelope` with one monotonic nanosecond clock. Feed decoded frames to `PcmPlayback` and report processed buffers.
 ## Build and test
 
 Run `./gradlew check` in this directory or `bun run build viafabricplus-bedrock` from the repository root.
 The stack build uses the local Gradle project. The add-on handles WAV, Vorbis, resource selection and playback.
 
 Run `./gradlew publishToMavenLocal` for a standalone consumer. The local coordinate is
-`net.pistonmaster.stackanvil:bedrock-audio:0.1.0-local`. Gradle includes Concentus at runtime.
-CI stages tested builds with version `0.1.0-dev.<tree>`. Run `git rev-parse HEAD:libs/bedrock-audio` to get the tree ID.
+`net.pistonmaster.stackanvil:bedrock-audio:0.2.0-local`. Gradle includes Concentus at runtime.
+CI stages tested builds with version `0.2.0-dev.<tree>`. Run `git rev-parse HEAD:libs/bedrock-audio` to get the tree ID.
 
 See [LICENSE](LICENSE) and the [third-party notices](src/main/resources/META-INF/licenses/).

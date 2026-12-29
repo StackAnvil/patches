@@ -1,0 +1,319 @@
+/*
+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package net.pistonmaster.stackanvil.maps;
+
+import java.util.BitSet;
+
+public final class MapPixels {
+
+    private MapPixels() {
+    }
+
+    public static final int SIDE = 128;
+    public static final int UNKNOWN = -1;
+    public static final int TRANSPARENT = -2;
+    public interface Terrain {
+        /** Fill the first step squared colors and return the height, or NaN for missing terrain. */
+        float sample(int x, int z, int step, int[] colors);
+    }
+
+    public static BitSet paint(final int scale, final int originX, final int originZ, final double playerX, final double playerZ,
+                               final int[] pixels, final BitSet sent, final Terrain terrain) {
+        final BitSet changed = new BitSet();
+        if (scale < 0 || scale > 4 || pixels.length != SIDE * SIDE) return changed;
+        final int[] samples = new int[256];
+        final int step = 1 << scale;
+        final long dx = (long) Math.floor(playerX) - originX;
+        final long dz = (long) Math.floor(playerZ) - originZ;
+        final int halfWidth = SIDE / 2 * step;
+        if (dx < -halfWidth || dx > halfWidth || dz < -halfWidth || dz > halfWidth) {
+            return changed;
+        }
+
+        final int centerX = SIDE / 2 + (int) dx / step;
+        final int centerZ = SIDE / 2 + (int) dz / step;
+        final int radius = SIDE / step;
+        for (int x = Math.max(0, centerX - radius + 1); x < Math.min(SIDE, centerX + radius); x++) {
+            float previous = Float.NaN;
+            for (int z = Math.max(-1, centerZ - radius - 1); z < Math.min(SIDE, centerZ + radius); z++) {
+                final int index = z * SIDE + x;
+                if (z >= 0 && (sent.get(index) || pixels[index] != 0 && pixels[index] != 0xFF000000)) {
+                    continue;
+                }
+
+                final int worldX = (originX / step + x - SIDE / 2) * step;
+                final int worldZ = (originZ / step + z - SIDE / 2) * step;
+                final float height = terrain.sample(worldX, worldZ, step, samples);
+                if (Float.isNaN(height)) {
+                    previous = Float.NaN;
+                    continue;
+                }
+
+                final int parity = (x + z) & 1;
+                final int distance = (x - centerX) * (x - centerX) + (z - centerZ) * (z - centerZ);
+                final float slope = (height - previous) * 4F / (step + 4) + (parity - 0.5F) * 0.4F;
+                previous = height;
+                // The row north of the texture contributes height only.
+                if (z < 0 || distance >= radius * radius || distance > (radius - 2) * (radius - 2) && parity == 0) {
+                    continue;
+                }
+
+                final int color = dominantColor(samples, step * step);
+                final int shade = slope > 0.6F ? 255 : slope < -0.6F ? 180 : 220;
+                pixels[index] = 0xFF000000 | (color & 255) * shade / 255
+                        | (color >> 8 & 255) * shade / 255 << 8 | (color >> 16 & 255) * shade / 255 << 16;
+                changed.set(index);
+            }
+        }
+        return changed;
+    }
+
+    public static int dominantColor(final int[] samples, final int count) {
+        int best = 0;
+        int result = samples[0];
+        for (int i = 0; i < count; i++) {
+            int matches = 1;
+            for (int j = i + 1; j < count; j++) {
+                if (samples[i] == samples[j]) {
+                    matches++;
+                }
+            }
+            if (matches > best) {
+                best = matches;
+                result = samples[i];
+                if (best > count / 2) {
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
+    public static int color(final String identifier) {
+        return switch (identifier) {
+            // The surface below supplied the color on both the gold and diamond test floors.
+            case "blue_concrete_double_slab", "blue_concrete_slab", "blue_concrete_stairs", "blue_stained_glass_pane",
+                    "copper_bars", "copper_chain", "cyan_wool_slab", "cyan_wool_stairs", "dragon_head",
+                    "exposed_copper_bars", "exposed_copper_chain", "frame", "green_concrete_double_slab",
+                    "green_concrete_slab", "green_concrete_stairs", "green_stained_glass_pane",
+                    "green_wool_double_slab", "green_wool_slab", "green_wool_stairs", "hard_black_stained_glass_pane",
+                    "hard_blue_stained_glass_pane", "hard_brown_stained_glass_pane", "hard_cyan_stained_glass_pane",
+                    "hard_glass", "hard_glass_pane", "hard_gray_stained_glass_pane", "hard_green_stained_glass_pane",
+                    "hard_pink_stained_glass_pane", "hard_purple_stained_glass_pane", "hard_red_stained_glass_pane",
+                    "hard_white_stained_glass_pane", "hard_yellow_stained_glass_pane", "invisible_bedrock",
+                    "iron_bars", "iron_chain", "lever", "light_blue_concrete_double_slab", "light_blue_concrete_slab",
+                    "light_blue_concrete_stairs", "light_gray_wool_double_slab", "light_gray_wool_slab",
+                    "light_gray_wool_stairs", "lime_concrete_double_slab", "lime_concrete_slab",
+                    "lime_concrete_stairs", "lime_stained_glass_pane", "lime_wool_double_slab", "lime_wool_slab",
+                    "lime_wool_stairs", "magenta_wool_double_slab", "magenta_wool_slab", "magenta_wool_stairs",
+                    "orange_concrete_double_slab", "orange_concrete_slab", "orange_concrete_stairs",
+                    "orange_wool_double_slab", "orange_wool_slab", "orange_wool_stairs", "oxidized_copper_bars",
+                    "oxidized_copper_chain", "packed_ice_brick_double_slab", "packed_ice_brick_slab",
+                    "packed_ice_brick_stairs", "packed_ice_brick_wall", "packed_ice_bricks", "piglin_head",
+                    "pink_concrete_double_slab", "pink_concrete_slab", "pink_concrete_stairs",
+                    "pink_stained_glass_pane", "pink_wool_double_slab", "pink_wool_slab", "pink_wool_stairs",
+                    "player_head", "pointed_dripstone", "polished_calcite", "polished_calcite_brick_double_slab",
+                    "polished_calcite_brick_slab", "polished_calcite_brick_stairs", "polished_calcite_brick_wall",
+                    "polished_calcite_bricks", "polished_calcite_double_slab", "polished_calcite_slab",
+                    "polished_calcite_stairs", "polished_calcite_wall", "purple_concrete_double_slab",
+                    "purple_concrete_slab", "purple_concrete_stairs", "red_concrete_double_slab", "red_concrete_slab",
+                    "red_concrete_stairs", "red_stained_glass_pane", "red_wool_double_slab", "red_wool_slab",
+                    "red_wool_stairs", "snow_brick_double_slab", "snow_brick_slab", "snow_brick_stairs",
+                    "snow_brick_wall", "snow_bricks", "sulfur_spike", "trip_wire", "waxed_copper_bars",
+                    "waxed_copper_chain", "waxed_exposed_copper_bars", "waxed_exposed_copper_chain",
+                    "waxed_oxidized_copper_bars", "waxed_oxidized_copper_chain", "waxed_weathered_copper_bars",
+                    "waxed_weathered_copper_chain", "weathered_copper_bars", "weathered_copper_chain",
+                    "white_concrete_double_slab", "white_concrete_slab", "white_concrete_stairs",
+                    "white_stained_glass_pane", "white_wool_double_slab", "white_wool_slab", "white_wool_stairs",
+                    "wither_skeleton_skull", "yellow_concrete_double_slab", "yellow_concrete_slab",
+                    "yellow_concrete_stairs", "yellow_stained_glass_pane", "yellow_wool_double_slab",
+                    "yellow_wool_slab", "yellow_wool_stairs", "zombie_head" -> TRANSPARENT;
+            // Bedrock 1.26.70.3 map colors, packed in little-endian RGB order.
+            case "magma", "nether_brick", "nether_brick_double_slab", "nether_brick_fence", "nether_brick_slab",
+                    "nether_brick_stairs", "nether_brick_wall", "nether_gold_ore", "netherrack", "quartz_ore",
+                    "red_nether_brick", "red_nether_brick_double_slab", "red_nether_brick_slab",
+                    "red_nether_brick_stairs", "red_nether_brick_wall" -> 0x000270;
+            case "blackstone_slab", "blackstone_stairs", "blackstone_wall", "gilded_blackstone", "glowingobsidian",
+                    "hard_black_stained_glass", "obsidian", "polished_basalt", "polished_blackstone",
+                    "polished_blackstone_brick_double_slab", "polished_blackstone_brick_slab",
+                    "polished_blackstone_brick_stairs", "polished_blackstone_brick_wall", "polished_blackstone_bricks",
+                    "polished_blackstone_double_slab", "polished_blackstone_slab", "polished_blackstone_stairs",
+                    "polished_blackstone_wall", "respawn_anchor", "smooth_basalt" -> 0x191919;
+            case "lime_concrete", "lime_glazed_terracotta", "lime_shulker_box", "lime_stained_glass", "lime_wool" -> 0x19CC7F;
+            case "stripped_crimson_hyphae" -> 0x1D195C;
+            case "polished_tuff", "polished_tuff_double_slab", "polished_tuff_slab", "polished_tuff_stairs",
+                    "polished_tuff_wall", "tuff", "tuff_brick_double_slab", "tuff_brick_slab", "tuff_brick_stairs",
+                    "tuff_brick_wall", "tuff_bricks", "tuff_slab", "tuff_wall" -> 0x232939;
+            case "dripstone_block" -> 0x23324C;
+            case "resin_block", "resin_brick_double_slab", "resin_brick_slab", "resin_brick_stairs",
+                    "resin_brick_wall", "resin_bricks" -> 0x24529F;
+            case "yellow_terracotta" -> 0x2485BA;
+            case "green_terracotta" -> 0x2A524C;
+            case "decorated_pot", "red_terracotta" -> 0x2E3C8E;
+            case "mangrove_shelf", "muddy_mangrove_roots", "podzol", "poplar_wood", "spruce_double_slab",
+                    "spruce_fence", "spruce_fence_gate", "spruce_hanging_sign", "spruce_log", "spruce_planks",
+                    "spruce_shelf", "spruce_slab", "spruce_stairs", "spruce_trapdoor", "spruce_wood",
+                    "stripped_spruce_log", "stripped_spruce_wood" -> 0x315681;
+            case "enchanting_table", "hard_red_stained_glass", "mangrove_double_slab", "mangrove_fence",
+                    "mangrove_fence_gate", "mangrove_hanging_sign", "mangrove_log", "mangrove_planks",
+                    "mangrove_stairs", "nether_wart_block", "polished_cinnabar", "polished_cinnabar_double_slab",
+                    "polished_cinnabar_slab", "polished_cinnabar_wall", "red_concrete", "red_glazed_terracotta",
+                    "red_mushroom_block", "red_shulker_box", "red_stained_glass", "red_wool", "sniffer_egg",
+                    "stripped_mangrove_log", "stripped_mangrove_wood" -> 0x333399;
+            case "dark_oak_double_slab", "dark_oak_fence", "dark_oak_fence_gate", "dark_oak_hanging_sign",
+                    "dark_oak_log", "dark_oak_planks", "dark_oak_shelf", "dark_oak_slab", "dark_oak_stairs",
+                    "hard_brown_stained_glass", "soul_soil", "stripped_dark_oak_log", "stripped_dark_oak_wood" -> 0x334C66;
+            case "green_concrete", "green_glazed_terracotta", "green_shulker_box", "green_stained_glass", "green_wool",
+                    "hard_green_stained_glass", "moss_block" -> 0x337F66;
+            case "copper_block", "copper_bulb", "copper_chest", "copper_golem_statue", "copper_grate",
+                    "double_cut_copper_slab", "hardened_clay", "honeycomb_block", "lightning_rod", "orange_concrete",
+                    "pumpkin", "raw_copper_block", "red_sandstone", "red_sandstone_double_slab", "red_sandstone_slab",
+                    "red_sandstone_stairs", "red_sandstone_wall", "smooth_red_sandstone",
+                    "smooth_red_sandstone_double_slab", "smooth_red_sandstone_slab", "smooth_red_sandstone_stairs",
+                    "stripped_acacia_log", "waxed_chiseled_copper", "waxed_copper", "waxed_copper_bulb",
+                    "waxed_copper_chest", "waxed_copper_golem_statue", "waxed_copper_grate", "waxed_cut_copper",
+                    "waxed_cut_copper_slab", "waxed_cut_copper_stairs", "waxed_double_cut_copper_slab" -> 0x337FD8;
+            case "bamboo_block", "bamboo_double_slab", "bamboo_fence", "bamboo_fence_gate", "bamboo_hanging_sign",
+                    "bamboo_mosaic", "bamboo_mosaic_double_slab", "bamboo_mosaic_slab", "bamboo_mosaic_stairs",
+                    "bamboo_planks", "bamboo_shelf", "bamboo_slab", "hard_yellow_stained_glass", "hay_block",
+                    "polished_sulfur", "polished_sulfur_double_slab", "polished_sulfur_slab", "polished_sulfur_stairs",
+                    "polished_sulfur_wall", "sponge", "stripped_bamboo_block", "sulfur", "sulfur_brick_double_slab",
+                    "sulfur_brick_slab", "sulfur_brick_stairs", "sulfur_brick_wall", "sulfur_bricks",
+                    "sulfur_double_slab", "sulfur_slab", "sulfur_stairs", "sulfur_wall", "wet_sponge",
+                    "yellow_concrete", "yellow_glazed_terracotta", "yellow_shulker_box", "yellow_stained_glass",
+                    "yellow_wool" -> 0x33E5E5;
+            case "lime_terracotta" -> 0x357567;
+            case "slime" -> 0x38B27F;
+            case "emerald_block" -> 0x3AD900;
+            case "stripped_warped_hyphae", "warped_hyphae" -> 0x3E2C56;
+            case "composter", "fence_gate", "fletching_table", "lectern", "loom", "noteblock", "oak_double_slab",
+                    "oak_fence", "oak_hanging_sign", "oak_log", "oak_planks", "oak_shelf", "oak_slab", "oak_stairs",
+                    "oak_wood", "petrified_oak_double_slab", "petrified_oak_slab", "smithing_table",
+                    "stripped_oak_log", "stripped_oak_wood", "trapdoor", "trapped_chest" -> 0x48778F;
+            case "dried_ghast", "gray_concrete", "gray_shulker_box", "gray_wool", "hard_gray_stained_glass",
+                    "tinted_glass" -> 0x4C4C4C;
+            case "dirt", "dirt_with_roots", "farmland", "granite", "granite_double_slab", "granite_slab",
+                    "granite_stairs", "granite_wall", "grass_path", "info_update", "info_update2", "jukebox",
+                    "jungle_double_slab", "jungle_fence", "jungle_fence_gate", "jungle_hanging_sign", "jungle_log",
+                    "jungle_planks", "jungle_shelf", "jungle_slab", "jungle_stairs", "jungle_standing_sign",
+                    "packed_mud", "polished_granite", "polished_granite_double_slab", "polished_granite_slab",
+                    "polished_granite_stairs", "reserved6", "stripped_jungle_log", "stripped_jungle_wood" -> 0x4D6D97;
+            case "gold_block", "potent_sulfur", "raw_gold_block" -> 0x4DEEFA;
+            case "cherry_hanging_sign", "pink_terracotta", "stripped_cherry_wood" -> 0x4E4DA0;
+            case "blue_terracotta" -> 0x5C3E4C;
+            case "mud" -> 0x5C5C57;
+            case "exposed_chiseled_copper", "exposed_copper", "exposed_copper_bulb", "exposed_copper_chest",
+                    "exposed_copper_golem_statue", "exposed_copper_grate", "exposed_cut_copper",
+                    "exposed_cut_copper_slab", "exposed_cut_copper_stairs", "exposed_double_cut_copper_slab",
+                    "exposed_lightning_rod", "mud_brick_double_slab", "mud_brick_slab", "mud_brick_stairs",
+                    "mud_brick_wall", "mud_bricks", "waxed_exposed_chiseled_copper", "waxed_exposed_copper",
+                    "waxed_exposed_copper_bulb", "waxed_exposed_copper_chest", "waxed_exposed_copper_golem_statue",
+                    "waxed_exposed_copper_grate", "waxed_exposed_cut_copper", "waxed_exposed_cut_copper_stairs",
+                    "waxed_exposed_double_cut_copper_slab", "waxed_exposed_lightning_rod", "waxed_lightning_rod" -> 0x626B87;
+            case "deepslate", "deepslate_brick_double_slab", "deepslate_brick_slab", "deepslate_brick_stairs",
+                    "deepslate_brick_wall", "deepslate_bricks", "deepslate_coal_ore", "deepslate_copper_ore",
+                    "deepslate_diamond_ore", "deepslate_emerald_ore", "deepslate_gold_ore", "deepslate_iron_ore",
+                    "deepslate_lapis_ore", "deepslate_tile_double_slab", "deepslate_tile_slab",
+                    "deepslate_tile_stairs", "deepslate_tile_wall", "deepslate_tiles", "infested_deepslate",
+                    "polished_deepslate_double_slab", "polished_deepslate_slab", "polished_deepslate_stairs",
+                    "polished_deepslate_wall", "reinforced_deepslate" -> 0x646464;
+            case "magenta_terracotta" -> 0x6C5795;
+            case "blast_furnace", "chemical_heat", "cobblestone_wall", "copper_ore", "deny", "diamond_ore",
+                    "dispenser", "dropper", "emerald_ore", "ender_chest", "gold_ore", "infested_cobblestone",
+                    "infested_mossy_stone_bricks", "infested_stone", "infested_stone_bricks", "iron_ore",
+                    "mossy_cobblestone", "mossy_cobblestone_double_slab", "mossy_cobblestone_slab",
+                    "mossy_cobblestone_stairs", "mossy_cobblestone_wall", "mossy_stone_brick_double_slab",
+                    "mossy_stone_brick_slab", "mossy_stone_brick_stairs", "mossy_stone_brick_wall",
+                    "mossy_stone_bricks", "normal_stone_double_slab", "normal_stone_stairs", "pale_oak_wood",
+                    "polished_andesite", "polished_andesite_double_slab", "polished_andesite_slab",
+                    "polished_andesite_stairs", "smoker", "smooth_stone", "smooth_stone_double_slab",
+                    "smooth_stone_slab", "stone", "stone_brick_slab", "stone_brick_wall", "stone_stairs",
+                    "stonecutter_block" -> 0x707070;
+            case "element_104", "element_105", "element_106", "element_107", "element_108", "element_109",
+                    "element_110", "element_111", "element_112", "element_21", "element_22", "element_23",
+                    "element_24", "element_25", "element_26", "element_27", "element_28", "element_29", "element_30",
+                    "element_39", "element_40", "element_41", "element_42", "element_43", "element_44", "element_45",
+                    "element_46", "element_47", "element_48", "element_72", "element_73", "element_74", "element_75",
+                    "element_76", "element_77", "element_78", "element_79", "element_80" -> 0x828282;
+            case "warped_wart_block" -> 0x85B414;
+            case "oxidized_chiseled_copper", "oxidized_copper", "oxidized_copper_bulb", "oxidized_copper_chest",
+                    "oxidized_copper_golem_statue", "oxidized_copper_grate", "oxidized_cut_copper",
+                    "oxidized_cut_copper_slab", "oxidized_cut_copper_stairs", "oxidized_double_cut_copper_slab",
+                    "oxidized_lightning_rod", "warped_nylium", "waxed_oxidized_chiseled_copper",
+                    "waxed_oxidized_copper", "waxed_oxidized_copper_bulb", "waxed_oxidized_copper_chest",
+                    "waxed_oxidized_copper_golem_statue", "waxed_oxidized_cut_copper",
+                    "waxed_oxidized_cut_copper_slab", "waxed_oxidized_cut_copper_stairs",
+                    "waxed_oxidized_double_cut_copper_slab", "waxed_oxidized_lightning_rod" -> 0x867E16;
+            case "light_blue_terracotta" -> 0x8A6C70;
+            case "warped_fence_gate", "warped_planks", "warped_shelf", "warped_stairs",
+                    "waxed_weathered_chiseled_copper", "waxed_weathered_copper", "waxed_weathered_copper_bulb",
+                    "waxed_weathered_copper_chest", "waxed_weathered_copper_golem_statue",
+                    "waxed_weathered_copper_grate", "waxed_weathered_cut_copper", "waxed_weathered_cut_copper_slab",
+                    "waxed_weathered_cut_copper_stairs", "waxed_weathered_double_cut_copper_slab",
+                    "waxed_weathered_lightning_rod", "weathered_chiseled_copper", "weathered_copper",
+                    "weathered_copper_bulb", "weathered_copper_chest", "weathered_copper_golem_statue",
+                    "weathered_copper_grate", "weathered_cut_copper", "weathered_cut_copper_slab",
+                    "weathered_cut_copper_stairs", "weathered_double_cut_copper_slab", "weathered_lightning_rod" -> 0x8C8E3A;
+            case "raw_iron_block" -> 0x93AFD8;
+            case "verdant_froglight" -> 0x96A77F;
+            case "hard_cyan_stained_glass", "nether_sprouts", "prismarine", "prismarine_double_slab",
+                    "prismarine_slab", "prismarine_stairs", "prismarine_wall", "warped_double_slab", "warped_fence",
+                    "warped_hanging_sign", "warped_slab", "warped_trapdoor" -> 0x997F4C;
+            case "jigsaw", "light_gray_wool", "pale_moss_block", "poplar_double_slab", "poplar_fence",
+                    "poplar_fence_gate", "poplar_hanging_sign", "poplar_log", "poplar_planks", "poplar_shelf",
+                    "poplar_slab", "poplar_stairs", "poplar_trapdoor", "silver_glazed_terracotta",
+                    "stripped_poplar_log", "stripped_poplar_wood" -> 0x999999;
+            case "cherry_double_slab", "cherry_fence", "cherry_fence_gate", "cherry_log", "cherry_planks",
+                    "cherry_shelf", "stripped_cherry_log", "white_terracotta" -> 0xA1B1D1;
+            case "end_brick_stairs", "end_bricks", "end_stone", "end_stone_brick_double_slab", "end_stone_brick_slab",
+                    "end_stone_brick_wall", "glowstone", "ochre_froglight", "sandstone_double_slab",
+                    "sandstone_stairs", "smooth_sandstone", "smooth_sandstone_double_slab", "smooth_sandstone_slab",
+                    "smooth_sandstone_stairs", "stripped_birch_log", "stripped_birch_wood" -> 0xA3E9F7;
+            case "hard_pink_stained_glass", "pearlescent_froglight", "pink_concrete", "pink_glazed_terracotta",
+                    "pink_shulker_box", "pink_stained_glass", "pink_wool" -> 0xA57FF2;
+            case "copper_trapdoor", "exposed_copper_trapdoor", "iron_block", "iron_trapdoor",
+                    "oxidized_copper_trapdoor", "waxed_copper_trapdoor", "waxed_exposed_copper_trapdoor",
+                    "waxed_oxidized_copper_trapdoor", "waxed_weathered_copper_trapdoor", "weathered_copper_trapdoor" -> 0xA7A7A7;
+            case "blue_concrete", "blue_glazed_terracotta", "blue_shulker_box", "blue_stained_glass", "blue_wool",
+                    "hard_blue_stained_glass" -> 0xB24C33;
+            case "web" -> 0xC7C7C7;
+            case "hard_purple_stained_glass", "mycelium", "purple_concrete", "purple_glazed_terracotta",
+                    "purple_shulker_box", "purple_wool" -> 0xCD5A99;
+            case "diamond_block", "prismarine_brick_double_slab", "prismarine_brick_slab", "prismarine_bricks",
+                    "prismarine_bricks_stairs" -> 0xD5DB5C;
+            case "deprecated_purpur_block_1", "deprecated_purpur_block_2", "magenta_concrete",
+                    "magenta_glazed_terracotta", "magenta_stained_glass", "purpur_block", "purpur_pillar",
+                    "purpur_slab", "purpur_stairs" -> 0xD84CB2;
+            case "light_blue_concrete", "light_blue_glazed_terracotta", "light_blue_shulker_box",
+                    "light_blue_stained_glass" -> 0xD89966;
+            case "diorite", "diorite_double_slab", "diorite_slab", "diorite_stairs", "diorite_wall",
+                    "pale_oak_double_slab", "pale_oak_fence_gate", "pale_oak_hanging_sign", "pale_oak_log",
+                    "pale_oak_planks", "pale_oak_shelf", "pale_oak_slab", "pale_oak_stairs", "pale_oak_trapdoor",
+                    "polished_diorite", "polished_diorite_double_slab", "polished_diorite_slab",
+                    "polished_diorite_stairs", "quartz_block", "quartz_bricks", "quartz_double_slab", "quartz_pillar",
+                    "quartz_slab", "quartz_stairs", "smooth_quartz", "smooth_quartz_double_slab", "smooth_quartz_slab",
+                    "smooth_quartz_stairs", "stripped_pale_oak_log", "stripped_pale_oak_wood" -> 0xF5FCFF;
+            case "lapis_block" -> 0xFF804A;
+            case "blue_ice", "frosted_ice", "ice", "packed_ice" -> 0xFFA0A0;
+            case "compound_creator", "element_constructor", "hard_white_stained_glass", "lodestone", "snow", "target",
+                    "white_concrete", "white_glazed_terracotta", "white_shulker_box", "white_stained_glass",
+                    "white_wool" -> 0xFFFFFF;
+            default -> UNKNOWN;
+        };
+    }
+}

@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-assets:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-assets:0.2.0")
 }
 ```
 
@@ -40,6 +40,8 @@ class LoadAssets {
 ```
 
 ## Host responsibilities
+
+Filter names with `VanillaPacks.packName` before sorting by `PACK_ORDER`. Keep version views in a bounded `VanillaPacks.Cache` and resolve overrides from the last layer first.
 
 Supply licensed game files. The [Bun preparation code](bun/index.ts) builds the bundle through the [repository script](../../scripts/bundle-bedrock-assets.ts). The Java artifact contains the reader only. Key archives by resource name, including `BedrockAssets.CORE_IMAGES` when needed. Restrict resource lookups to the bundle.
 

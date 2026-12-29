@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-inventory:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-inventory:0.2.0")
 }
 ```
 
@@ -33,7 +33,9 @@ class InventoryExample {
 
 ## Host responsibilities
 
-A stack of five gives three items. Implement `InventoryStack` for your stack type and supply independent copies for planning. Send requests and reconcile the predicted changes with server responses in the host.
+Use `SlotReconciliation` to apply predictions or roll back unconfirmed slots. Supply the original and predicted snapshots and exclude slots with newer server revisions.
+
+A stack of five gives three items. Implement `InventoryStack` for your stack type and supply independent copies for planning. Send requests and track server revisions in the host.
 
 ## Run the tests
 

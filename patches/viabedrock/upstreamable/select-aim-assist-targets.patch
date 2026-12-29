@@ -17,6 +17,8 @@ packet 321 after each local teleport, even for an unchanged destination.
 Refresh the accepted perspective against the current preset definitions.
 Reject stale epochs or presets and retain ordinary update deduplication.
 
+Use bedrock-camera to trace the host collision boxes and evaluate aim assist independently of the connection.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..eadb866525ca6bf1425f809dd95ec39adb94daae
@@ -178,461 +180,6 @@ index 0000000000000000000000000000000000000000..eadb866525ca6bf1425f809dd95ec39a
 +            if (cameraPreset.length() > 1024 || action < 0 || action > 255) {
 +                throw new IllegalArgumentException("Invalid aim-assist activation request");
 +            }
-+        }
-+    }
-+
-+}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistBlocks.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistBlocks.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..b14252b379286c18b887feac53c7b74677a8c402
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistBlocks.java
-@@ -0,0 +1,449 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import net.pistonmaster.stackanvil.camera.CameraAimAssistTargeting;
-+import net.pistonmaster.stackanvil.camera.CameraAimAssistTargeting.Candidate;
-+import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraRaycast.Box;
-+
-+import java.util.ArrayList;
-+import java.util.Arrays;
-+import java.util.HashMap;
-+import java.util.List;
-+import java.util.Map;
-+import java.util.Objects;
-+
-+/** Native block discovery, two-slice cache and visible-face queries. World geometry and policies are caller-owned. */
-+public final class CameraAimAssistBlocks {
-+
-+    private static final List<Vector> NORMALS = List.of(new Vector(0, -1, 0), new Vector(0, 1, 0),
-+            new Vector(0, 0, -1), new Vector(0, 0, 1), new Vector(-1, 0, 0), new Vector(1, 0, 0));
-+    private final Cache cache = new Cache();
-+
-+    /** Clear retains allocation between slices; removal of the native component resets its bucket count too. */
-+    public void reset() {
-+        this.cache.clear();
-+        this.cache.buckets = new Entry[8];
-+    }
-+
-+    /**
-+     * The caller refreshes its cached frustum on odd ticks only. Odd captures clear the previous targets;
-+     * even captures append the lower half. Both halves retain the first observation of each block position.
-+     */
-+    public void capture(final int tick, final CameraAimAssistFrustum frustum, final boolean liquids, final World world) {
-+        if ((tick & 1) != 0) {
-+            this.cache.clear();
-+        }
-+        for (final Vector end : rays(frustum, (tick & 1) == 0)) {
-+            final Hit hit = cast(frustum.origin(), end, (int) frustum.distance(), false, liquids, world);
-+            if (hit != null && !hit.excluded) {
-+                this.cache.add(hit);
-+            }
-+        }
-+    }
-+
-+    /** Native final selection calls this on even ticks, after the second discovery slice. */
-+    public List<Target> visibleTargets(final Vector eye, final float distance, final boolean liquids, final World world) {
-+        final List<Target> targets = new ArrayList<>();
-+        for (final Hit hit : this.cache.targets()) {
-+            final List<Point> points = visiblePoints(hit, eye, distance, liquids, world);
-+            if (!points.isEmpty()) {
-+                targets.add(new Target(hit, points, CameraAimAssistTargeting.priorityScale(hit.priority)));
-+            }
-+        }
-+        return List.copyOf(targets);
-+    }
-+
-+    public List<Hit> capturedTargets() {
-+        return this.cache.targets();
-+    }
-+
-+    /** Native uses ceil(vertical) rows and twice ceil(horizontal) columns per slice, with one-block spacing. */
-+    public static List<Vector> rays(final CameraAimAssistFrustum frustum, final boolean lowerHalf) {
-+        final float horizontal = frustum.horizontalExtent();
-+        final float vertical = frustum.verticalExtent();
-+        if (!Float.isFinite(horizontal) || !Float.isFinite(vertical) || horizontal < 0 || vertical < 0
-+                || horizontal > 16 || vertical > 16) {
-+            throw new IllegalArgumentException("Invalid aim-assist grid extents");
-+        }
-+        final int rows = (int) Math.ceil(vertical);
-+        final int columns = 2 * (int) Math.ceil(horizontal);
-+        final Vector right = frustum.right();
-+        final Vector up = frustum.up();
-+        float x = right.x() * horizontal + frustum.farCenter().x() + up.x() * vertical;
-+        float y = right.y() * horizontal + frustum.farCenter().y() + up.y() * vertical;
-+        float z = right.z() * horizontal + frustum.farCenter().z() + up.z() * vertical;
-+        if (lowerHalf) {
-+            x -= up.x() * rows;
-+            y -= up.y() * rows;
-+            z -= up.z() * rows;
-+        }
-+        final List<Vector> rays = new ArrayList<>(rows * columns);
-+        for (int row = 0; row < rows; row++) {
-+            for (int column = 0; column < columns; column++) {
-+                rays.add(new Vector((x - right.x() * column) - up.x() * row,
-+                        (y - right.y() * column) - up.y() * row, (z - right.z() * column) - up.z() * row));
-+            }
-+        }
-+        return List.copyOf(rays);
-+    }
-+
-+    /** Face points remain in Bedrock down/up/north/south/west/east order. Excluded obstructions still block visibility. */
-+    public static List<Point> visiblePoints(final Hit hit, final Vector eye, final float distance,
-+                                           final boolean liquids, final World world) {
-+        final Box box = hit.bounds;
-+        final float hx = (box.maxX() - box.minX()) * .5F;
-+        final float hy = (box.maxY() - box.minY()) * .5F;
-+        final float hz = (box.maxZ() - box.minZ()) * .5F;
-+        final float cx = box.minX() + hx;
-+        final float cy = box.minY() + hy;
-+        final float cz = box.minZ() + hz;
-+        final List<Point> points = new ArrayList<>(3);
-+        for (int face = 0; face < NORMALS.size(); face++) {
-+            final Vector normal = NORMALS.get(face);
-+            final Vector point = new Vector(hx * normal.x() + cx, hy * normal.y() + cy, hz * normal.z() + cz);
-+            if ((eye.z() - point.z()) * normal.z()
-+                    + ((eye.y() - point.y()) * normal.y() + (eye.x() - point.x()) * normal.x()) > 0) {
-+                final Vector start = new Vector(point.x() - normal.x() * .001F,
-+                        point.y() - normal.y() * .001F, point.z() - normal.z() * .001F);
-+                if (!world.obstructed(start, eye, (int) distance, liquids) && points.size() < 3) {
-+                    points.add(new Point(face, point));
-+                }
-+            }
-+        }
-+        return List.copyOf(points);
-+    }
-+
-+    /**
-+     * Maximum steps counts DDA transitions, not Euclidean distance. The starting cell always uses the base layer
-+     * and skips a box enclosing the start. Later cells prefer accepted extra blocks when liquids are enabled.
-+     * Discovery intersects whole grid cells; obstruction intersects their native selection boxes.
-+     */
-+    public static Hit cast(final Vector start, final Vector end, final int maximumSteps, final boolean exactBounds,
-+                           final boolean liquids, final World world) {
-+        if (maximumSteps < 0 || maximumSteps > 16) {
-+            throw new IllegalArgumentException("Invalid aim-assist ray step limit");
-+        }
-+        if (nan(start) || nan(end)) {
-+            return null;
-+        }
-+        int x = floor(start.x());
-+        int y = floor(start.y());
-+        int z = floor(start.z());
-+        final int endX = floor(end.x());
-+        final int endY = floor(end.y());
-+        final int endZ = floor(end.z());
-+        final Block initial = world.base(x, y, z);
-+        if (accepted(initial, liquids) && nonempty(initial.bounds) && !contains(initial.bounds, start)) {
-+            final Surface surface = intersect(initial.bounds, start, end);
-+            if (surface != null) {
-+                final Vector point = surface.position;
-+                return new Hit(new Cell(floor(point.x()), floor(point.y()), floor(point.z())), initial.bounds,
-+                        surface.face, initial.priority, false, false, initial.excluded);
-+            }
-+        }
-+        float px = start.x();
-+        float py = start.y();
-+        float pz = start.z();
-+        for (int step = 0; step < maximumSteps; step++) {
-+            if (Float.isNaN(px) || Float.isNaN(py) || Float.isNaN(pz) || x == endX && y == endY && z == endZ) {
-+                return null;
-+            }
-+            final float bx = x < endX ? (float) (x + 1) : x > endX ? x : 0;
-+            final float by = y < endY ? (float) (y + 1) : y > endY ? y : 0;
-+            final float bz = z < endZ ? (float) (z + 1) : z > endZ ? z : 0;
-+            final float dx = end.x() - px;
-+            final float dy = end.y() - py;
-+            final float dz = end.z() - pz;
-+            final float tx = x == endX ? 999 : (bx - px) / dx;
-+            final float ty = y == endY ? 999 : (by - py) / dy;
-+            final float tz = z == endZ ? 999 : (bz - pz) / dz;
-+            if (ty > tx && tz > tx) {
-+                x += x < endX ? 1 : -1;
-+                px = bx;
-+                py += dy * tx;
-+                pz += dz * tx;
-+            } else if (ty < tz) {
-+                y += y < endY ? 1 : -1;
-+                px += dx * ty;
-+                py = by;
-+                pz += dz * ty;
-+            } else {
-+                z += z < endZ ? 1 : -1;
-+                px += dx * tz;
-+                py += dy * tz;
-+                pz = bz;
-+            }
-+            Block block = liquids ? world.extra(x, y, z) : null;
-+            final boolean extra = accepted(block, liquids);
-+            if (!extra) {
-+                block = world.base(x, y, z);
-+            }
-+            if (!accepted(block, liquids)) {
-+                continue;
-+            }
-+            final Box bounds = exactBounds ? block.bounds : cellBounds(x, y, z);
-+            final Surface surface = intersect(bounds, start, end);
-+            if (surface != null) {
-+                return new Hit(new Cell(x, y, z), block.bounds, surface.face, block.priority,
-+                        extra || block.liquid, !extra && block.liquid && block.liquidDepth != 0, block.excluded);
-+            }
-+        }
-+        return null;
-+    }
-+
-+    /**
-+     * Native aim intersections use world-space float math. CameraRaycast.Box instead subtracts the block cell
-+     * before intersecting camera collision shapes; reusing that method changes large-coordinate results.
-+     */
-+    public static Surface intersect(final Box box, final Vector start, final Vector end) {
-+        if (!nonempty(box)) {
-+            return null;
-+        }
-+        final float dx = end.x() - start.x();
-+        final float dy = end.y() - start.y();
-+        final float dz = end.z() - start.z();
-+        float closest = Float.POSITIVE_INFINITY;
-+        Surface selected = null;
-+        for (int plane = 0; plane < 6; plane++) {
-+            final int axis = plane / 2;
-+            final float delta = axis == 0 ? dx : axis == 1 ? dy : dz;
-+            if (delta * delta < 1E-7F) {
-+                continue;
-+            }
-+            final boolean upper = (plane & 1) != 0;
-+            final float boundary = switch (axis) {
-+                case 0 -> upper ? box.maxX() : box.minX();
-+                case 1 -> upper ? box.maxY() : box.minY();
-+                default -> upper ? box.maxZ() : box.minZ();
-+            };
-+            final float origin = axis == 0 ? start.x() : axis == 1 ? start.y() : start.z();
-+            final float fraction = (boundary - origin) / delta;
-+            if (!(fraction >= 0 && fraction <= 1)) {
-+                continue;
-+            }
-+            final float x = fraction * dx + start.x();
-+            final float y = fraction * dy + start.y();
-+            final float z = fraction * dz + start.z();
-+            if (axis != 0 && !(x >= box.minX() && x <= box.maxX()) || axis != 1 && !(y >= box.minY() && y <= box.maxY())
-+                    || axis != 2 && !(z >= box.minZ() && z <= box.maxZ())) {
-+                continue;
-+            }
-+            final float sx = x - start.x();
-+            final float sy = y - start.y();
-+            final float sz = z - start.z();
-+            final float distance = sz * sz + (sy * sy + sx * sx);
-+            if (selected == null || distance < closest) {
-+                closest = distance;
-+                final int face = switch (axis) {
-+                    case 0 -> 4 + (plane & 1);
-+                    case 1 -> plane & 1;
-+                    default -> 2 + (plane & 1);
-+                };
-+                selected = new Surface(new Vector(x, y, z), face);
-+            }
-+        }
-+        return selected;
-+    }
-+
-+    private static boolean accepted(final Block block, final boolean liquids) {
-+        return block != null && (liquids || !block.liquid);
-+    }
-+
-+    private static Box cellBounds(final int x, final int y, final int z) {
-+        final float hx = x + 1;
-+        final float hy = y + 1;
-+        final float hz = z + 1;
-+        return new Box(Math.min(x, hx), Math.min(y, hy), Math.min(z, hz), Math.max(x, hx), Math.max(y, hy), Math.max(z, hz));
-+    }
-+
-+    private static boolean nonempty(final Box box) {
-+        return box.minX() < box.maxX() && box.minY() < box.maxY() && box.minZ() < box.maxZ();
-+    }
-+
-+    private static boolean contains(final Box box, final Vector point) {
-+        return point.x() >= box.minX() && point.x() <= box.maxX() && point.y() >= box.minY() && point.y() <= box.maxY()
-+                && point.z() >= box.minZ() && point.z() <= box.maxZ();
-+    }
-+
-+    private static boolean nan(final Vector point) {
-+        return Float.isNaN(point.x()) || Float.isNaN(point.y()) || Float.isNaN(point.z());
-+    }
-+
-+    private static int floor(final float value) {
-+        // CVTTSS2SI returns INT_MIN for out-of-range native coordinates.
-+        return value < Integer.MIN_VALUE || value >= 2147483648F ? Integer.MIN_VALUE : (int) Math.floor(value);
-+    }
-+
-+    private static long hash(final Cell cell) {
-+        long hash = coordinateHash(cell.x) + 0x9E3779B9L;
-+        hash ^= coordinateHash(cell.y) + 0x9E3779B9L + (hash >>> 2) + (hash << 6);
-+        return hash ^ (coordinateHash(cell.z) + 0x9E3779B9L + (hash >>> 2) + (hash << 6));
-+    }
-+
-+    private static long coordinateHash(final int coordinate) {
-+        long hash = 0xCBF29CE484222325L;
-+        for (int shift = 0; shift < 32; shift += 8) {
-+            hash = (hash ^ (coordinate >>> shift & 255)) * 0x100000001B3L;
-+        }
-+        return hash;
-+    }
-+
-+    public interface World {
-+        /** Returns null for air. Bounds must be the actual world-space native selection envelope, including known empty boxes. */
-+        Block base(int x, int y, int z);
-+
-+        Block extra(int x, int y, int z);
-+
-+        /** The shared exact-box query is also useful when filtering entity candidates. */
-+        default boolean obstructed(final Vector start, final Vector end, final int maximumSteps, final boolean liquids) {
-+            return cast(start, end, maximumSteps, true, liquids, this) != null;
-+        }
-+    }
-+
-+    /** Priority and exclusion are resolved against the current native category before the query. */
-+    public record Block(Box bounds, boolean liquid, int priority, boolean excluded, int liquidDepth) {
-+        public Block {
-+            Objects.requireNonNull(bounds);
-+        }
-+    }
-+
-+    public record Cell(int x, int y, int z) {
-+    }
-+
-+    public record Hit(Cell cell, Box bounds, int face, int priority, boolean liquid, boolean nonzeroLiquidDepth, boolean excluded) {
-+    }
-+
-+    public record Surface(Vector position, int face) {
-+    }
-+
-+    public record Point(int face, Vector position) {
-+    }
-+
-+    public record Target(Hit hit, List<Point> points, float scale) {
-+        public Target {
-+            points = List.copyOf(points);
-+            if (points.isEmpty() || points.size() > 3) {
-+                throw new IllegalArgumentException("Invalid aim-assist face count");
-+            }
-+        }
-+
-+        public Candidate<Target> candidate() {
-+            return new Candidate<>(this, this.points.stream().map(Point::position).toList(), this.scale);
-+        }
-+    }
-+
-+    /** Native unordered-map iteration is observable when scores tie. Clear retains the bucket allocation. */
-+    static final class Cache {
-+        private final Map<Cell, Entry> entries = new HashMap<>();
-+        private Entry[] buckets = new Entry[8];
-+        private Entry first;
-+        private Entry last;
-+
-+        void clear() {
-+            this.entries.clear();
-+            Arrays.fill(this.buckets, null);
-+            this.first = this.last = null;
-+        }
-+
-+        boolean add(final Hit hit) {
-+            if (this.entries.containsKey(hit.cell)) {
-+                return false;
-+            }
-+            if (this.entries.size() + 1 > this.buckets.length) {
-+                int count = this.entries.size() + 1;
-+                if (this.buckets.length < 512) {
-+                    count = Math.max(count, this.buckets.length * 8);
-+                }
-+                this.rehash(Integer.highestOneBit(count - 1) << 1);
-+            }
-+            final Entry entry = new Entry(hit, hash(hit.cell));
-+            final int bucket = (int) entry.hash & this.buckets.length - 1;
-+            this.insertBefore(entry, this.buckets[bucket]);
-+            this.buckets[bucket] = entry;
-+            this.entries.put(hit.cell, entry);
-+            return true;
-+        }
-+
-+        int bucketCount() {
-+            return this.buckets.length;
-+        }
-+
-+        List<Hit> targets() {
-+            final List<Hit> hits = new ArrayList<>(this.entries.size());
-+            for (Entry entry = this.first; entry != null; entry = entry.next) {
-+                hits.add(entry.hit);
-+            }
-+            return List.copyOf(hits);
-+        }
-+
-+        private void rehash(final int count) {
-+            this.buckets = new Entry[count];
-+            for (Entry entry = this.first; entry != null; ) {
-+                final Entry next = entry.next;
-+                final int bucket = (int) entry.hash & count - 1;
-+                final Entry before = this.buckets[bucket];
-+                if (before != null) {
-+                    if (entry.previous != null) {
-+                        entry.previous.next = entry.next;
-+                    } else {
-+                        this.first = entry.next;
-+                    }
-+                    if (entry.next != null) {
-+                        entry.next.previous = entry.previous;
-+                    } else {
-+                        this.last = entry.previous;
-+                    }
-+                    this.insertBefore(entry, before);
-+                }
-+                this.buckets[bucket] = entry;
-+                entry = next;
-+            }
-+        }
-+
-+        private void insertBefore(final Entry entry, final Entry before) {
-+            final Entry previous = before == null ? this.last : before.previous;
-+            entry.previous = previous;
-+            entry.next = before;
-+            if (previous != null) {
-+                previous.next = entry;
-+            } else {
-+                this.first = entry;
-+            }
-+            if (before != null) {
-+                before.previous = entry;
-+            } else {
-+                this.last = entry;
-+            }
-+        }
-+    }
-+
-+    private static final class Entry {
-+        private final Hit hit;
-+        private final long hash;
-+        private Entry previous;
-+        private Entry next;
-+
-+        private Entry(final Hit hit, final long hash) {
-+            this.hit = hit;
-+            this.hash = hash;
 +        }
 +    }
 +
@@ -936,159 +483,6 @@ index 0000000000000000000000000000000000000000..b826ab963a879be18af5ebb853fde339
 +    }
 +
 +}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistFrustum.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistFrustum.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..dabd6b548d2f4073bd73717e03b49a859f85efc4
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistFrustum.java
-@@ -0,0 +1,147 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import net.pistonmaster.stackanvil.camera.CameraPose;
-+import net.pistonmaster.stackanvil.camera.CameraAimAssistTargeting.Candidate;
-+import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraRaycast.Box;
-+import net.pistonmaster.cubeconverter.molang.BedrockTrigonometry;
-+
-+import java.util.ArrayList;
-+import java.util.List;
-+
-+/** Native eye-space candidate geometry, independent of actor enumeration and world obstruction. */
-+public record CameraAimAssistFrustum(Vector origin, Vector direction, Vector farCenter, Vector right, Vector up,
-+                                     float horizontalExtent, float verticalExtent, float distance, List<Plane> planes) {
-+
-+    public CameraAimAssistFrustum {
-+        planes = List.copyOf(planes);
-+        if (planes.size() != 5) {
-+            throw new IllegalArgumentException("Aim-assist geometry requires five planes");
-+        }
-+    }
-+
-+    /** Wire angle X controls the vertical extent and angle Y controls the horizontal extent. */
-+    public static CameraAimAssistFrustum create(final Vector origin, final Vector direction,
-+                                                 final float angleX, final float angleY, final float distance) {
-+        if (!Float.isFinite(angleX) || !Float.isFinite(angleY) || !Float.isFinite(distance)
-+                || angleX < 10 || angleX > 90 || angleY < 10 || angleY > 90 || distance < 1 || distance > 16) {
-+            throw new IllegalArgumentException("Invalid aim-assist geometry settings");
-+        }
-+        final float rx = direction.y() * 0 + direction.z();
-+        final float ry = direction.z() * 0 - direction.x() * 0;
-+        final float rz = -direction.x() - direction.y() * 0;
-+        final float length = (float) Math.sqrt(rz * rz + (ry * ry + rx * rx));
-+        final Vector right = length < .0001F ? Vector.ZERO : new Vector(rx / length, ry / length, rz / length);
-+        final Vector up = cross(direction, right);
-+        final float horizontal = tangent(angleY * .5F * CameraPose.DEGREES) * distance;
-+        final float vertical = tangent(angleX * .5F * CameraPose.DEGREES) * distance;
-+        final Vector far = origin.add(scale(direction, distance));
-+        final Vector rightOffset = scale(right, horizontal);
-+        final Vector upOffset = scale(up, vertical);
-+        final Vector topLeft = far.subtract(rightOffset).add(upOffset);
-+        final Vector topRight = far.add(rightOffset).add(upOffset);
-+        final Vector bottomLeft = far.subtract(rightOffset).subtract(upOffset);
-+        final Vector bottomRight = far.add(rightOffset).subtract(upOffset);
-+        return new CameraAimAssistFrustum(origin, direction, far, right, up, horizontal, vertical, distance, List.of(
-+                plane(cross(topLeft.subtract(origin), bottomLeft.subtract(topLeft)), origin),
-+                plane(cross(origin.subtract(topRight), bottomRight.subtract(topRight)), origin),
-+                plane(cross(bottomRight.subtract(bottomLeft), origin.subtract(bottomRight)), origin),
-+                plane(cross(origin.subtract(topLeft), topRight.subtract(origin)), origin),
-+                new Plane(-direction.x(), -direction.y(), -direction.z(), dot(far, direction))));
-+    }
-+
-+    /** Native point tests exclude the boundaries of all four sides and the far plane. */
-+    public boolean contains(final Vector point) {
-+        for (final Plane plane : this.planes) {
-+            if (!plane.contains(point)) {
-+                return false;
-+            }
-+        }
-+        return true;
-+    }
-+
-+    /** Tests the box point nearest the eye, before using the box center for ranking. */
-+    public boolean accepts(final Box box) {
-+        final float x = clamp(this.origin.x(), box.minX(), box.maxX());
-+        final float y = clamp(this.origin.y(), box.minY(), box.maxY());
-+        final float z = clamp(this.origin.z(), box.minZ(), box.maxZ());
-+        final float dx = this.origin.x() - x;
-+        final float dy = this.origin.y() - y;
-+        final float dz = this.origin.z() - z;
-+        return dz * dz + (dy * dy + dx * dx) < this.distance * this.distance && this.contains(new Vector(x, y, z));
-+    }
-+
-+    /**
-+     * Sub-hitboxes replace generic picking boxes; nonempty lists suppress fallback even when none qualify.
-+     * Native checks the 101-candidate threshold once per actor, so one actor can append multiple boxes at 100.
-+     * Actor exclusions and obstruction must be resolved by the caller.
-+     */
-+    public <T> List<Candidate<T>> candidates(final T identity, final List<Box> subHitboxes, final List<Box> pickingBoxes,
-+                                            final Box fallback, final int existingCount, final float scale) {
-+        if (existingCount < 0) {
-+            throw new IllegalArgumentException("Invalid aim-assist candidate count");
-+        }
-+        if (existingCount >= 101) {
-+            return List.of();
-+        }
-+        final List<Box> boxes = !subHitboxes.isEmpty() ? subHitboxes : !pickingBoxes.isEmpty() ? pickingBoxes : List.of(fallback);
-+        final List<Candidate<T>> result = new ArrayList<>();
-+        for (final Box box : boxes) {
-+            if (this.accepts(box)) {
-+                result.add(new Candidate<>(identity, List.of(new Vector(
-+                        (box.maxX() - box.minX()) * .5F + box.minX(),
-+                        (box.maxY() - box.minY()) * .5F + box.minY(),
-+                        (box.maxZ() - box.minZ()) * .5F + box.minZ())), scale));
-+            }
-+        }
-+        return List.copyOf(result);
-+    }
-+
-+    private static float clamp(final float value, final float min, final float max) {
-+        return max < value ? max : value <= min ? min : value;
-+    }
-+
-+    private static float tangent(final float radians) {
-+        return BedrockTrigonometry.sine(radians) / BedrockTrigonometry.cosine(radians);
-+    }
-+
-+    private static Vector scale(final Vector v, final float factor) {
-+        return new Vector(v.x() * factor, v.y() * factor, v.z() * factor);
-+    }
-+
-+    private static Vector cross(final Vector a, final Vector b) {
-+        return new Vector(a.y() * b.z() - a.z() * b.y(), a.z() * b.x() - a.x() * b.z(), a.x() * b.y() - a.y() * b.x());
-+    }
-+
-+    private static float dot(final Vector a, final Vector b) {
-+        return a.z() * b.z() + (a.y() * b.y() + a.x() * b.x());
-+    }
-+
-+    private static Plane plane(final Vector normal, final Vector origin) {
-+        return new Plane(normal.x(), normal.y(), normal.z(), -dot(origin, normal));
-+    }
-+
-+    public record Plane(float x, float y, float z, float offset) {
-+        public boolean contains(final Vector point) {
-+            return this.z * point.z() + (this.y * point.y() + this.x * point.x()) + this.offset > 0;
-+        }
-+    }
-+
-+}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistHeldItem.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistHeldItem.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..a39a99070e5a1442081adeb20c9afae31c9ffb5e
@@ -1334,10 +728,10 @@ index 0000000000000000000000000000000000000000..7826691bfef5ea2706223631925d95ef
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistPolicies.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistPolicies.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..53b72d522f554d9351894e4f278a56b9d636bdb7
+index 0000000000000000000000000000000000000000..5f38c27e3817a6be5c3bbc2af3d110d0000a9bae
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistPolicies.java
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,119 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1356,6 +750,10 @@ index 0000000000000000000000000000000000000000..53b72d522f554d9351894e4f278a56b9
 + * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +package net.raphimc.viabedrock.api.model;
++
++import net.pistonmaster.stackanvil.camera.CameraAimAssistBlocks;
++
++import net.pistonmaster.stackanvil.camera.CameraRaycast;
 +
 +import net.raphimc.viabedrock.protocol.model.CameraAimAssistData;
 +
@@ -1569,221 +967,6 @@ index 0000000000000000000000000000000000000000..6bf7f9da04e301a1f276661fc04041a4
 +            if (epoch < 0 || positionSequence < 0 || presetIndex < 0) {
 +                throw new IllegalArgumentException("Invalid aim-assist camera context");
 +            }
-+        }
-+    }
-+
-+}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraRaycast.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraRaycast.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..967f391c13135f99659557099246f2be536fbc5b
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraRaycast.java
-@@ -0,0 +1,209 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
-+
-+import java.util.Objects;
-+
-+/** Float camera traversal and box surface intersections, independent of the renderer's world access. */
-+public final class CameraRaycast {
-+
-+    private CameraRaycast() {
-+    }
-+
-+    /**
-+     * Visits the starting cell and at most 200 subsequent cells, as the native camera query does.
-+     * The caller supplies native block geometry, material identities, and per-type pick policies.
-+     * Fluid surfaces update layer selection but do not become primary camera hits.
-+     */
-+    public static Hit cast(final Vector start, final Vector end, final World world) {
-+        int x = floor(start.x());
-+        int y = floor(start.y());
-+        int z = floor(start.z());
-+        final int endX = floor(end.x());
-+        final int endY = floor(end.y());
-+        final int endZ = floor(end.z());
-+        float px = start.x();
-+        float py = start.y();
-+        float pz = start.z();
-+        final Block initial = base(world, x, y, z);
-+        final Block overlay = overlay(world, x, y, z);
-+        final boolean startsInMedium = initial.liquid || overlay.liquid;
-+        final Object medium = initial.liquid ? initial.material : overlay.material;
-+        boolean transitioned = !startsInMedium;
-+        for (int step = 0; step <= 200; step++) {
-+            final Block block = step == 0 ? initial : transitioned ? overlay(world, x, y, z) : base(world, x, y, z);
-+            if (step != 0 && startsInMedium && !transitioned && !Objects.equals(block.material, medium)) {
-+                transitioned = true;
-+            }
-+            if (block.bounds != null && block.bounds.nonempty() && block.pick != Pick.NEVER && (block.pick != Pick.LIQUID || transitioned)) {
-+                if (!transitioned || !block.liquid) {
-+                    final Hit hit = block.hitBounds != null ? block.hitBounds.intersect(x, y, z, start, end) : null;
-+                    if (hit != null) {
-+                        return hit;
-+                    }
-+                } else if (step != 0) {
-+                    // Native retains this fluid surface as an auxiliary result and resumes base-layer queries.
-+                    transitioned = false;
-+                }
-+            }
-+            if (step == 200 || Float.isNaN(px) || Float.isNaN(py) || Float.isNaN(pz) || x == endX && y == endY && z == endZ) {
-+                return null;
-+            }
-+            final float bx = x < endX ? (float) x + 1 : x > endX ? x : 0;
-+            final float by = y < endY ? (float) y + 1 : y > endY ? y : 0;
-+            final float bz = z < endZ ? (float) z + 1 : z > endZ ? z : 0;
-+            final float dx = end.x() - px;
-+            final float dy = end.y() - py;
-+            final float dz = end.z() - pz;
-+            final float tx = x == endX ? 999 : (bx - px) / dx;
-+            final float ty = y == endY ? 999 : (by - py) / dy;
-+            final float tz = z == endZ ? 999 : (bz - pz) / dz;
-+            if (ty > tx && tz > tx) {
-+                x += x < endX ? 1 : -1;
-+                px = bx;
-+                py += dy * tx;
-+                pz += dz * tx;
-+            } else if (ty < tz) {
-+                y += y < endY ? 1 : -1;
-+                px += dx * ty;
-+                py = by;
-+                pz += dz * ty;
-+            } else {
-+                z += z < endZ ? 1 : -1;
-+                px += dx * tz;
-+                py += dy * tz;
-+                pz = bz;
-+            }
-+        }
-+        return null;
-+    }
-+
-+    private static int floor(final float value) {
-+        final int truncated = (int) value;
-+        return truncated - (value < truncated ? 1 : 0);
-+    }
-+
-+    private static Block base(final World world, final int x, final int y, final int z) {
-+        final Block block = world.base(x, y, z);
-+        return block != null ? block : Block.AIR;
-+    }
-+
-+    private static Block overlay(final World world, final int x, final int y, final int z) {
-+        final Block block = world.extra(x, y, z);
-+        return block != null ? block : base(world, x, y, z);
-+    }
-+
-+    public interface World {
-+        /** Returns the base block, or null for air. */
-+        Block base(int x, int y, int z);
-+
-+        /** Returns the extra-layer block, or null to use the base block. */
-+        Block extra(int x, int y, int z);
-+    }
-+
-+    /** Native common pick policies. A liquid filter receives the material-transition flag. */
-+    public enum Pick {
-+        ALWAYS, LIQUID, NEVER
-+    }
-+
-+    /** Eligibility bounds and final ray-hit bounds can differ for custom blocks. Both use world coordinates. */
-+    public record Block(Object material, boolean liquid, Box bounds, Box hitBounds, Pick pick) {
-+        private static final Block AIR = new Block(null, false, null, null, Pick.NEVER);
-+
-+        public Block {
-+            Objects.requireNonNull(pick);
-+            if (liquid && material == null) {
-+                throw new IllegalArgumentException("Liquid camera blocks require a material identity");
-+            }
-+        }
-+    }
-+
-+    /** World-space hit. Face values use Bedrock's down/up/north/south/west/east ordering. */
-+    public record Hit(Vector position, int face) {
-+    }
-+
-+    public record Box(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
-+
-+        private boolean nonempty() {
-+            return this.minX < this.maxX && this.minY < this.maxY && this.minZ < this.maxZ;
-+        }
-+
-+        /**
-+         * Tests actual box surfaces, including exits from inside and inclusive edges.
-+         * A segment wholly inside a box has no hit. Equal-distance faces retain X, then Y, then Z priority.
-+         */
-+        public Hit intersect(final int x, final int y, final int z, final Vector start, final Vector end) {
-+            if (this.maxX <= this.minX || this.maxY <= this.minY || this.maxZ <= this.minZ) {
-+                return null;
-+            }
-+            final float sx = start.x() - x;
-+            final float sy = start.y() - y;
-+            final float sz = start.z() - z;
-+            final float dx = (end.x() - x) - sx;
-+            final float dy = (end.y() - y) - sy;
-+            final float dz = (end.z() - z) - sz;
-+            final float lx = this.minX - x;
-+            final float ly = this.minY - y;
-+            final float lz = this.minZ - z;
-+            final float hx = this.maxX - x;
-+            final float hy = this.maxY - y;
-+            final float hz = this.maxZ - z;
-+            float closest = Float.POSITIVE_INFINITY;
-+            Hit hit = null;
-+            for (int plane = 0; plane < 6; plane++) {
-+                final int axis = plane / 2;
-+                final float delta = axis == 0 ? dx : axis == 1 ? dy : dz;
-+                if (delta * delta < 1E-7F) {
-+                    continue;
-+                }
-+                final boolean upper = (plane & 1) != 0;
-+                final float boundary = switch (axis) {
-+                    case 0 -> upper ? hx : lx;
-+                    case 1 -> upper ? hy : ly;
-+                    default -> upper ? hz : lz;
-+                };
-+                final float origin = axis == 0 ? sx : axis == 1 ? sy : sz;
-+                final float fraction = (boundary - origin) / delta;
-+                if (!(fraction >= 0 && fraction <= 1)) {
-+                    continue;
-+                }
-+                final float px = fraction * dx + sx;
-+                final float py = fraction * dy + sy;
-+                final float pz = fraction * dz + sz;
-+                if (axis != 0 && !(px >= lx && px <= hx) || axis != 1 && !(py >= ly && py <= hy)
-+                        || axis != 2 && !(pz >= lz && pz <= hz)) {
-+                    continue;
-+                }
-+                final float distance = (pz - sz) * (pz - sz) + (py - sy) * (py - sy) + (px - sx) * (px - sx);
-+                if (hit == null || distance < closest) {
-+                    closest = distance;
-+                    final int face = switch (axis) {
-+                        case 0 -> 4 + (plane & 1);
-+                        case 1 -> plane & 1;
-+                        default -> 2 + (plane & 1);
-+                    };
-+                    hit = new Hit(new Vector(x + px, y + py, z + pz), face);
-+                }
-+            }
-+            return hit;
 +        }
 +    }
 +
@@ -2392,10 +1575,10 @@ index 0000000000000000000000000000000000000000..cddbbb60b24bc4bbb938c4aaa60dc3d1
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistBlocksTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistBlocksTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6116b077c36eba0d1d2f01c42ccf05dcb4e59a81
+index 0000000000000000000000000000000000000000..0add51e9d3a36bc53a5ac999838808664628c7a3
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistBlocksTest.java
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,357 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2415,14 +1598,18 @@ index 0000000000000000000000000000000000000000..6116b077c36eba0d1d2f01c42ccf05dc
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraAimAssistBlocks;
++
++import net.pistonmaster.stackanvil.camera.CameraAimAssistFrustum;
++
 +import net.pistonmaster.stackanvil.camera.CameraAimAssistTargeting;
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonParser;
-+import net.raphimc.viabedrock.api.model.CameraAimAssistBlocks.Block;
-+import net.raphimc.viabedrock.api.model.CameraAimAssistBlocks.Cell;
-+import net.raphimc.viabedrock.api.model.CameraAimAssistBlocks.Hit;
++import net.pistonmaster.stackanvil.camera.CameraAimAssistBlocks.Block;
++import net.pistonmaster.stackanvil.camera.CameraAimAssistBlocks.Cell;
++import net.pistonmaster.stackanvil.camera.CameraAimAssistBlocks.Hit;
 +import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraRaycast.Box;
++import net.pistonmaster.stackanvil.camera.CameraRaycast.Box;
 +import org.junit.jupiter.api.Test;
 +
 +import java.nio.file.Files;
@@ -2751,10 +1938,10 @@ index 0000000000000000000000000000000000000000..6116b077c36eba0d1d2f01c42ccf05dc
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistClientStateTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistClientStateTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f745602f8c9199b621e94df0ba6b88bb20c10874
+index 0000000000000000000000000000000000000000..a5b0ad1f437fb5767cfac14234d04f5ab38cb0a2
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistClientStateTest.java
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,236 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2773,6 +1960,8 @@ index 0000000000000000000000000000000000000000..f745602f8c9199b621e94df0ba6b88bb
 + * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +package net.raphimc.viabedrock.api.model;
++
++import net.pistonmaster.stackanvil.camera.CameraRaycast;
 +
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.protocol.model.CameraAimAssistData;
@@ -3190,10 +2379,10 @@ index 0000000000000000000000000000000000000000..9cffe5deba0e4a62f1a2f27e3a37d2a6
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistFrustumTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistFrustumTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..70b141b3eb383bace9c474cc3048c603d1dbef02
+index 0000000000000000000000000000000000000000..2b0dd55e3de9b1864fbc20e9c3520fefe909a370
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistFrustumTest.java
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,153 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -3213,11 +2402,13 @@ index 0000000000000000000000000000000000000000..70b141b3eb383bace9c474cc3048c603
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraAimAssistFrustum;
++
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonObject;
 +import com.google.gson.JsonParser;
 +import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraRaycast.Box;
++import net.pistonmaster.stackanvil.camera.CameraRaycast.Box;
 +import org.junit.jupiter.api.Test;
 +
 +import java.nio.file.Files;
@@ -3457,10 +2648,10 @@ index 0000000000000000000000000000000000000000..8d0318083d8541e497ba509d92794f18
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistPoliciesTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistPoliciesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f4a35008e647b8eb717394ce151e7aaedf13f7c
+index 0000000000000000000000000000000000000000..a4661617cc7a8151dffae5cd4beb200eff4c3cbf
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistPoliciesTest.java
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,188 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -3480,12 +2671,16 @@ index 0000000000000000000000000000000000000000..7f4a35008e647b8eb717394ce151e7aa
 + */
 +package net.raphimc.viabedrock.api.model;
 +
++import net.pistonmaster.stackanvil.camera.CameraAimAssistBlocks;
++
++import net.pistonmaster.stackanvil.camera.CameraAimAssistFrustum;
++
 +import com.google.gson.JsonElement;
 +import com.google.gson.JsonObject;
 +import com.google.gson.JsonParser;
-+import net.raphimc.viabedrock.api.model.CameraAimAssistBlocks.Block;
++import net.pistonmaster.stackanvil.camera.CameraAimAssistBlocks.Block;
 +import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
-+import net.raphimc.viabedrock.api.model.CameraRaycast.Box;
++import net.pistonmaster.stackanvil.camera.CameraRaycast.Box;
 +import net.raphimc.viabedrock.protocol.model.CameraAimAssistData.Category;
 +import net.raphimc.viabedrock.protocol.model.CameraAimAssistData.Definitions;
 +import net.raphimc.viabedrock.protocol.model.CameraAimAssistData.ItemCategory;
@@ -3786,10 +2981,10 @@ index 0000000000000000000000000000000000000000..6b408b83ab8908093d3b458d338d8c8f
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraFollowRuntimeTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraFollowRuntimeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5813d20db7f31a75acaf78fccd5030a57734623d
+index 0000000000000000000000000000000000000000..e429d82b0e72274e14008c91543dc81f733bdec3
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraFollowRuntimeTest.java
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,372 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -3808,6 +3003,8 @@ index 0000000000000000000000000000000000000000..5813d20db7f31a75acaf78fccd5030a5
 + * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +package net.raphimc.viabedrock.api.model;
++
++import net.pistonmaster.stackanvil.camera.CameraRaycast;
 +
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonParser;
@@ -4162,10 +3359,10 @@ index 0000000000000000000000000000000000000000..5813d20db7f31a75acaf78fccd5030a5
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraRaycastTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraRaycastTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a566d4278de365a3ccc3b6ccc5c30c6b73ef0be7
+index 0000000000000000000000000000000000000000..1bc10281879c38b470859deabed196d6d4fc50f4
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraRaycastTest.java
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,213 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -4184,6 +3381,8 @@ index 0000000000000000000000000000000000000000..a566d4278de365a3ccc3b6ccc5c30c6b
 + * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +package net.raphimc.viabedrock.api.model;
++
++import net.pistonmaster.stackanvil.camera.CameraRaycast;
 +
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonObject;

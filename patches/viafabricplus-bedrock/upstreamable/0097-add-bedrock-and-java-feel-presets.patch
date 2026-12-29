@@ -85,6 +85,8 @@ hints and playback, just as for negotiated Fabric payloads. Otherwise
 protocol 2259 EmoteList and Emote can load assets and start remote
 animations after the player selects Java feel.
 
+Use bedrock-emotes to track equipped slots and suppress duplicate advertisements across asset updates.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 19467124b46518c1a829caea590289165fc34964..6b371542b241a8416a0fe66a71a8c9d64cddc340 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -225,11 +227,15 @@ index 19467124b46518c1a829caea590289165fc34964..6b371542b241a8416a0fe66a71a8c9d6
          PayloadTypeRegistry.clientboundPlay().register(CameraFadePayload.TYPE, CameraFadePayload.CODEC);
          ClientPlayNetworking.registerGlobalReceiver(CameraFadePayload.TYPE,
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
-index 27f4e4af838e727f9c9f92d76f681db3ce950d82..b47923fcb2d3bf51da5f7ca27a2e88011a168dc4 100644
+index 27f4e4af838e727f9c9f92d76f681db3ce950d82..b644253247917890727bf3d18120a2f1e1678c9d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
-@@ -23,6 +23,8 @@ package com.viaversion.viafabricplus.bedrock.appearance;
+@@ -21,8 +21,12 @@
  
+ package com.viaversion.viafabricplus.bedrock.appearance;
+ 
++import net.pistonmaster.stackanvil.emotes.EmoteWheel;
++
  import net.pistonmaster.stackanvil.emotes.BedrockEmoteMessages;
  import net.pistonmaster.stackanvil.emotes.EmotePlayback;
 +import com.viaversion.viafabricplus.bedrock.settings.base.OptionalPayload;
@@ -237,6 +243,31 @@ index 27f4e4af838e727f9c9f92d76f681db3ce950d82..b47923fcb2d3bf51da5f7ca27a2e8801
  import com.google.gson.JsonParser;
  import com.mojang.blaze3d.platform.InputConstants;
  import com.mojang.serialization.JsonOps;
+@@ -51,7 +55,6 @@ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.PlayerListStorage;
+ 
+ import java.util.ArrayDeque;
+-import java.util.Arrays;
+ import java.util.HashMap;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+@@ -80,7 +83,7 @@ public final class BedrockEmotePlayback {
+     private static List<String> names = List.of("", "", "", "");
+     private static List<String> wheel = BedrockCharacterProfiles.defaultEmoteIds();
+     // Parsed once per wheel change. Ticks, the wheel screen and advertisements read these slots every frame or tick.
+-    private static UUID[] wheelIds = wheelIds(wheel);
++    private static final EmoteWheel WHEEL = new EmoteWheel(wheel);
+     private static BedrockAuthManager account;
+     private static volatile UserConnection connection;
+     private static Connection networkConnection;
+@@ -88,7 +91,6 @@ public final class BedrockEmotePlayback {
+     private static boolean loading;
+     private static boolean failed;
+     private static volatile boolean localEmoting;
+-    private static UUID[] lastAdvertised;
+     private static boolean sentLocalEmote;
+     private static boolean policyReceived;
+     private static boolean worldEmoteChatMuted = true;
 @@ -98,9 +100,11 @@ public final class BedrockEmotePlayback {
  
      public static void register() {
@@ -252,7 +283,87 @@ index 27f4e4af838e727f9c9f92d76f681db3ce950d82..b47923fcb2d3bf51da5f7ca27a2e8801
              ClientPlayNetworking.registerReceiver(NativeEmotePolicyPayload.TYPE, (payload, context) -> client.execute(() -> {
                  if (client.getConnection() != listener) return;
                  synchronizeConnection();
-@@ -436,6 +440,7 @@ public final class BedrockEmotePlayback {
+@@ -133,7 +137,7 @@ public final class BedrockEmotePlayback {
+     static void channelsChanged(final Minecraft client, final ClientPacketListener listener,
+                                 final List<Identifier> channels, final boolean registered) {
+         if (client.getConnection() != listener || !channels.contains(NativeEmoteActionPayload.TYPE.id())) return;
+-        lastAdvertised = null;
++        WHEEL.resetConnection();
+         if (!registered) {
+             if (client.player != null) PLAYING.remove(client.player.getUUID());
+             localEmoting = false;
+@@ -171,7 +175,7 @@ public final class BedrockEmotePlayback {
+         connection = current;
+         networkConnection = network;
+         PENDING.clear();
+-        lastAdvertised = null;
++        WHEEL.resetConnection();
+         localEmoting = false;
+         sentLocalEmote = false;
+         policyReceived = false;
+@@ -191,7 +195,7 @@ public final class BedrockEmotePlayback {
+             ASSETS.clear();
+             PLAYING.clear();
+             wheel = BedrockCharacterProfiles.defaultEmoteIds();
+-            wheelIds = wheelIds(wheel);
++            WHEEL.equip(wheel);
+             names = List.of("", "", "", "");
+             REQUESTS.clear();
+             ANNOUNCEMENTS.clear();
+@@ -265,7 +269,7 @@ public final class BedrockEmotePlayback {
+                                                         }
+                                                     }
+                                                     wheel = result.wheel();
+-                                                    wheelIds = wheelIds(wheel);
++                                                    WHEEL.equip(wheel);
+                                                     names =
+                                                             wheel.stream()
+                                                                     .map(
+@@ -344,16 +348,8 @@ public final class BedrockEmotePlayback {
+ 
+     private static void advertise() {
+         if (!enabled()) return;
+-        final UUID[] ids =
+-                IntStream.range(0, 4)
+-                        .filter(BedrockEmotePlayback::ready)
+-                        .mapToObj(BedrockEmotePlayback::wheelId)
+-                        .distinct()
+-                        .toArray(UUID[]::new);
+-        if (Arrays.equals(lastAdvertised, ids)
+-                || lastAdvertised == null && ids.length == 0) return;
+-        ClientPlayNetworking.send(new NativeEmoteActionPayload(new EmoteAction.Available(List.of(ids))));
+-        lastAdvertised = ids;
++        WHEEL.advertise(BedrockEmotePlayback::ready, ids ->
++                ClientPlayNetworking.send(new NativeEmoteActionPayload(new EmoteAction.Available(ids))));
+     }
+ 
+     public static boolean unavailable(final int slot) {
+@@ -396,22 +392,12 @@ public final class BedrockEmotePlayback {
+     }
+ 
+     private static UUID wheelId(final int slot) {
+-        return wheelIds[slot];
++        return WHEEL.id(slot);
+     }
+ 
+     /** Empty slots have no emote and stay null without a parse attempt; other invalid entries are also null. */
+     static UUID[] wheelIds(final List<String> wheel) {
+-        final UUID[] ids = new UUID[4];
+-        for (int slot = 0; slot < ids.length && slot < wheel.size(); slot++) {
+-            final String id = wheel.get(slot).split("/", 2)[0];
+-            if (id.isEmpty()) continue;
+-            try {
+-                ids[slot] = UUID.fromString(id);
+-            } catch (IllegalArgumentException e) {
+-                ids[slot] = null;
+-            }
+-        }
+-        return ids;
++        return EmoteWheel.wheelIds(wheel);
+     }
+ 
+     public static void play(final int slot) {
+@@ -436,6 +422,7 @@ public final class BedrockEmotePlayback {
              final UUID emote,
              final long ticks,
              final int flags) {
@@ -260,7 +371,7 @@ index 27f4e4af838e727f9c9f92d76f681db3ce950d82..b47923fcb2d3bf51da5f7ca27a2e8801
          synchronizeConnection();
          if (user != connection || networkConnection == null) return;
          queue(new Pending(networkConnection, user, player, emote, System.nanoTime(), ticks, flags));
-@@ -523,6 +528,7 @@ public final class BedrockEmotePlayback {
+@@ -523,6 +510,7 @@ public final class BedrockEmotePlayback {
      }
  
      public static void available(final UserConnection user, final UUID[] emotes) {
@@ -322,18 +433,18 @@ index c0cfbf1dc9d5994d5886410e1b37dc3f53b8e588..99d8c5dd2688ef049ca40c227674ee70
                  .toList();
          if (effects.isEmpty()) return;
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
-index dad483db66670290289076a3fc602d225f108558..2e9fae5940e7d586df3ee4eea61c9a15ebebf141 100644
+index 44804842f6c0a4becb9460b7f050f8fed14339fb..8347e0000f788edc0aee54465da52457897691bb 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
-@@ -21,6 +21,7 @@
+@@ -23,6 +23,7 @@ package com.viaversion.viafabricplus.bedrock.appearance;
  
- package com.viaversion.viafabricplus.bedrock.appearance;
+ import net.pistonmaster.stackanvil.audio.BedrockSoundEnvelope;
  
 +import com.viaversion.viafabricplus.bedrock.settings.base.FeelFeature;
  import com.mojang.blaze3d.audio.Channel;
  import com.mojang.blaze3d.audio.Library;
  import com.mojang.blaze3d.audio.SoundBuffer;
-@@ -90,6 +91,7 @@ public final class BedrockSoundPlayback {
+@@ -92,6 +93,7 @@ public final class BedrockSoundPlayback {
      }
  
      static void playLevel(final BedrockResourceLibrary resources, final String event, final Vec3 position) {
@@ -341,7 +452,7 @@ index dad483db66670290289076a3fc602d225f108558..2e9fae5940e7d586df3ee4eea61c9a15
          final var sound = resources.levelSound(event, ThreadLocalRandom.current());
          if (sound == null) return;
          final Minecraft minecraft = Minecraft.getInstance();
-@@ -109,6 +111,7 @@ public final class BedrockSoundPlayback {
+@@ -111,6 +113,7 @@ public final class BedrockSoundPlayback {
      }
  
      private static void play(final String event, final Vec3 position, final Resolver resolver, final ServerRequest request) {
@@ -1539,10 +1650,17 @@ index 81dbe66d30ab1f630f57d64236b979619351a78d..7559d17d9e3e438e8cc85264e9694661
      }
  
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
-index 9a8b310e9608cae957546d2cd75115a55620dedc..f31e572b7b80f223aa62fdab95638d1f50772bea 100644
+index 9a8b310e9608cae957546d2cd75115a55620dedc..648c39a25f36a1147317d4f38a75706dfc961850 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
-@@ -26,6 +26,7 @@ import net.pistonmaster.stackanvil.environment.FogSetting;
+@@ -21,11 +21,14 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.render.fog;
+ 
++import net.pistonmaster.stackanvil.environment.Weather;
++
+ import net.pistonmaster.stackanvil.environment.FogFrame;
+ import net.pistonmaster.stackanvil.environment.FogSetting;
  import net.pistonmaster.stackanvil.environment.FogStack;
  import net.pistonmaster.stackanvil.environment.FogTransition;
  import net.pistonmaster.stackanvil.environment.SubmergedDim;
@@ -1550,7 +1668,13 @@ index 9a8b310e9608cae957546d2cd75115a55620dedc..f31e572b7b80f223aa62fdab95638d1f
  import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapExtractor;
  import net.pistonmaster.stackanvil.environment.BedrockLightmapMath;
  import com.viaversion.viafabricplus.bedrock.render.light.BedrockWaterSurface;
-@@ -49,6 +50,7 @@ import net.minecraft.world.entity.EntityTypes;
+@@ -43,12 +46,12 @@ import net.minecraft.client.multiplayer.ClientLevel;
+ import net.minecraft.client.multiplayer.ClientPacketListener;
+ import net.minecraft.client.renderer.fog.FogData;
+ import net.minecraft.core.BlockPos;
+-import net.minecraft.util.Mth;
+ import net.minecraft.world.effect.MobEffects;
+ import net.minecraft.world.entity.EntityTypes;
  import net.minecraft.world.entity.LivingEntity;
  import net.minecraft.world.entity.player.Player;
  import net.minecraft.world.level.material.FogType;
@@ -1558,7 +1682,7 @@ index 9a8b310e9608cae957546d2cd75115a55620dedc..f31e572b7b80f223aa62fdab95638d1f
  import net.raphimc.viabedrock.protocol.data.enums.Dimension;
  import org.jetbrains.annotations.Nullable;
  import org.joml.Vector3f;
-@@ -92,11 +94,11 @@ public final class BedrockFog {
+@@ -92,11 +95,11 @@ public final class BedrockFog {
              BedrockEndSkyTexture.clear();
              owner = listener;
              clearFrame();
@@ -1572,7 +1696,7 @@ index 9a8b310e9608cae957546d2cd75115a55620dedc..f31e572b7b80f223aa62fdab95638d1f
                  if (transparency.isEmpty() && !BedrockWaterSurface.hasBiomeTransparency()) return;
                  BedrockWaterSurface.biomeTransparency(transparency);
                  // Water meshed before the payload arrived still carries the default transparency.
-@@ -125,7 +127,7 @@ public final class BedrockFog {
+@@ -125,7 +128,7 @@ public final class BedrockFog {
          final FogType fluid = camera.getFogType();
          final boolean spectator = camera.entity() instanceof Player player && player.isSpectator();
          final boolean fireResistant = camera.entity() instanceof LivingEntity living && living.hasEffect(MobEffects.FIRE_RESISTANCE);
@@ -1581,6 +1705,52 @@ index 9a8b310e9608cae957546d2cd75115a55620dedc..f31e572b7b80f223aa62fdab95638d1f
              ? medium(dimension, fluid, spectator, fireResistant, level.getRainLevel(1F), level.getThunderLevel(1F)) : null;
          final long now = System.nanoTime();
          final float seconds = frameNanos == 0L ? 0F : (now - frameNanos) / 1.0E9F;
+@@ -173,25 +176,8 @@ public final class BedrockFog {
+     /** Applies the classic dry-air tint after the fog blend, using the computed direction weight in 0x145372970. */
+     static void applySunrise(final Vector3f color, final float angle, final float lookX, final float lookY,
+                              final float weather) {
+-        final float radians = angle * ((float) Math.PI * 2F);
+-        final float cosine = (float) Math.cos(radians);
+-        if (cosine < -0.1F) return;
+-        final float horizon = 1F + Math.min(cosine, 0F) / 0.1F;
+-        final float facing = lookY * cosine - lookX * (float) Math.sin(radians);
+-        final float direction = (facing + 1F) * 0.5F * horizon;
+-        final float clear = 1F - weather;
+-        final var sunrise = BedrockLightmapMath.sunrise(angle);
+-        final float tint = cutoff(direction, 0.35F) * clear * sunrise.alpha();
+-        final float shade = cutoff(direction, 0.9F) * clear * 0.2F;
+-        color.set(
+-                Math.clamp(Mth.lerp(tint, color.x, sunrise.red()) - shade, 0F, 1F),
+-                Math.clamp(Mth.lerp(tint, color.y, sunrise.green()) - shade, 0F, 1F),
+-                Math.clamp(Mth.lerp(tint, color.z, sunrise.blue()) - shade, 0F, 1F)
+-        );
+-    }
+-
+-    private static float cutoff(final float direction, final float threshold) {
+-        return (Math.clamp(direction, threshold, 1F) - threshold) / (1F - threshold);
++        final var result = Weather.applySunrise(new Weather.SkyColor(color.x, color.y, color.z), angle, lookX, lookY, weather);
++        color.set(result.x(), result.y(), result.z());
+     }
+ 
+     /**
+@@ -244,15 +230,11 @@ public final class BedrockFog {
+      * medium 1 with it.
+      */
+     static float weatherWeight(final float previous, final float rain, final int wetSamples) {
+-        final float target = Math.clamp(0.1F * rain * wetSamples, 0F, 1F);
+-        return 0.99F * previous + 0.01F * target;
++        return Weather.weatherWeight(previous, rain, wetSamples);
+     }
+ 
+     static FogSetting weatherBlend(final FogSetting air, final FogSetting weather, final float weight) {
+-        final float keep = 1F - weight;
+-        return new FogSetting(air.red() * keep + weather.red() * weight, air.green() * keep + weather.green() * weight,
+-            air.blue() * keep + weather.blue() * weight, air.start() * keep + weather.start() * weight,
+-            air.end() * keep + weather.end() * weight);
++        return Weather.weatherBlend(air, weather, weight);
+     }
+ 
+     private static @Nullable FogSetting weatherTarget(final List<@Nullable String> biomes, final float distance) {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogSession.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogSession.java
 index 7f0a5939784178f6dc1c33732029a4d97fb1f81c..32d7e5afc674e4c50f70b3c422b7e7400422f6e8 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogSession.java

@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-environment:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-environment:0.2.0")
 }
 ```
 
@@ -35,6 +35,8 @@ class FogExample {
 ```
 
 ## Host responsibilities
+
+Update the rain weight with `Weather.weatherWeight` and pass it to `weatherBlend`. Use `applySunrise` for the directional sky tint and `cloudFog` to check cloud visibility.
 
 Supply the current fog commands, resource pack defaults and biome samples. If no layer defines the requested medium, the result is `null`. Keep your current fog in that case. The host uploads lighting data and draws the scene.
 

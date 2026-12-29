@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-hud:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-hud:0.2.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class HudExample {
 ```
 
 ## Host responsibilities
+
+Use `Sidebar` to track the active objective and `ChatHistory.preview` to lay out a notification. Append it only after the scene resolves.
 
 Keep a queue per connection. Call `tick()` once per game tick. Apply each non-null step from `add` or `tick` to the current HUD. A null result keeps the current presentation.
 
