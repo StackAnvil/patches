@@ -1,5 +1,6 @@
-Crack particles for blocks other players punch were dropped with "Missing block state" warnings.
+<!-- full-pr-body -->
+Crack particles can disappear when another player punches a block. InPVP sent `0x050033E2` and `0x010033E2` for two faces of the same block. Looking up the entire value produced “Missing block state” warnings.
 
-Servers send the crack level event data as `runtimeId | (face << 24)`, as PocketMine's `BlockPunchParticle` does. InPVP sent `0x050033E2` and `0x010033E2` for one block punched from two faces. The translation now looks up the full value first, because hashed block ids use all 32 bits, and falls back to the low 24 bits.
+Try the full ID first to preserve 32-bit hashed IDs. If that lookup fails, strip the face from the high byte and retry.
 
-Validation: a unit test covers a face-encoded id, a plain runtime id, a hashed id and an unknown id. A live InPVP session no longer logs missing block states for punched blocks.
+Built independently against upstream. A local test covers face-encoded, plain, hashed and unknown IDs. An earlier live InPVP check found no missing block state warnings for punched blocks after this change.
