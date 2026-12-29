@@ -27,6 +27,17 @@ at 0x1453e2580. Only a literal leading # counts. Keep their values for
 later player bindings, which clear the flag at 0x1453e3cb0, and remove
 the displayed row when a hidden alias loses its player binding.
 
+In protocol 2259 RemoveObjective contains one name. The 1.26.70.3
+handler at 0x1479f3310 drops every display bound to that objective.
+Validate the whole packet before deleting either Java representation
+so truncated and trailing data leave the sidebar and player scores
+intact. Check duplicate removals and reuse of the objective name.
+
+In the 1.26.70.3 handler at 0x1479f3470 an empty objective name
+clears a slot. Check the entire protocol 2259 display packet before
+writing the Java slot or clearing the tracked sidebar. Reject trailing
+or truncated data without losing an existing objective.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardEntry.java b/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardEntry.java
 index c7dcc55b0aeb32091d37334da1238c91b1756c75..e0cea6ae7d4e9bd8b2811ed45e2b1d7a67111ba5 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardEntry.java
@@ -303,7 +314,7 @@ index caff86328d0e2552ac2c62447ae6ef399e35942e..d4c1c3798935bf3a8a5faf1c7c60487c
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index dcdcd59dedeb3114b8191ce0a618f350b2b69495..abf8047410f519e82e182e30305f3874646bba05 100644
+index e3d54ee86c833f44ebbcbcc8da3feac64166a1d8..e40388b02eccbcb76c1f0cfd410580e9e80630fe 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 @@ -25,7 +25,6 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -312,9 +323,9 @@ index dcdcd59dedeb3114b8191ce0a618f350b2b69495..abf8047410f519e82e182e30305f3874
  import com.viaversion.viaversion.api.protocol.packet.State;
 -import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
  import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.exception.InformativeException;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
- import com.viaversion.viaversion.util.Pair;
-@@ -54,6 +53,7 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+@@ -55,6 +54,7 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
  import net.raphimc.viabedrock.api.model.entity.Entity;
  import net.raphimc.viabedrock.api.model.scoreboard.ScoreboardEntry;
  import net.raphimc.viabedrock.api.model.scoreboard.ScoreboardObjective;
@@ -322,7 +333,37 @@ index dcdcd59dedeb3114b8191ce0a618f350b2b69495..abf8047410f519e82e182e30305f3874
  import net.raphimc.viabedrock.api.resourcepack.ui.HudRootUi;
  import net.raphimc.viabedrock.api.resourcepack.ui.ScoreboardUi;
  import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
-@@ -642,35 +642,39 @@ public final class HudPackets {
+@@ -627,11 +627,24 @@ public final class HudPackets {
+         protocol.registerClientbound(ClientboundBedrockPackets.SET_DISPLAY_OBJECTIVE, ClientboundPackets26_4.SET_DISPLAY_OBJECTIVE, wrapper -> {
+             final ScoreboardTracker scoreboardTracker = wrapper.user().get(ScoreboardTracker.class);
+ 
+-            final String displaySlot = wrapper.read(BedrockTypes.STRING); // display slot
+-            final String objectiveName = wrapper.read(BedrockTypes.STRING); // objective name
+-            final String displayName = wrapper.read(BedrockTypes.STRING); // display name
+-            wrapper.read(BedrockTypes.STRING); // criteria
+-            final ObjectiveSortOrder sortOrder = ObjectiveSortOrder.getByValue(wrapper.read(BedrockTypes.VAR_INT), ObjectiveSortOrder.Descending); // sort order | Any invalid value is treated as no sorting, but Java Edition doesn't support that
++            final String displaySlot;
++            final String objectiveName;
++            final String displayName;
++            final ObjectiveSortOrder sortOrder;
++            try {
++                displaySlot = wrapper.read(BedrockTypes.STRING);
++                objectiveName = wrapper.read(BedrockTypes.STRING);
++                displayName = wrapper.read(BedrockTypes.STRING);
++                wrapper.read(BedrockTypes.STRING); // criteria
++                sortOrder = ObjectiveSortOrder.getByValue(wrapper.read(BedrockTypes.VAR_INT), ObjectiveSortOrder.Descending);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                wrapper.cancel();
++                return;
++            }
+ 
+             switch (displaySlot) {
+                 case "sidebar" -> wrapper.write(Types.VAR_INT, 1); // position
+@@ -643,35 +656,39 @@ public final class HudPackets {
                      return;
                  }
              }
@@ -375,33 +416,17 @@ index dcdcd59dedeb3114b8191ce0a618f350b2b69495..abf8047410f519e82e182e30305f3874
              sidebarChanged(wrapper.user());
          });
          protocol.registerClientbound(ClientboundBedrockPackets.SET_SCORE, null, wrapper -> {
-@@ -700,13 +704,13 @@ public final class HudPackets {
-                         final int score = wrapper.read(BedrockTypes.INT_LE); // score
-                         final long entityId = wrapper.read(BedrockTypes.VAR_LONG); // Entity Id
-                         final IdentityDefinition_Type type = action == ScorePacketEntryAction.ChangePlayer ? IdentityDefinition_Type.Player : IdentityDefinition_Type.Entity;
--                        entry = new ScoreboardEntry(score, type, entityId, null);
-+                        entry = new ScoreboardEntry(scoreboardId, score, type, entityId, null);
-                     }
-                     case ChangeFakePlayer -> {
-                         objectiveName = wrapper.read(BedrockTypes.STRING);
-                         final int score = wrapper.read(BedrockTypes.INT_LE); // score
-                         final String name = wrapper.read(BedrockTypes.STRING); // Fake Player Name
--                        entry = new ScoreboardEntry(score, IdentityDefinition_Type.FakePlayer, null, name);
-+                        entry = new ScoreboardEntry(scoreboardId, score, IdentityDefinition_Type.FakePlayer, null, name);
-                     }
-                     default -> throw new IllegalStateException("Unhandled ScorePacketEntryAction: " + action);
+@@ -698,7 +715,7 @@ public final class HudPackets {
+                 if (change.entry == null) {
+                     removeScoreEntries(tracker, wrapper.user(), change.id, change.objective);
+                 } else {
+-                    changeScore(tracker, wrapper.user(), change.id, change.objective, change.entry);
++                    changeScore(tracker, wrapper.user(), change.objective, change.entry);
                  }
-@@ -716,7 +720,7 @@ public final class HudPackets {
-                     continue;
-                 }
- 
--                changeScore(scoreboardTracker, wrapper.user(), scoreboardId, objectiveName, entry);
-+                changeScore(scoreboardTracker, wrapper.user(), objectiveName, entry);
              }
              sidebarChanged(wrapper.user());
-         });
-@@ -725,16 +729,24 @@ public final class HudPackets {
-             updateScoreboardIdentities(wrapper);
+@@ -712,16 +729,32 @@ public final class HudPackets {
+             }
              sidebarChanged(wrapper.user());
          });
 -        protocol.registerClientbound(ClientboundBedrockPackets.REMOVE_OBJECTIVE, ClientboundPackets26_4.SET_OBJECTIVE, new PacketHandlers() {
@@ -415,7 +440,15 @@ index dcdcd59dedeb3114b8191ce0a618f350b2b69495..abf8047410f519e82e182e30305f3874
 -                });
 +        protocol.registerClientbound(ClientboundBedrockPackets.REMOVE_OBJECTIVE, null, wrapper -> {
 +            wrapper.cancel();
-+            final String name = wrapper.read(BedrockTypes.STRING);
++            final String name;
++            try {
++                name = wrapper.read(BedrockTypes.STRING);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                return;
+             }
 +            final ScoreboardTracker tracker = wrapper.user().get(ScoreboardTracker.class);
 +            final ScoreboardObjective objective = tracker.getObjective(name);
 +            if (objective == null) {
@@ -428,14 +461,14 @@ index dcdcd59dedeb3114b8191ce0a618f350b2b69495..abf8047410f519e82e182e30305f3874
 +                    remove.write(Types.BYTE, (byte) ObjectiveAction.REMOVE.ordinal());
 +                    remove.send(BedrockProtocol.class);
 +                }
-             }
++            }
 +            tracker.removeObjective(name);
 +            sidebarChanged(wrapper.user());
          });
          protocol.registerClientbound(ClientboundBedrockPackets.BOSS_EVENT, null, wrapper -> {
              wrapper.cancel();
-@@ -827,12 +839,13 @@ public final class HudPackets {
-         });
+@@ -852,12 +885,13 @@ public final class HudPackets {
+         return new ScoreChange(scoreboardId, objectiveName, entry);
      }
  
 -    static void changeScore(final ScoreboardTracker tracker, final UserConnection user, final long scoreId, final String name, final ScoreboardEntry entry) {
@@ -449,7 +482,7 @@ index dcdcd59dedeb3114b8191ce0a618f350b2b69495..abf8047410f519e82e182e30305f3874
          final ScoreboardEntry previous = objective.getEntry(scoreId);
          if (previous != null && previous.isSameTarget(entry)) {
              previous.setScore(entry.score());
-@@ -848,8 +861,8 @@ public final class HudPackets {
+@@ -873,8 +907,8 @@ public final class HudPackets {
          if (previous != null) {
              objective.removeEntry(user, scoreId);
          }
@@ -461,21 +494,35 @@ index dcdcd59dedeb3114b8191ce0a618f350b2b69495..abf8047410f519e82e182e30305f3874
  
      static void updateScoreboardIdentities(final PacketWrapper wrapper) {
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardPresentationTest.java b/src/test/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardPresentationTest.java
-index 8b658c32e3b839e1e5ffa83e21175c4157b35d74..aaac1eefba0d783f17b05003128d459cfa78a594 100644
+index 8b658c32e3b839e1e5ffa83e21175c4157b35d74..a7de5cacb5874306e0969139b50267941ce4418b 100644
 --- a/src/test/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardPresentationTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardPresentationTest.java
-@@ -23,24 +23,138 @@ import com.viaversion.viaversion.api.type.Types;
+@@ -17,30 +17,238 @@
+  */
+ package net.raphimc.viabedrock.api.model.scoreboard;
+ 
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+ import com.viaversion.viaversion.api.type.Types;
  import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
  import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.model.scoreboard.ScoreboardObjective.Display;
 +import net.raphimc.viabedrock.api.util.StringUtil;
  import net.raphimc.viabedrock.api.util.TextUtil;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.IdentityDefinition_Type;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ObjectiveSortOrder;
++import net.raphimc.viabedrock.protocol.packet.HudPackets;
 +import net.raphimc.viabedrock.protocol.storage.PlayerListStorage;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.storage.ScoreboardTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
  
 +import java.util.List;
  import java.util.Map;
@@ -487,6 +534,92 @@ index 8b658c32e3b839e1e5ffa83e21175c4157b35d74..aaac1eefba0d783f17b05003128d459c
  
  class ScoreboardPresentationTest {
  
++    @Test
++    void aMalformedSlotClearKeepsTheSidebarBound() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        HudPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        final var packet = ClientboundBedrockPackets.SET_DISPLAY_OBJECTIVE;
++        verify(protocol).registerClientbound(eq(packet), eq(ClientboundPackets26_4.SET_DISPLAY_OBJECTIVE), handler.capture());
++
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        final var tracker = new ScoreboardTracker();
++        when(user.get(ScoreboardTracker.class)).thenReturn(tracker);
++        final var points = new ScoreboardObjective("points", ObjectiveSortOrder.Descending);
++        tracker.addObjective("points", points);
++        tracker.setSidebar("points", "First");
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING.write(input, "sidebar");
++            input.writeZero(4);
++            final int size = input.writerIndex();
++            input.writeByte(1);
++            final var clear = new PacketWrapperImpl(packet, input, user);
++            handler.getValue().handle(clear);
++            assertTrue(clear.isCancelled());
++            assertSame(points, tracker.sidebar());
++            input.setIndex(0, size);
++            handler.getValue().handle(new PacketWrapperImpl(packet, input, user));
++            assertNull(tracker.sidebar());
++            assertSame(points, tracker.getObjective("points"));
++        } finally {
++            input.release();
++        }
++    }
++
++    @Test
++    void onlyCompleteRemovalsClearBothDisplaysAndAllowNameReuse() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        HudPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        final var packet = ClientboundBedrockPackets.REMOVE_OBJECTIVE;
++        verify(protocol).registerClientbound(eq(packet), isNull(), handler.capture());
++
++        final var user = mock(UserConnection.class);
++        final var tracker = new ScoreboardTracker();
++        when(user.get(ScoreboardTracker.class)).thenReturn(tracker);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        final var points = new ScoreboardObjective("points", ObjectiveSortOrder.Descending);
++        tracker.addObjective("points", points);
++        final var other = new ScoreboardObjective("other", ObjectiveSortOrder.Descending);
++        tracker.addObjective("other", other);
++        tracker.setSidebar("points", "First");
++        points.addDisplay(user, Display.SIDEBAR);
++        points.addDisplay(user, Display.PLAYERS);
++        final var input = Unpooled.buffer();
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            final var sidebar = mock(PacketWrapper.class);
++            final var players = mock(PacketWrapper.class);
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.SET_OBJECTIVE, user)).thenReturn(sidebar, players);
++            BedrockTypes.STRING.write(input, "points");
++            final int size = input.writerIndex();
++            input.writeByte(0);
++            handler.getValue().handle(new PacketWrapperImpl(packet, input, user));
++            assertSame(points, tracker.sidebar());
++            input.setIndex(0, size - 1);
++            handler.getValue().handle(new PacketWrapperImpl(packet, input, user));
++            assertSame(points, tracker.sidebar());
++            verifyNoInteractions(sidebar, players);
++
++            input.setIndex(0, size);
++            handler.getValue().handle(new PacketWrapperImpl(packet, input, user));
++            assertNull(tracker.sidebar());
++            assertFalse(tracker.hasObjective("points"));
++            input.setIndex(0, size);
++            handler.getValue().handle(new PacketWrapperImpl(packet, input, user));
++            assertSame(other, tracker.getObjective("other"));
++            verify(sidebar).write(Types.STRING, "s:points");
++            verify(players).write(Types.STRING, "p:points");
++            verify(sidebar).send(BedrockProtocol.class);
++            verify(players).send(BedrockProtocol.class);
++            tracker.addObjective("points", new ScoreboardObjective("points", ObjectiveSortOrder.Descending));
++            assertNull(tracker.sidebar());
++        } finally {
++            input.release();
++        }
++    }
++
 +    @Test
 +    void keepsFormattedNumbersAndPlayersWithMatchingLabelsSeparateOnTheSidebar() {
 +        final var user = mock(UserConnection.class);
@@ -604,7 +737,7 @@ index 8b658c32e3b839e1e5ffa83e21175c4157b35d74..aaac1eefba0d783f17b05003128d459c
          entry.updateJavaName(null);
          objective.writeJavaScore(packet, entry);
          verify(packet).write(Types.VAR_INT, Integer.MAX_VALUE);
-@@ -50,14 +164,15 @@ class ScoreboardPresentationTest {
+@@ -50,14 +258,15 @@ class ScoreboardPresentationTest {
      @Test
      void changingDirectionResendsExistingScoresWithoutAnotherBedrockScoreUpdate() {
          final var objective = new ScoreboardObjective("points", ObjectiveSortOrder.Descending);
@@ -622,7 +755,7 @@ index 8b658c32e3b839e1e5ffa83e21175c4157b35d74..aaac1eefba0d783f17b05003128d459c
              objective.setPresentation(user, ObjectiveSortOrder.Ascending, true);
              objective.setPresentation(user, ObjectiveSortOrder.Descending, true);
              verify(ascending).write(Types.VAR_INT, -43);
-@@ -70,7 +185,7 @@ class ScoreboardPresentationTest {
+@@ -70,7 +279,7 @@ class ScoreboardPresentationTest {
      @Test
      void translatesExtendedColorsWithoutChangingScoreIdentityOrOrdering() throws Exception {
          final String rawName = "§pGold §qGreen §fName";
@@ -631,7 +764,7 @@ index 8b658c32e3b839e1e5ffa83e21175c4157b35d74..aaac1eefba0d783f17b05003128d459c
          entry.updateJavaName(null);
          for (final var order : new ObjectiveSortOrder[]{ObjectiveSortOrder.Ascending, ObjectiveSortOrder.Descending}) {
              final var objective = new ScoreboardObjective("ranking", order);
-@@ -80,8 +195,8 @@ class ScoreboardPresentationTest {
+@@ -80,8 +289,8 @@ class ScoreboardPresentationTest {
              try {
                  packet.writeToBuffer(buffer);
                  assertEquals(ClientboundPackets26_4.SET_SCORE.getId(), Types.VAR_INT.read(buffer));
@@ -642,7 +775,7 @@ index 8b658c32e3b839e1e5ffa83e21175c4157b35d74..aaac1eefba0d783f17b05003128d459c
                  assertEquals(order == ObjectiveSortOrder.Ascending ? -18 : 17, Types.VAR_INT.read(buffer));
                  assertEquals(TextUtil.stringToNbt(rawName), Types.OPTIONAL_TAG.read(buffer));
                  assertFalse(Types.BOOLEAN.read(buffer));
-@@ -97,7 +212,7 @@ class ScoreboardPresentationTest {
+@@ -97,7 +306,7 @@ class ScoreboardPresentationTest {
      @Test
      void shownAscendingScoresDisplayTheirRealValue() throws Exception {
          // Java sorts ascending objectives by the negated score, so a visible sidebar shows the Bedrock value explicitly.
@@ -651,7 +784,7 @@ index 8b658c32e3b839e1e5ffa83e21175c4157b35d74..aaac1eefba0d783f17b05003128d459c
          entry.updateJavaName(null);
          final var objective = new ScoreboardObjective("sidebar", ObjectiveSortOrder.Ascending);
          objective.setPresentation(null, ObjectiveSortOrder.Ascending, true);
-@@ -124,18 +239,18 @@ class ScoreboardPresentationTest {
+@@ -124,18 +333,18 @@ class ScoreboardPresentationTest {
      void sidebarPaletteDoesNotChangeTheOwnerOrScore() throws Exception {
          final var objective = new ScoreboardObjective("ui", ObjectiveSortOrder.Descending);
          objective.setFormattingColors(null, Map.of('9', 0x3AA9FF));
@@ -687,10 +820,10 @@ index 0b8d5fce511df80e0ab8c65474090c0704ab94bc..8fc5e61fe2803e2f8b32b795110a1718
  
          @Override
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java
-index dbe932dadc191413124fc3d0713e689103e6c992..6425b198bd1cec11c385f6b56d36cd910dcdad86 100644
+index d2cce8277b16a2306ce44c692eadfe32afe77451..ad45a9a1f7ddfcaa4ec51d92245a98111c570476 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java
-@@ -57,14 +57,14 @@ class ScoreboardIdentityPacketTest {
+@@ -105,14 +105,14 @@ class ScoreboardIdentityPacketTest {
              final var packet = mock(PacketWrapper.class);
              packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.SET_SCORE, user)).thenReturn(packet);
              packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.RESET_SCORE, user)).thenReturn(packet);
@@ -709,7 +842,7 @@ index dbe932dadc191413124fc3d0713e689103e6c992..6425b198bd1cec11c385f6b56d36cd91
              assertEquals(10, first.getEntry(7).score());
              assertEquals(21, second.getEntry(7).score());
              assertEquals("Alex", second.getEntry(7).javaName());
-@@ -83,7 +83,7 @@ class ScoreboardIdentityPacketTest {
+@@ -132,7 +132,7 @@ class ScoreboardIdentityPacketTest {
              assertEquals("old", first.getEntry(7).javaName());
              assertEquals("replacement", second.getEntry(7).javaName());
              assertEquals("third", first.getEntry(8).javaName());
@@ -718,7 +851,7 @@ index dbe932dadc191413124fc3d0713e689103e6c992..6425b198bd1cec11c385f6b56d36cd91
              HudPackets.removeScoreEntries(tracker, user, 7, null);
              assertNull(second.getEntry(7));
              assertNull(first.getEntry(7));
-@@ -107,24 +107,24 @@ class ScoreboardIdentityPacketTest {
+@@ -156,24 +156,24 @@ class ScoreboardIdentityPacketTest {
              final var packet = mock(PacketWrapper.class);
              packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.SET_SCORE, user)).thenReturn(packet);
              packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.RESET_SCORE, user)).thenReturn(packet);
