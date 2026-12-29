@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:47:43 +0100
+Subject: [PATCH] fix(protocol): bound variable integers by their wire width
+
+In Bedrock 1.26.70.3 the readers at 0x141112350 and 0x1411129b0
+stop after five or ten bytes. The unbounded shared reader could
+consume the following field or wrap the Java shift count.
+
+Limit reads before fetching another byte. Preserve full-width unsigned
+values, signed ZigZag endpoints and the native terminal byte behavior.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/UnsignedVarIntType.java b/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/UnsignedVarIntType.java
+index c9ace0028f2bac329a8fc818e392abd613eb41ba..35e2e51810f3efd7023cb3701432eeca5ed39f2f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/UnsignedVarIntType.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/UnsignedVarIntType.java
+@@ -29,7 +29,7 @@ public class UnsignedVarIntType extends Type<Integer> implements TypeConverter<I
+     }
+ 
+     public int readPrimitive(final ByteBuf buffer) {
+-        return (int) BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(buffer);
++        return (int) UnsignedVarLongType.readUnsigned(buffer, Integer.SIZE);
+     }
+ 
+     public void writePrimitive(final ByteBuf buffer, final int value) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/UnsignedVarLongType.java b/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/UnsignedVarLongType.java
+index e399349e5200d71107e06b04c6a093dbda0c08c9..2663037c69448ab46eb852524ca34ab2c52b3a3b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/UnsignedVarLongType.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/UnsignedVarLongType.java
+@@ -29,15 +29,19 @@ public class UnsignedVarLongType extends Type<Long> implements TypeConverter<Lon
+     }
+ 
+     public long readPrimitive(final ByteBuf buffer) {
+-        long val = 0;
+-        int shift = 0;
+-        byte in;
+-        do {
+-            in = buffer.readByte();
+-            val |= (long) (in & 0x7F) << shift;
+-            shift += 7;
+-        } while ((in & 0x80) != 0);
+-        return val;
++        return readUnsigned(buffer, Long.SIZE);
++    }
++
++    static long readUnsigned(final ByteBuf buffer, final int bits) {
++        long value = 0;
++        for (int shift = 0; shift < bits; shift += 7) {
++            final byte next = buffer.readByte();
++            value |= (long) (next & 0x7F) << shift;
++            if (next >= 0) {
++                return value;
++            }
++        }
++        throw new IllegalArgumentException("Unterminated " + bits + "-bit variable integer");
+     }
+ 
+     public void writePrimitive(final ByteBuf buffer, final long value) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/primitive/VariableIntegerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/primitive/VariableIntegerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4917e456cc6e5be5b86bc1a4ed327f973e3e200
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/types/primitive/VariableIntegerTest.java
+@@ -0,0 +1,73 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.types.primitive;
++
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class VariableIntegerTest {
++
++    @Test
++    void aContinuedFifthByteLeavesTheNextFieldUnread() {
++        final var input = Unpooled.wrappedBuffer(new byte[]{-128, -128, -128, -128, -128, 14});
++        try {
++            assertThrows(IllegalArgumentException.class, () -> BedrockTypes.VAR_INT.readPrimitive(input));
++            assertEquals(7, BedrockTypes.VAR_INT.readPrimitive(input));
++        } finally {
++            input.release();
++        }
++    }
++
++    @Test
++    void aContinuedTenthByteCannotWrapAnActorId() {
++        final var input = Unpooled.buffer();
++        try {
++            for (int i = 0; i < 10; i++) {
++                input.writeByte(0x80);
++            }
++            input.writeByte(1);
++            assertThrows(IllegalArgumentException.class, () -> BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(input));
++            assertEquals(1, input.readUnsignedByte());
++        } finally {
++            input.release();
++        }
++    }
++
++    @Test
++    void fullWidthSignedAndUnsignedValuesLeaveTheNextFieldIntact() {
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.VAR_INT.writePrimitive(input, Integer.MIN_VALUE);
++            BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(input, -1);
++            BedrockTypes.VAR_LONG.writePrimitive(input, Long.MIN_VALUE);
++            BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, -1L);
++            input.writeByte(23);
++            assertEquals(Integer.MIN_VALUE, BedrockTypes.VAR_INT.readPrimitive(input));
++            assertEquals(-1, BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(input));
++            assertEquals(Long.MIN_VALUE, BedrockTypes.VAR_LONG.readPrimitive(input));
++            assertEquals(-1L, BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(input));
++            assertEquals(23, input.readUnsignedByte());
++        } finally {
++            input.release();
++        }
++    }
++
++}
