@@ -48,6 +48,22 @@ Keep incoming tab selections, automatic layouts and unknown layouts
 on filter-only changes. Only resolve a fresh local layout, or replace
 the active layout when the player explicitly opens or closes the book.
 
+Accumulate initial unlock batches. In Bedrock 1.26.70.3 the existing
+component path in 0x1479d71e0 skips construction and 0x144145520 adds
+type 1 entries without marking them new. Type 3 removes named entries
+and type 4 clears the set. BDS 1.26.71.1 sends type 4 followed by type 1
+when resetting the recipe book. Preserve earlier batches until removal.
+
+Apply recipesUnlock to the Java book and its selectable entries. In
+Bedrock 1.26.70.3 with BDS 1.26.71.1, clearing recipe grants left one
+crafting choice. Turning recipesUnlock off exposed the full catalog
+on the next inventory open, then turning it on restored the single
+choice. A book already open retained its previous list in both cases.
+These changes arrived as GameRulesChanged without UnlockedRecipes.
+
+Refresh the book on the next relevant container open if the published
+rule changed. Keep earned IDs separate and do not replay unlock toasts.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d8a6ed8e3e047680756f1058ffd77fbc625483a1
@@ -4101,7 +4117,7 @@ index 80abf34d64a92abacff3be336ca73a438cee5a45..621eec253ec812a219599ba736a381dc
      @Override
      public @NonNull String toString() {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
-index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd7565838a 100644
+index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..2eb5d2ab596c977de8ae0d405884fe5f65dcab8d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
 @@ -17,6 +17,7 @@
@@ -4112,7 +4128,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
  import com.viaversion.viaversion.api.connection.StoredObject;
  import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.HolderSet;
-@@ -27,22 +28,53 @@ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
+@@ -27,22 +28,54 @@ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
  
  import net.raphimc.viabedrock.api.model.container.Container;
@@ -4160,6 +4176,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
 +    private final Map<CraftingDataStorage, Integer> displayIds = new IdentityHashMap<>();
 +    private long catalogRevision;
 +    private RecipeCatalog displayedCatalog;
++    private boolean displayedAllRecipes;
 +    private final Set<String> unlockedRecipeIds = new HashSet<>();
 +    private Map<Integer, RecipeDisplay> displayedRecipes = Map.of();
 +    private int nextDisplayId;
@@ -4167,15 +4184,16 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
  
      public CraftingDataTracker(final UserConnection user) {
          super(user);
-@@ -52,14 +84,258 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -52,14 +85,269 @@ public final class CraftingDataTracker extends StoredObject {
          return this.recipes;
      }
  
 +    public RecipeCatalog recipeCatalog(final Predicate<CraftingDataStorage> supported) {
++        final boolean allVisible = this.recipeUnlocksDisabled();
 +        final List<CatalogEntry> entries = new ArrayList<>();
 +        for (final CraftingDataStorage data : this.recipes) {
 +            if (supported.test(data)) {
-+                entries.add(new CatalogEntry(this.displayIdFor(data), data, this.isRecipeUnlocked(data)));
++                entries.add(new CatalogEntry(this.displayIdFor(data), data, allVisible || this.isRecipeUnlocked(data)));
 +            }
 +        }
 +        return new RecipeCatalog(this, this.catalogRevision, entries);
@@ -4351,7 +4369,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
 +                identities.add(registrationKey(data));
 +                networkIds.add(data.networkId());
 +            }
-+        }
+         }
 +        for (final CraftingDataStorage data : recipes) {
 +            final RecipeRegistrationKey identity = registrationKey(data);
 +            // Native network registration rejects either conflict before inserting
@@ -4386,7 +4404,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
 +        final List<NativeRecipeDescriptor> ingredients = this.recipeIngredients.get(data);
 +        if (ingredients == null) {
 +            throw new IllegalArgumentException("Recipe does not own registered crafting ingredients");
-         }
++        }
 +        return ingredients;
 +    }
 +
@@ -4405,11 +4423,8 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
 +        }
 +        final long revision = Math.incrementExact(this.catalogRevision);
 +        switch (type) {
-+            case 1 -> {
-+                this.unlockedRecipeIds.clear();
-+                this.unlockedRecipeIds.addAll(ids);
-+            }
-+            case 2 -> this.unlockedRecipeIds.addAll(ids);
++            // Initial and newly unlocked batches both add IDs. Only the latter shows a toast.
++            case 1, 2 -> this.unlockedRecipeIds.addAll(ids);
 +            case 3 -> this.unlockedRecipeIds.removeAll(ids);
 +            case 4 -> this.unlockedRecipeIds.clear();
 +            default -> { }
@@ -4426,13 +4441,26 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
 +        });
 +    }
 +
++    private boolean recipeUnlocksDisabled() {
++        final GameRulesStorage rules = this.user().get(GameRulesStorage.class);
++        return rules != null && Boolean.FALSE.equals(rules.getGameRule("recipesUnlock"));
++    }
++
++    void refreshRecipeUnlocks() {
++        // Bedrock keeps the open book stable across rule changes and reevaluates it on open.
++        if (this.displayedCatalog != null && this.displayedAllRecipes != this.recipeUnlocksDisabled()) {
++            this.catalogRevision = Math.incrementExact(this.catalogRevision);
++            this.sendJavaRecipeBook(this.user(), this.user().get(ItemRewriter.class), Set.of());
++        }
++    }
++
 +    boolean isRecipeUnlocked(final CraftingDataStorage data) {
 +        return data.alwaysUnlocked()
 +                || this.unlockedRecipeIds.contains(data.recipe().getUniqueId());
      }
  
      public void updateBrewingReagents(final List<BedrockItem> reagents, final boolean clear) {
-@@ -77,114 +353,260 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -77,114 +365,260 @@ public final class CraftingDataTracker extends StoredObject {
      }
  
      public CraftingDataStorage getRecipeData(final Container container, final String tag) {
@@ -4567,6 +4595,12 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
          }
 -        return true;
 +        return false;
++    }
++
++    static int[] matchShaped(final ShapedRecipe recipe,
++            final BedrockItem[] inputs,
++            final IngredientMatcher matches) {
++        return matchShaped(recipe, inputs, 3, matches);
      }
  
 -    private boolean matchesShaped(final Container container, final ShapedRecipe recipe) {
@@ -4575,12 +4609,6 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
 -        final int width = pattern[0].length;
 -        if (width > 3 || height > 3) {
 -            return false;
-+    static int[] matchShaped(final ShapedRecipe recipe,
-+            final BedrockItem[] inputs,
-+            final IngredientMatcher matches) {
-+        return matchShaped(recipe, inputs, 3, matches);
-+    }
-+
 +    static int[] matchShaped(final ShapedRecipe recipe,
 +            final BedrockItem[] inputs, final int gridWidth,
 +            final IngredientMatcher matches) {
@@ -4750,19 +4778,19 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
          final ItemRewriter rewriter = user.get(ItemRewriter.class);
          final List<StonecutterEntry> entries = new ArrayList<>();
          for (final CraftingDataStorage data : this.recipes) {
-@@ -195,19 +617,17 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -195,19 +629,17 @@ public final class CraftingDataTracker extends StoredObject {
                  continue;
              }
              final ItemDescriptor descriptor = recipe.getIngredients().get(0);
 -            if (!(descriptor instanceof ItemDescriptor.ItemNameDescriptor ingredient)) {
--                continue;
--            }
--            final Integer bedrockId = rewriter.getItems().get(ingredient.fullName());
--            if (bedrockId == null) {
 +            final HolderSet inputs = javaIngredient(rewriter, descriptor);
 +            if (inputs == null || inputs.ids().length == 0) {
                  continue;
              }
+-            final Integer bedrockId = rewriter.getItems().get(ingredient.fullName());
+-            if (bedrockId == null) {
+-                continue;
+-            }
 -            final Item javaInput = rewriter.javaItem(new BedrockItem(bedrockId));
              final Item javaOutput = rewriter.javaItem(recipe.getResults().get(0));
 -            if (javaInput.isEmpty() || javaOutput.isEmpty()) {
@@ -4776,7 +4804,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
          }
  
          final PacketWrapper packet =
-@@ -228,6 +648,219 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -228,6 +660,221 @@ public final class CraftingDataTracker extends StoredObject {
                      BedrockProtocol.MAPPINGS.getJavaSlotDisplayId("minecraft:item_stack"), entry.output());
          }
          packet.send(BedrockProtocol.class);
@@ -4816,6 +4844,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
 +            current.put(this.displayIdFor(display.data()), display);
 +        }
 +        this.displayedCatalog = catalog;
++        this.displayedAllRecipes = this.recipeUnlocksDisabled();
 +        this.displayedRecipes = Collections.unmodifiableMap(current);
 +        return this.displayedRecipes;
 +    }
@@ -4837,9 +4866,10 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
 +        }
 +        final List<RecipeDisplay> displays = new ArrayList<>();
 +        final Map<Integer, RecipeGroup> groups = new HashMap<>();
++        final boolean allVisible = this.recipeUnlocksDisabled();
 +        for (final CraftingDataStorage data : this.recipes) {
 +            final RecipeBookStation station = RecipeBookStation.fromTag(data.recipe().getRecipeTag());
-+            if (station == null || !this.isRecipeUnlocked(data)) {
++            if (station == null || !allVisible && !this.isRecipeUnlocked(data)) {
 +                continue;
 +            }
 +            final Integer javaStationId = stationItems.get(station);
@@ -4996,7 +5026,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..b1426fc76ded7d64b0a33cedc3834afd
      }
  
      /**
-@@ -290,6 +923,180 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -290,6 +937,180 @@ public final class CraftingDataTracker extends StoredObject {
  
      private record StonecutterEntry(int inputId, Item output) { }
  
@@ -5414,7 +5444,7 @@ index 618ebdc580a81a3db0cae697c5b2814371868b06..39e55038b4e7fbe25e4cbd4db45cc0d0
              this.drainQueuedInteractions();
          }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
-index f036afee9dc1d3226928c40718a5005294596615..2716ed56203b27b1e2207506a42b3c2bc77d51c7 100644
+index f036afee9dc1d3226928c40718a5005294596615..474b2361fb8301f436a87cd5c1bfc213578b2294 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 @@ -35,7 +35,9 @@ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
@@ -5493,10 +5523,16 @@ index f036afee9dc1d3226928c40718a5005294596615..2716ed56203b27b1e2207506a42b3c2b
      // Bedrock sends a complete, ordered set of gauge properties immediately before ContainerOpen.
      // Ignore isolated changes for closed IDs and never carry a partial set into the next tick.
      public void recordOpeningProperty(final byte containerId, final int id, final int value) {
-@@ -527,6 +560,15 @@ public class InventoryTracker extends StoredObject {
+@@ -527,6 +560,21 @@ public class InventoryTracker extends StoredObject {
          this.lastContainerGeneration = generation;
          this.currentContainerGeneration = generation;
          this.currentContainerOpenContext = openContext;
++        if (this.user() != null && (container instanceof InventoryContainer || container instanceof CraftingTableContainer || container instanceof FurnaceContainer)) {
++            final CraftingDataTracker recipes = this.user().get(CraftingDataTracker.class);
++            if (recipes != null) {
++                recipes.refreshRecipeUnlocks();
++            }
++        }
 +        this.updateInventoryOptions();
 +    }
 +
@@ -5509,7 +5545,7 @@ index f036afee9dc1d3226928c40718a5005294596615..2716ed56203b27b1e2207506a42b3c2b
      }
  
      private void clearNativeContainerActions() {
-@@ -534,6 +576,10 @@ public class InventoryTracker extends StoredObject {
+@@ -534,6 +582,10 @@ public class InventoryTracker extends StoredObject {
          if (state != null) {
              state.clearActions();
          }
@@ -12649,10 +12685,10 @@ index 0000000000000000000000000000000000000000..847f67ea56537050b7d5f205bc82f93c
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CookingRecipeBookTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CookingRecipeBookTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a64c602ef3eb374c15412b0c41c6d8460a879a87
+index 0000000000000000000000000000000000000000..0e5e10f38de5c1380fbdb8dfa8253828a0c3c41b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CookingRecipeBookTest.java
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,338 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -12865,6 +12901,34 @@ index 0000000000000000000000000000000000000000..a64c602ef3eb374c15412b0c41c6d846
 +        return new CraftingDataStorage(RecipeType.SHAPELESS, id, new ShapelessRecipe("fixture:" + id,
 +                UUID.randomUUID(), tag, 0, List.of(new ItemDescriptor.ItemNameDescriptor("minecraft:" + input, 0)),
 +                List.of(new BedrockItem(output))), true);
++    }
++
++    @Test
++    void disablingRecipeUnlocksMakesLockedRecipesVisibleAndSelectableUntilReenabled() throws ClassNotFoundException {
++        Class.forName(StructuredDataKey.class.getName());
++        final var items = mock(ItemRewriter.class);
++        stubItems(items, Map.of("minecraft:furnace", 11, "minecraft:input", 2));
++        when(items.javaItem(any(BedrockItem.class))).thenAnswer(call -> {
++            final BedrockItem item = call.getArgument(0);
++            return item.isEmpty() ? StructuredItem.empty() : new StructuredItem(item.identifier() + 100, item.amount());
++        });
++        final UserConnection user = mock(UserConnection.class);
++        final GameRulesStorage rules = mock(GameRulesStorage.class);
++        when(user.get(GameRulesStorage.class)).thenReturn(rules);
++        when(rules.getGameRule("recipesUnlock")).thenReturn(true);
++        final var tracker = new CraftingDataTracker(user);
++        final var original = recipe(1, "cook", "furnace",
++                List.of(new ItemDescriptor.ItemNameDescriptor("minecraft:input", 0)), false);
++        tracker.updateCraftingDataList(List.of(original), true);
++        assertTrue(tracker.prepareJavaRecipeBook(items).isEmpty());
++
++        when(rules.getGameRule("recipesUnlock")).thenReturn(false);
++        final int id = tracker.prepareJavaRecipeBook(items).keySet().iterator().next();
++        assertSame(original, tracker.getDisplayedRecipe(id));
++
++        when(rules.getGameRule("recipesUnlock")).thenReturn(true);
++        assertTrue(tracker.prepareJavaRecipeBook(items).isEmpty());
++        assertNull(tracker.getDisplayedRecipe(id));
 +    }
 +
 +    @Test
@@ -13392,10 +13456,10 @@ index 0000000000000000000000000000000000000000..d406f4890bd8b53486e42c33433c7bc9
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..448f5ce480dda862c0cac0f59324bff3e98c8a3b
+index 0000000000000000000000000000000000000000..b8afb9997f05a581622f06166ab4268108e86ad2
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTrackerTest.java
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,479 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -13639,7 +13703,25 @@ index 0000000000000000000000000000000000000000..448f5ce480dda862c0cac0f59324bff3
 +    }
 +
 +    @Test
-+    void unlockUpdatesAddRemoveAndReplaceRecipeAvailability() {
++    void initialRecipeBatchesAccumulateUntilExplicitlyRemoved() {
++        final CraftingDataTracker tracker = new CraftingDataTracker(user());
++        final CraftingDataStorage first = recipe("first", UUID.randomUUID(), 1, false);
++        final CraftingDataStorage second = recipe("second", UUID.randomUUID(), 2, false);
++        tracker.updateUnlockedRecipes(1, List.of("first"));
++        tracker.updateUnlockedRecipes(1, List.of("second"));
++        tracker.updateUnlockedRecipes(1, List.of());
++        assertTrue(tracker.isRecipeUnlocked(first));
++        assertTrue(tracker.isRecipeUnlocked(second));
++
++        tracker.updateUnlockedRecipes(3, List.of("second"));
++        assertTrue(tracker.isRecipeUnlocked(first));
++        assertFalse(tracker.isRecipeUnlocked(second));
++        tracker.updateUnlockedRecipes(4, List.of());
++        assertFalse(tracker.isRecipeUnlocked(first));
++    }
++
++    @Test
++    void unlockUpdatesAddRemoveAndClearRecipeAvailability() {
 +        final CraftingDataTracker tracker = new CraftingDataTracker(user());
 +        final CraftingDataStorage locked = recipe("locked", UUID.randomUUID(), 1, false);
 +        final CraftingDataStorage automatic = recipe("automatic", UUID.randomUUID(), 2, true);
