@@ -1,3 +1,9 @@
-## Suggested verification
+<!-- full-pr-body -->
+The Bedrock settings screen offers an experimental features switch, but the add-on never reads its value. Remove the switch, its accessor and its English label so the screen only offers settings that affect the game.
 
-Open the Bedrock settings with an existing configuration that contains the old experimental flag. Check that the other controls keep their values and the unused toggle is gone.
+## Verification
+
+- Checked current upstream for callers of the setting and found none.
+- Built the isolated change and verified that the English language file still parses and retains the default port label.
+
+I did not open the settings screen in a running client.
