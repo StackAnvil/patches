@@ -5,12 +5,19 @@ Subject: [PATCH] feat(camera): select aim assist targets
 
 Apply view and item policies to candidate targets before the connection publishes aim assistance.
 
+Bedrock 1.26.70.3 sends packet 321 again when the local camera changes
+from rear to front third person. The two payloads both encode Clear and
+allow aim assist. Keep the distinction on the internal control route so
+a real camera change survives deduplication. Use a second nonzero byte
+for the front view so older boolean readers still receive true. The
+protocol 2259 Bedrock request continues to carry the ordinary boolean.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..06859d85fe6c2a22a8bf7dc5edc4b23cc3eb74d6
+index 0000000000000000000000000000000000000000..02f66ad2a88742e8e58e4e055a62c76af1981f04
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,148 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -46,16 +53,24 @@ index 0000000000000000000000000000000000000000..06859d85fe6c2a22a8bf7dc5edc4b23c
 +    private long epoch = -1;
 +    private long preset = Long.MIN_VALUE;
 +    private Boolean allowed;
++    private boolean frontView;
 +
 +    /** A changed command snapshot does not reactivate the same camera or create a packet feedback loop. */
 +    public Request update(final long epoch, final CameraAimAssistView.Context camera, final CameraAimAssistData.Definitions definitions, final boolean allowed) {
++        return this.update(epoch, camera, definitions, allowed, false);
++    }
++
++    public Request update(final long epoch, final CameraAimAssistView.Context camera, final CameraAimAssistData.Definitions definitions,
++                          final boolean allowed, final boolean localFrontView) {
++        final boolean front = camera == null && allowed && localFrontView;
 +        final long preset = camera == null ? -1 : camera.presetIndex();
-+        if (this.epoch == epoch && this.preset == preset && Objects.equals(this.allowed, allowed)) {
++        if (this.epoch == epoch && this.preset == preset && this.frontView == front && Objects.equals(this.allowed, allowed)) {
 +            return null;
 +        }
 +        this.epoch = epoch;
 +        this.preset = preset;
 +        this.allowed = allowed;
++        this.frontView = front;
 +        if (!allowed || camera == null || camera.preset().aimAssist() == null) {
 +            return new Request("", 1, allowed);
 +        }
@@ -82,7 +97,7 @@ index 0000000000000000000000000000000000000000..06859d85fe6c2a22a8bf7dc5edc4b23c
 +        return option == null || option != 0;
 +    }
 +
-+    public record Control(long viewSequence, boolean allowed) {
++    public record Control(long viewSequence, boolean allowed, boolean frontView) {
 +        public static final String CHANNEL = "viabedrock:camera_aim_assist_control_v1";
 +        public static final Type<Control> TYPE = new Type<>(Control.class) {
 +            @Override
@@ -90,7 +105,9 @@ index 0000000000000000000000000000000000000000..06859d85fe6c2a22a8bf7dc5edc4b23c
 +                if (Types.VAR_INT.readPrimitive(b) != 1 || Types.VAR_INT.readPrimitive(b) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
 +                    throw new IllegalArgumentException("Unsupported aim-assist control format");
 +                }
-+                final var control = new Control(b.readLong(), b.readBoolean());
++                final long sequence = b.readLong();
++                final int perspective = b.readUnsignedByte();
++                final var control = new Control(sequence, perspective != 0, perspective == 2);
 +                if (b.isReadable()) {
 +                    throw new IllegalArgumentException("Unexpected aim-assist control fields");
 +                }
@@ -101,11 +118,19 @@ index 0000000000000000000000000000000000000000..06859d85fe6c2a22a8bf7dc5edc4b23c
 +            public void write(final ByteBuf b, final Control value) {
 +                Types.VAR_INT.writePrimitive(b, 1);
 +                Types.VAR_INT.writePrimitive(b, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
-+                b.writeLong(value.viewSequence).writeBoolean(value.allowed);
++                // Older v1 receivers read this byte as a boolean and accept both third-person views.
++                b.writeLong(value.viewSequence).writeByte(value.frontView ? 2 : value.allowed ? 1 : 0);
 +            }
 +        };
 +
++        public Control(final long viewSequence, final boolean allowed) {
++            this(viewSequence, allowed, false);
++        }
++
 +        public Control {
++            if (frontView && !allowed) {
++                throw new IllegalArgumentException("Invalid front camera perspective");
++            }
 +            if (viewSequence < 0) {
 +                throw new IllegalArgumentException("Invalid aim-assist view sequence");
 +            }
@@ -2166,10 +2191,10 @@ index 0000000000000000000000000000000000000000..eb437efcdb4b292e5a9650b476e69d84
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivationTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..387353528da06cb9e852c216e2812a5a64b05280
+index 0000000000000000000000000000000000000000..1b36b90f350f3cbfb3bf94353ce60243fdf591c4
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivationTest.java
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,163 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2208,6 +2233,23 @@ index 0000000000000000000000000000000000000000..387353528da06cb9e852c216e2812a5a
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +class CameraAimAssistActivationTest {
++
++    @Test
++    void reversingTheLocalCameraRefreshesAimAssistOnceEvenWhenBothViewsAllowIt() {
++        final var activation = new CameraAimAssistActivation();
++        final var expected = new CameraAimAssistActivation.Request("", 1, true);
++        final var input = Unpooled.buffer();
++        try {
++            for (final boolean front : new boolean[]{false, true, false}) {
++                CameraAimAssistActivation.Control.TYPE.write(input, new CameraAimAssistActivation.Control(1, true, front));
++                final var received = CameraAimAssistActivation.Control.TYPE.read(input);
++                assertEquals(expected, activation.update(1, null, definitions(), received.allowed(), received.frontView()));
++                assertNull(activation.update(1, null, definitions(), received.allowed(), received.frontView()));
++            }
++        } finally {
++            input.release();
++        }
++    }
 +
 +    @Test
 +    void activationRequestsUseNativePresetLookupAndPerspectiveClearWithoutCommandFeedback() {
