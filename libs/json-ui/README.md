@@ -17,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:json-ui:0.3.0")
+    implementation("net.pistonmaster.stackanvil:json-ui:0.4.0")
 }
 ```
 
@@ -41,6 +41,8 @@ class PanelLayout {
 ```
 
 ## Host responsibilities
+
+Use `UiFactory` to create exclusive instances and retire them by ID when their animations finish.
 
 Use `UiAnimations` to advance tracks and collect moved and resized controls. Reconcile retained nodes when you replace the scene and dispatch completion events in the host.
 

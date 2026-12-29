@@ -26,22 +26,137 @@ from the trigger point. Recheck actor identity on release and replay
 without the trigger to avoid requeueing or consuming local sound
 predictions before the event is due.
 
+Keep interpolation and prediction history in bedrock-movement.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeMovementSources.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeMovementSources.java
-index 1ad4506657eede77cebb83244f1e71dce144fa13..b89cfdba9e30037a4a988de644c312414083cea0 100644
+index 1ad4506657eede77cebb83244f1e71dce144fa13..551eb1bc1d8ddb368c749cfb49ec6fd824f1c525 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeMovementSources.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeMovementSources.java
-@@ -51,6 +51,11 @@ public final class NativeMovementSources {
+@@ -17,6 +17,8 @@
+  */
+ package net.raphimc.viabedrock.api.model;
+ 
++import net.pistonmaster.stackanvil.movement.MovementSources;
++
+ import net.pistonmaster.stackanvil.movement.CollisionContact;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ 
+@@ -24,14 +26,11 @@ import net.raphimc.viabedrock.protocol.model.Position3f;
+ public final class NativeMovementSources {
+ 
+     private ActorSpatialCommand command;
+-    private Position3f historyPosition;
+-    private Interpolation interpolation = Interpolation.EMPTY;
+-    private QueuedTarget queued;
+-    private boolean disabled;
++    private final MovementSources<Position3f> sources;
+ 
+     public NativeMovementSources(final ActorSpatialCommand command) {
+         this.command = command;
+-        this.historyPosition = command.predictionComponent() ? command.position() : null;
++        this.sources = new MovementSources<>(Position3f.ZERO, command.predictionComponent() ? command.position() : null);
+         if (command.revision() != 0) {
+             this.receive(command);
+         }
+@@ -51,56 +50,19 @@ public final class NativeMovementSources {
          }
      }
  
 +    /** MovePlayer replaces the three-step target without changing the absolute/delta movement cache. */
 +    public void movePlayer(final Position3f target) {
-+        this.interpolation = new Interpolation(target, 3, 3, 3, this.interpolation.mustComplete);
++        this.sources.movePlayer(target);
 +    }
 +
      private void receive(final ActorSpatialCommand next) {
-         if (next.action() == ActorSpatialCommand.Action.CLEAR_INTERPOLATION) {
-             this.interpolation = Interpolation.EMPTY;
+-        if (next.action() == ActorSpatialCommand.Action.CLEAR_INTERPOLATION) {
+-            this.interpolation = Interpolation.EMPTY;
+-            return;
+-        }
+-        if (next.predictionComponent() && !this.disabled) {
+-            this.historyPosition = next.position();
+-            return;
+-        }
+-        final int steps = Long.compareUnsigned(next.duration(), 3) < 0 ? 3 : (int) next.duration();
+-        final boolean forced = (next.flags() & 8) != 0;
+-        var current = this.interpolation;
+-        if (!forced && current.mustComplete && current.positionSteps != 0) {
+-            this.queued = new QueuedTarget(next.position(), steps);
+-        } else {
+-            current = new Interpolation(next.position(), steps, steps, 0, forced);
+-            this.queued = null;
+-        }
+-        if (next.headRotation()) {
+-            current = new Interpolation(current.target, current.positionSteps, 3, 3, current.mustComplete);
+-        }
+-        this.interpolation = current;
++        this.sources.receive(next.position(), next.action() == ActorSpatialCommand.Action.CLEAR_INTERPOLATION,
++                next.predictionComponent(), next.duration(), next.flags(), next.headRotation());
+     }
+ 
+     /** Normal interpolation, queued target and prediction-input phases, before collision gathering. */
+     public void beforePhysics(final Position3f position) {
+-        final var current = this.interpolation;
+-        this.interpolation = new Interpolation(current.target, decrement(current.positionSteps),
+-                decrement(current.rotationSteps), decrement(current.headSteps), current.mustComplete);
+-        if (this.queued != null) {
+-            if (this.interpolation.mustComplete && this.interpolation.positionSteps != 0) {
+-                this.queued = new QueuedTarget(this.queued.target, Math.max(2, this.queued.steps) - 1);
+-            } else {
+-                this.interpolation = new Interpolation(this.queued.target, this.queued.steps, this.queued.steps, 0, false);
+-                this.queued = null;
+-            }
+-        }
+-        if (this.command.predictionComponent()) {
+-            if (this.command.clientPredicted()) {
+-                this.disabled = true;
+-                this.historyPosition = null;
+-                this.interpolation = Interpolation.EMPTY;
+-                this.queued = null;
+-            } else {
+-                if (this.disabled) {
+-                    this.historyPosition = position;
+-                }
+-                this.disabled = false;
+-            }
+-        }
++        this.sources.beforePhysics(position, this.command.predictionComponent(), this.command.clientPredicted());
+     }
+ 
+     public ActorSpatialCommand command() {
+@@ -108,11 +70,12 @@ public final class NativeMovementSources {
+     }
+ 
+     public Interpolation interpolation() {
+-        return this.interpolation;
++        final var sample = this.sources.interpolation();
++        return new Interpolation(sample.target(), sample.positionSteps(), sample.rotationSteps(), sample.headSteps(), sample.mustComplete());
+     }
+ 
+     public Position3f position(final Interpolation historical) {
+-        return select(this.historyPosition, this.command.predictionComponent() && !this.disabled, historical);
++        return select(this.sources.history(this.command.predictionComponent()), true, historical);
+     }
+ 
+     public static Position3f select(final Position3f history, final boolean historyEligible, final Interpolation interpolation) {
+@@ -132,10 +95,6 @@ public final class NativeMovementSources {
+                 maxX <= minX ? minX : maxX, maxY <= minY ? minY : maxY, maxZ <= minZ ? minZ : maxZ);
+     }
+ 
+-    private static int decrement(final int value) {
+-        return value > 0 ? value - 1 : value;
+-    }
+-
+     public record Interpolation(Position3f target, int positionSteps, int rotationSteps, int headSteps, boolean mustComplete) {
+         public static final Interpolation EMPTY = new Interpolation(Position3f.ZERO, 0, 0, 0, false);
+ 
+@@ -144,7 +103,4 @@ public final class NativeMovementSources {
+         }
+     }
+ 
+-    private record QueuedTarget(Position3f target, int steps) {
+-    }
+-
+ }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 index 6539b7aced7e3ec73cf97fa5257dc51b61e41bc6..142d0df5b6a0ae4dbee9495526fce2ee0c8a6cfd 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java

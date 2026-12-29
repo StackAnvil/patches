@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-animation:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-animation:0.2.0")
 }
 ```
 
@@ -33,6 +33,8 @@ class AnimationExample {
 ```
 
 ## Host responsibilities
+
+Apply server commands to `AnimationControllers` and resolve each snapshot against the actor’s animation resources.
 
 Evaluate MoLang conditions and sample bone transforms in the host. Keep a separate `PlaybackClock` for each animation and call `finishEvents()` after dispatching the timeline events for a frame.
 

@@ -9,19 +9,31 @@ Start the fuse only once and accept authoritative corrections. Count down on the
 
 https://github.com/Mojang/bedrock-samples/blob/v1.26.70.3/behavior_pack/entities/tnt_minecart.json
 
+Track lifetimes in bedrock-actors to preserve runtime ID reuse across hosts.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorStates.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorStates.java
-index ebc0a5970354b3439096cc17c1b7f6d06755978f..9a4fe991599dcbe222ffd808af67062e8f96a79d 100644
+index ebc0a5970354b3439096cc17c1b7f6d06755978f..985f9a6d8abfc70dadc7436abb9977df5d3463dd 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorStates.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorStates.java
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,9 @@
   */
  package net.raphimc.viabedrock.api.model;
  
++import net.pistonmaster.stackanvil.actors.ActorRegistry;
++
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
  
  import java.util.HashMap;
-@@ -34,6 +35,7 @@ public final class NativeActorStates {
+@@ -28,12 +31,12 @@ import java.util.function.BiConsumer;
+ /** Client-thread registry with native lifetime checks and local Java identity resolution. */
+ public final class NativeActorStates {
+ 
+-    private final Map<UUID, NativeActorMessage.Snapshot> actors = new HashMap<>();
+-    private final Map<Long, UUID> runtimeIds = new HashMap<>();
+-    private final Map<Long, UUID> uniqueIds = new HashMap<>();
++    private final ActorRegistry<NativeActorMessage.Snapshot> actors = new ActorRegistry<>(
++            actor -> new ActorRegistry.Identity(actor.lifetime(), actor.runtimeId(), actor.uniqueId(), actor.localPlayer()), this::retire);
      private final Map<UUID, NativeShieldBlockingState> blocking = new HashMap<>();
      private final Map<UUID, NativeActorBoundsMessage> bounds = new HashMap<>();
      private final Map<UUID, NativeMovementSources> movement = new HashMap<>();
@@ -29,31 +41,94 @@ index ebc0a5970354b3439096cc17c1b7f6d06755978f..9a4fe991599dcbe222ffd808af67062e
      private long tick;
      private final Map<UUID, NativeAnimationControllers> animations = new HashMap<>();
  
-@@ -63,6 +65,12 @@ public final class NativeActorStates {
+@@ -45,10 +48,6 @@ public final class NativeActorStates {
+                 if (previous.localPlayer() != snapshot.localPlayer()) {
+                     this.movement.remove(uuid);
+                 }
+-                this.runtimeIds.remove(previous.runtimeId(), uuid);
+-                if (previous.uniqueId() != null) {
+-                    this.uniqueIds.remove(previous.uniqueId(), uuid);
+-                }
+                 if (!previous.lifetime().equals(snapshot.lifetime()) || previous.localPlayer() != snapshot.localPlayer()) {
+                     this.blocking.remove(uuid);
+                     this.bounds.remove(uuid);
+@@ -63,32 +62,19 @@ public final class NativeActorStates {
              } else {
                  this.blocking.remove(uuid);
              }
+-            final UUID previousUuid = this.runtimeIds.put(snapshot.runtimeId(), uuid);
+-            if (previousUuid != null && !previousUuid.equals(uuid)) {
+-                this.retire(previousUuid);
+-            }
+-            if (snapshot.uniqueId() != null) {
+-                final UUID previousUnique = this.uniqueIds.put(snapshot.uniqueId(), uuid);
+-                if (previousUnique != null && !previousUnique.equals(uuid)) {
+-                    this.retire(previousUnique);
+-                }
 +            final int fuse = minecartFuse(snapshot);
 +            if (fuse < 0) {
 +                this.minecartFuseEnds.remove(uuid);
 +            } else if (previous == null || !snapshot.lifetime().equals(previous.lifetime()) || fuse != minecartFuse(previous)) {
 +                this.minecartFuseEnds.put(uuid, this.tick + fuse);
-+            }
-             final UUID previousUuid = this.runtimeIds.put(snapshot.runtimeId(), uuid);
-             if (previousUuid != null && !previousUuid.equals(uuid)) {
-                 this.retire(previousUuid);
-@@ -82,6 +90,7 @@ public final class NativeActorStates {
+             }
+         } else if (message instanceof NativeActorMessage.Remove remove) {
+-            final var current = this.actors.get(uuid);
+-            if (current != null && current.lifetime().equals(remove.lifetime())) {
+-                this.retire(uuid);
+-            }
++            this.actors.remove(uuid, remove.lifetime());
+         }
      }
  
      private void retire(final UUID uuid) {
+-        final var actor = this.actors.remove(uuid);
+-        if (actor != null) {
+-            this.runtimeIds.remove(actor.runtimeId(), uuid);
+-            if (actor.uniqueId() != null) {
+-                this.uniqueIds.remove(actor.uniqueId(), uuid);
+-            }
+-        }
 +        this.minecartFuseEnds.remove(uuid);
-         final var actor = this.actors.remove(uuid);
-         if (actor != null) {
-             this.runtimeIds.remove(actor.runtimeId(), uuid);
-@@ -156,6 +165,18 @@ public final class NativeActorStates {
-         return this.actors.get(this.runtimeIds.get(runtimeId));
+         this.blocking.remove(uuid);
+         this.animations.remove(uuid);
+         this.bounds.remove(uuid);
+@@ -97,8 +83,7 @@ public final class NativeActorStates {
+ 
+     public void apply(final ActorSpatialCommand message, final UUID localPlayer) {
+         final UUID uuid = message.localPlayer() ? Objects.requireNonNull(localPlayer) : message.uuid();
+-        final var actor = this.actors.get(uuid);
+-        if (actor == null || !actor.lifetime().equals(message.lifetime()) || actor.localPlayer() != message.localPlayer()) {
++        if (this.actors.current(uuid, message.lifetime(), message.localPlayer()) == null) {
+             return;
+         }
+         final var current = this.movement.get(uuid);
+@@ -119,8 +104,7 @@ public final class NativeActorStates {
+ 
+     public void apply(final NativeActorBoundsMessage message, final UUID localPlayer) {
+         final UUID uuid = message.localPlayer() ? Objects.requireNonNull(localPlayer) : message.uuid();
+-        final var actor = this.actors.get(uuid);
+-        if (actor != null && actor.lifetime().equals(message.lifetime()) && actor.localPlayer() == message.localPlayer()) {
++        if (this.actors.current(uuid, message.lifetime(), message.localPlayer()) != null) {
+             this.bounds.put(uuid, message);
+         }
+     }
+@@ -131,7 +115,7 @@ public final class NativeActorStates {
+ 
+     /** Resolve the local Java UUID, which can differ from the transmitted player UUID. */
+     public UUID uuidByUniqueId(final long uniqueId) {
+-        return this.uniqueIds.get(uniqueId);
++        return this.actors.uuidByUniqueId(uniqueId);
      }
  
+     public NativeActorMessage.Snapshot get(final UUID uuid) {
+@@ -153,7 +137,19 @@ public final class NativeActorStates {
+     }
+ 
+     public NativeActorMessage.Snapshot getByRuntimeId(final long runtimeId) {
+-        return this.actors.get(this.runtimeIds.get(runtimeId));
++        return this.actors.getByRuntimeId(runtimeId);
++    }
++
 +    private static int minecartFuse(final NativeActorMessage.Snapshot snapshot) {
 +        if (!"minecraft:tnt_minecart".equals(snapshot.identifier()) || snapshot.integerMetadata() == null) {
 +            return -1;
@@ -64,19 +139,20 @@ index ebc0a5970354b3439096cc17c1b7f6d06755978f..9a4fe991599dcbe222ffd808af67062e
 +    public int minecartFuse(final UUID uuid) {
 +        final Long end = this.minecartFuseEnds.get(uuid);
 +        return end == null ? -1 : (int) Math.max(0L, end - this.tick);
-+    }
-+
+     }
+ 
      public void tick() {
-         this.tick++;
-         for (var entry : this.blocking.entrySet()) {
-@@ -171,6 +192,7 @@ public final class NativeActorStates {
+@@ -171,9 +167,8 @@ public final class NativeActorStates {
      }
  
      public void clear() {
 +        this.minecartFuseEnds.clear();
          this.actors.clear();
-         this.runtimeIds.clear();
-         this.uniqueIds.clear();
+-        this.runtimeIds.clear();
+-        this.uniqueIds.clear();
+         this.blocking.clear();
+         this.bounds.clear();
+         this.movement.clear();
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/MinecartEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/MinecartEntity.java
 index 93311f0050f0bff9c3188acab243f81f29eea2bc..f2b5ec61e43bdf3f6250a8d377b454797e3da74b 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/MinecartEntity.java
