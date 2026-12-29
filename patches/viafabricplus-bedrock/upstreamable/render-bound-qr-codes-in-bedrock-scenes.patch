@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:39:23 +0100
+Subject: [PATCH] feat(ui): render bound QR codes in Bedrock scenes
+
+The 1.26.70.3 QR renderer at 0x14a539810 reads #qr_code_content and draws the matrix across the control without adding a quiet zone. Its factory sets foreground_color and background_color. Convert RGB channels by truncating and keep the module texture opaque.
+
+Encode text locally with medium correction and automatic boosting as in 0x140fe31c0 and 0x1400163f0. Bound the cache to the scene and release textures with the other UI images. A local server form with two synthetic strings confirmed the 21-module grid, color conversion and center row.
+
+diff --git a/build.gradle.kts b/build.gradle.kts
+index d70d6cb2c2dea507cdedcfbf5633744ef567b7ca..7d58a71dd81fbdb847d9b83e5eba247fb8824b63 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -132,6 +132,7 @@ dependencies {
+     jarInJar("net.pistonmaster.stackanvil:bedrock-assets:0.3.0") { isTransitive = false }
+     jarInJar("net.pistonmaster.stackanvil:bedrock-particles:0.4.0") { isTransitive = false }
+     jarInJar("net.pistonmaster.stackanvil:json-ui:0.5.0") { isTransitive = false }
++    jarInJar("io.nayuki:qrcodegen:1.8.0")
+     jarInJar(libs.netty.transport.nethernet) {
+         exclude(group = "io.netty")
+         exclude(group = "org.bouncycastle")
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
+index 8812a8e7fdf59e99ed4f15dd00adb16201abf739..a1d01dd6f6b35b0fa7f236d30b345efb04caf385 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
+@@ -61,6 +61,7 @@ public final class NativeUiImages implements AutoCloseable {
+     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+         .followRedirects(HttpClient.Redirect.NEVER).build();
+     private static NativeUiImageCache remoteCache;
++    final NativeUiQrCodes qrCodes = new NativeUiQrCodes();
+     private final Map<String, Remote> remote = new HashMap<>();
+     private final LinkedHashMap<Identifier, Image> images = new LinkedHashMap<>(MAX_PACK_IMAGES, .75F, true);
+     private final LinkedHashMap<Identifier, Object> failedImages = new LinkedHashMap<>(MAX_PACK_IMAGES, .75F, true);
+@@ -145,6 +146,7 @@ public final class NativeUiImages implements AutoCloseable {
+ 
+     @Override
+     public void close() {
++        this.qrCodes.close();
+         this.closed = true;
+         for (final Remote entry : this.remote.values()) if (entry.image != null) {
+             Minecraft.getInstance().getTextureManager().release(entry.image.id);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiQrCodes.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiQrCodes.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..841cb26ff5cb9a51c0424d1fd16f70fd0aff526f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiQrCodes.java
+@@ -0,0 +1,123 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen.ui;
++
++import com.google.gson.JsonElement;
++import com.mojang.blaze3d.platform.NativeImage;
++import com.viaversion.viafabricplus.bedrock.render.BedrockDynamicTexture;
++import io.nayuki.qrcodegen.DataTooLongException;
++import io.nayuki.qrcodegen.QrCode;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.gui.GuiPipeline;
++import net.minecraft.resources.Identifier;
++import net.pistonmaster.stackanvil.jsonui.NativeUiColor;
++import net.pistonmaster.stackanvil.jsonui.NativeUiLayout;
++
++import java.util.HashMap;
++import java.util.Map;
++import java.util.UUID;
++
++/** The scene owns the generated textures. QR text never becomes a resource name or a network request. */
++final class NativeUiQrCodes implements AutoCloseable {
++    static final String RENDERER = "qr_code_renderer";
++    private static final int MAX_CODES = 32;
++    private final Map<Code, Identifier> textures = new HashMap<>();
++
++    record Code(String text, int foreground, int background) {
++        QrCode encode() {
++            try {
++                return QrCode.encodeText(this.text, QrCode.Ecc.MEDIUM);
++            } catch (final DataTooLongException tooLong) {
++                return null;
++            }
++        }
++    }
++
++    static Code read(final NativeUiScene.Node node) {
++        final JsonElement bag = node.get("property_bag");
++        if (bag == null || !bag.isJsonObject()) return null;
++        final JsonElement content = bag.getAsJsonObject().get("#qr_code_content");
++        if (content == null || !content.isJsonPrimitive() || !content.getAsJsonPrimitive().isString()) return null;
++        final String text = content.getAsString();
++        // Version 40 at medium correction holds at most 5,596 numeric characters.
++        if (text.isEmpty() || text.length() > 5596) return null;
++        return new Code(text, color(node, "foreground_color", 0xFF000000), color(node, "background_color", 0xFFFFFFFF));
++    }
++
++    private static int color(final NativeUiScene.Node node, final String name, final int fallback) {
++        if (!node.has(name)) return fallback;
++        final NativeUiColor color = NativeUiColor.parse(node.get(name));
++        return 0xFF000000 | channel(color.red()) << 16 | channel(color.green()) << 8 | channel(color.blue());
++    }
++
++    private static int channel(final float value) {
++        return (int) (Math.clamp(value, 0, 1) * 255);
++    }
++
++    void draw(final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box, final float alpha) {
++        final Code code = read(box.node());
++        if (code == null) return;
++        if (!this.textures.containsKey(code)) {
++            if (this.textures.size() >= MAX_CODES) throw new IllegalArgumentException("Too many QR codes in one scene");
++            this.textures.put(code, create(code));
++        }
++        final Identifier texture = this.textures.get(code);
++        if (texture == null) return;
++        final var bounds = box.bounds();
++        graphics.pose().pushMatrix();
++        try {
++            graphics.pose().translate(bounds.x(), bounds.y());
++            graphics.pose().scale(bounds.width(), bounds.height());
++            graphics.innerBlit(GuiPipeline.TEXTURED, texture, 0, 1, 0, 1, 0, 1, 0, 1, NativeUiColor.WHITE.argb(alpha));
++        } finally {
++            graphics.pose().popMatrix();
++        }
++    }
++
++    private static Identifier create(final Code code) {
++        final QrCode qr = code.encode();
++        if (qr == null) return null;
++        final Identifier id = Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "qr/" + UUID.randomUUID());
++        final NativeImage pixels = new NativeImage(qr.size, qr.size, false);
++        try {
++            for (int y = 0; y < qr.size; y++) {
++                for (int x = 0; x < qr.size; x++) {
++                    pixels.setPixel(x, y, qr.getModule(x, y) ? code.foreground : code.background);
++                }
++            }
++            Minecraft.getInstance().getTextureManager().registerProvider(id, new BedrockDynamicTexture(id::toString, pixels));
++            return id;
++        } catch (final RuntimeException failure) {
++            pixels.close();
++            throw failure;
++        }
++    }
++
++    @Override
++    public void close() {
++        for (final Identifier id : this.textures.values()) {
++            if (id != null) Minecraft.getInstance().getTextureManager().release(id);
++        }
++        this.textures.clear();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
+index a3d64ccd0f36af2cf2d7473eb2e448792b940f51..8a732516c65bd4dd6583ebe2b606538e62127aa5 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
+@@ -75,7 +75,8 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+     private static final Identifier ARMOR_EMPTY = Identifier.withDefaultNamespace("hud/armor_empty");
+ 
+     static boolean shared(final String renderer) {
+-        return renderer.equals(NativeUiProgress.RENDERER) || renderer.equals(HOTBAR_RENDERER) || renderer.equals(HOTBAR_SLOTS_RENDERER) || renderer.equals(HOTBAR_COOLDOWN_RENDERER)
++        return renderer.equals(NativeUiQrCodes.RENDERER) || renderer.equals(NativeUiProgress.RENDERER)
++            || renderer.equals(HOTBAR_RENDERER) || renderer.equals(HOTBAR_SLOTS_RENDERER) || renderer.equals(HOTBAR_COOLDOWN_RENDERER)
+             || renderer.equals(JUMP_RENDERER) || renderer.equals(DASH_RENDERER)
+             || renderer.equals(HEART_RENDERER) || renderer.equals(MOUNT_HEART_RENDERER)
+             || renderer.equals(HUNGER_RENDERER) || renderer.equals(BUBBLES_RENDERER) || renderer.equals(BedrockMobEffects.RENDERER)
+@@ -215,6 +216,7 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+         else if (node.type().equals("custom")) {
+             switch (node.string("renderer", "")) {
+                 case NativeUiItem.RENDERER -> NativeUiItem.drawAuthored(graphics, draw.box(), draw.alpha());
++                case NativeUiQrCodes.RENDERER -> this.images.qrCodes.draw(graphics, draw.box(), draw.alpha());
+                 case NativeUiProgress.RENDERER -> NativeUiProgress.draw(graphics, draw.box(), draw.alpha(), NativeUiViewport.current().scale(), false);
+                 case HOTBAR_RENDERER -> NativeUiHotbar.slot(graphics, draw.box(), draw.alpha(), this.images);
+                 case HOTBAR_SLOTS_RENDERER -> NativeUiHotbar.slots(graphics, draw.box(), draw.alpha(), this.images);
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiQrCodesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiQrCodesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..74a15504600f1591cb6a249a00d86861240e7445
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiQrCodesTest.java
+@@ -0,0 +1,55 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen.ui;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++final class NativeUiQrCodesTest {
++    @Test
++    void boundTextProducesAnUnpaddedCodeWithAuthoredModuleColors() {
++        final var node = NativeUiScene.parse("""
++            {"format":2,"root":{"type":"custom","renderer":"qr_code_renderer",
++             "property_bag":{"#qr_code_content":"STACKANVIL"},
++             "foreground_color":[0.5,0,0,0],"background_color":[1,1,0]}}
++            """, Set.of()).root();
++        final var code = NativeUiQrCodes.read(node);
++        assertEquals(0xFF7F0000, code.foreground());
++        assertEquals(0xFFFFFF00, code.background());
++        final var matrix = code.encode();
++        assertEquals(21, matrix.size);
++        // Center row sampled from the 1.26.70.3 server form with this text, without a quiet zone.
++        final StringBuilder row = new StringBuilder();
++        for (int x = 0; x < matrix.size; x++) row.append(matrix.getModule(x, 10) ? '1' : '0');
++        assertEquals("011110101011111110010", row.toString());
++
++        final var bag = node.get("property_bag").getAsJsonObject();
++        bag.addProperty("#qr_code_content", "");
++        assertNull(NativeUiQrCodes.read(node));
++        bag.addProperty("#qr_code_content", "x".repeat(3000));
++        assertNull(NativeUiQrCodes.read(node).encode());
++    }
++}
