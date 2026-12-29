@@ -7,6 +7,11 @@ Bedrock 1.26.70.3 handles packet 42 independently of UpdateAttributes. The clien
 
 Preserve fractional health and existing limits. Publish the stored correction even for invulnerable players while keeping incoming attribute damage checks. Share the local death transition so a following death event cannot open a second screen.
 
+In protocol 2259 SetHealth is one signed VarInt. A zero followed by
+extra bytes previously triggered a local death before the rest of the
+payload was checked. Discard incomplete and trailing data before
+changing health, publishing attributes or opening the death screen.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
 index 81b75549e1ca8c98bc3fae32a443af38a59fd2f1..863bcb3de3e0edb7f9409cd8d0e48a07f63cc594 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
@@ -22,16 +27,32 @@ index 81b75549e1ca8c98bc3fae32a443af38a59fd2f1..863bcb3de3e0edb7f9409cd8d0e48a07
                  }
              }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index b635f466cd2f3e0a56b372ea909bf11810ced72d..c22d2c43677fcbe32eabddf81f7f40aec7defa5b 100644
+index b635f466cd2f3e0a56b372ea909bf11810ced72d..f26b0cb8feb2be6e671ffef5fee0d5c4f3e918f1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-@@ -272,6 +272,24 @@ public final class ClientPlayerPackets {
+@@ -27,6 +27,7 @@ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+ import com.viaversion.viaversion.api.type.Type;
+ import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
+ import com.viaversion.viaversion.util.Pair;
+@@ -272,6 +273,32 @@ public final class ClientPlayerPackets {
      }
  
      public static void register(final BedrockProtocol protocol) {
 +        protocol.registerClientbound(ClientboundBedrockPackets.SET_HEALTH, null, wrapper -> {
 +            wrapper.cancel();
-+            final int requested = wrapper.read(BedrockTypes.VAR_INT);
++            final int requested;
++            try {
++                requested = wrapper.read(BedrockTypes.VAR_INT);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                return;
++            }
 +            final ClientPlayerEntity player = wrapper.user().get(EntityTracker.class).getClientPlayer();
 +            if (player == null) {
 +                return;
@@ -63,13 +84,27 @@ index 2c55ad4b41b89130573a4c969e30321cc7156580..230740050b95dc549dfe8c9ab5e5c0fd
          protocol.cancelClientbound(ClientboundBedrockPackets.PHOTO_TRANSFER); // Not relevant (Education Edition)
          protocol.cancelClientbound(ClientboundBedrockPackets.SHOW_PROFILE);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
-index 29976b41871d77ad583ede4848d23dea78dc80c3..7410a10d8b420e355300921748caf77e86511464 100644
+index 29976b41871d77ad583ede4848d23dea78dc80c3..040d30cf1f0d5adc558eff8bd8f6fcbfc0331598 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
-@@ -69,6 +69,30 @@ import static org.mockito.Mockito.*;
+@@ -69,6 +69,44 @@ import static org.mockito.Mockito.*;
  
  final class DeathMessagePacketsTest {
  
++    @Test
++    void malformedHealthCorrectionsDoNotKillThePlayerOrChangeTheNextUpdate() throws Exception {
++        try (var fixture = new Fixture()) {
++            fixture.receive(ClientboundBedrockPackets.SET_HEALTH, buffer -> buffer.writeZero(2));
++            fixture.receive(ClientboundBedrockPackets.SET_HEALTH, buffer -> buffer.writeByte(0x80));
++            verify(fixture.player, never()).setHealth(anyFloat());
++            assertTrue(fixture.messages.isEmpty());
++
++            fixture.receive(ClientboundBedrockPackets.SET_HEALTH, buffer -> BedrockTypes.VAR_INT.write(buffer, 7));
++            verify(fixture.player).setHealth(7F);
++            verify(fixture.player).sendAttribute("minecraft:health");
++        }
++    }
++
 +    @Test
 +    void setHealthPreservesFractionalHealthAndLimitsHealingToTheCurrentMaximum() throws Exception {
 +        try (var fixture = new Fixture()) {
