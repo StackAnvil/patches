@@ -53,6 +53,10 @@ mode if the final roster no longer lists the player.
 Match deferred cleanup to the removed actor ID. The replacement can
 spawn before the removal and join the list in a later packet.
 
+A list packet can refresh the old actor before removing it and adding
+its replacement. Compare the cached spawn mode with the final listed
+actor so an intermediate add cannot discard the replacement mode.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 index fa6f3adc0e7a10d81f88c6783b704280bed69e77..98d44b954ccc9ce660c3c4267895965f7cb681a8 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
@@ -216,7 +220,7 @@ index fa6f3adc0e7a10d81f88c6783b704280bed69e77..98d44b954ccc9ce660c3c4267895965f
          protocol.registerServerbound(ServerboundPackets26_3.PUNCH, ServerboundBedrockPackets.ANIMATE, wrapper -> {
              final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index 898ba329e13fea5763492b836cee36240ee72fa6..50ed6ba2417673bd465667c4410dd5fd34662ef0 100644
+index 898ba329e13fea5763492b836cee36240ee72fa6..a7086f6ba34a00b2cd4daba7504fffee4aba63e5 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 @@ -29,6 +29,7 @@ import net.lenni0451.mcstructs_bedrock.text.components.TranslationBedrockCompone
@@ -271,9 +275,12 @@ index 898ba329e13fea5763492b836cee36240ee72fa6..50ed6ba2417673bd465667c4410dd5fd
                              new GameProfile.Property("xuid", xuid),
                              new GameProfile.Property("playfab_id", playFabId),
                              new GameProfile.Property("platform_online_id", platformOnlineId),
-@@ -102,7 +108,7 @@ public final class HudPackets {
+@@ -100,9 +106,9 @@ public final class HudPackets {
  
-                         final Pair<Long, String> entry = playerListStorage.addPlayer(uuid, entityUniqueId, name);
+                         Via.getManager().getProviders().get(SkinProvider.class).setSkin(wrapper.user(), uuid, skin);
+ 
+-                        final Pair<Long, String> entry = playerListStorage.addPlayer(uuid, entityUniqueId, name);
++                        final Pair<Long, String> entry = playerListStorage.addPlayerForRefresh(uuid, entityUniqueId, name);
                          if (entry != null) {
 -                            uuidsToRemoveSafe.add(uuid);
 +                            uuidsToRemove.add(uuid);
@@ -307,7 +314,7 @@ index 898ba329e13fea5763492b836cee36240ee72fa6..50ed6ba2417673bd465667c4410dd5fd
                              removeNames.add(entry.value());
                              final Pair<ScoreboardObjective, ScoreboardEntry> scoreboardEntry = scoreboardTracker.getEntryForPlayer(entry.key());
                              if (scoreboardEntry != null) {
-@@ -136,26 +130,40 @@ public final class HudPackets {
+@@ -136,26 +130,42 @@ public final class HudPackets {
                              }
                          }
                      }
@@ -327,6 +334,8 @@ index 898ba329e13fea5763492b836cee36240ee72fa6..50ed6ba2417673bd465667c4410dd5fd
              }
  
              if (!profiles.isEmpty()) {
++                // An earlier entry can refresh the old actor before the replacement is listed.
++                profiles.keySet().forEach(playerListStorage::clearMismatchedGameType);
 +                final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
 +                final GameType levelGameType = wrapper.user().get(GameSessionStorage.class).getLevelGameType();
                  final PacketWrapper infoAddPacket = PacketWrapper.create(ClientboundPackets26_4.PLAYER_INFO_UPDATE, wrapper.user());
@@ -372,7 +381,7 @@ index c5ca4f5d4f3d8ccac9a0af8ff44b86e90807bcbe..987b2a1389f9d55776eb5245976942b9
              final PacketWrapper playerInfoUpdate = PacketWrapper.create(ClientboundPackets26_4.PLAYER_INFO_UPDATE, wrapper.user());
              playerInfoUpdate.write(Types.PROFILE_ACTIONS_ENUM1_21_4, BitSets.create(8, PlayerInfoUpdateAction.ADD_PLAYER, PlayerInfoUpdateAction.UPDATE_GAME_MODE)); // actions
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerListStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerListStorage.java
-index 7faac327746b98a56c448d7d6a9871f9a6a97c0d..154b5f8028d8993b68c94430d22bb2b1123899e1 100644
+index 7faac327746b98a56c448d7d6a9871f9a6a97c0d..45716186d1e6adee5cbac3b28fc6eb646d5c3944 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerListStorage.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerListStorage.java
 @@ -19,6 +19,10 @@ package net.raphimc.viabedrock.protocol.storage;
@@ -386,20 +395,28 @@ index 7faac327746b98a56c448d7d6a9871f9a6a97c0d..154b5f8028d8993b68c94430d22bb2b1
  
  import java.util.HashMap;
  import java.util.Map;
-@@ -28,12 +32,62 @@ public class PlayerListStorage implements StorableObject {
+@@ -28,12 +32,71 @@ public class PlayerListStorage implements StorableObject {
  
      private final Map<UUID, Pair<Long, String>> playerList = new HashMap<>();
  
 +    private final Map<UUID, PlayerGameType> gameTypes = new HashMap<>();
 +
      public Pair<Long, String> addPlayer(final UUID uuid, final long entityUniqueId, final String name) {
--        return this.playerList.put(uuid, new Pair<>(entityUniqueId, name));
-+        final Pair<Long, String> previous = this.playerList.put(uuid, new Pair<>(entityUniqueId, name));
++        final Pair<Long, String> previous = this.addPlayerForRefresh(uuid, entityUniqueId, name);
++        this.clearMismatchedGameType(uuid);
++        return previous;
++    }
++
++    public Pair<Long, String> addPlayerForRefresh(final UUID uuid, final long entityUniqueId, final String name) {
+         return this.playerList.put(uuid, new Pair<>(entityUniqueId, name));
+     }
+ 
++    public void clearMismatchedGameType(final UUID uuid) {
++        final Pair<Long, String> player = this.playerList.get(uuid);
 +        final PlayerGameType gameType = this.gameTypes.get(uuid);
-+        if (gameType != null && gameType.entityUniqueId != entityUniqueId) {
++        if (player != null && gameType != null && gameType.entityUniqueId != player.key()) {
 +            this.gameTypes.remove(uuid);
 +        }
-+        return previous;
 +    }
 +
 +    public Pair<Long, String> removePlayerForRefresh(final UUID uuid, final EntityTracker tracker) {
@@ -416,8 +433,8 @@ index 7faac327746b98a56c448d7d6a9871f9a6a97c0d..154b5f8028d8993b68c94430d22bb2b1
 +        if (gameType != null && gameType.entityUniqueId == removedActorId && !this.playerList.containsKey(uuid)) {
 +            this.gameTypes.remove(uuid);
 +        }
-     }
- 
++    }
++
      public Pair<Long, String> removePlayer(final UUID uuid) {
 -        return this.playerList.remove(uuid);
 +        final Pair<Long, String> previous = this.playerList.remove(uuid);
@@ -451,7 +468,7 @@ index 7faac327746b98a56c448d7d6a9871f9a6a97c0d..154b5f8028d8993b68c94430d22bb2b1
      }
  
      public boolean containsPlayer(final UUID uuid) {
-@@ -54,4 +108,7 @@ public class PlayerListStorage implements StorableObject {
+@@ -54,4 +117,7 @@ public class PlayerListStorage implements StorableObject {
          return null;
      }
  
@@ -509,10 +526,10 @@ index 0000000000000000000000000000000000000000..a26eb005d087f458eb3433d00c84ec9c
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a0ead3ff6039caa8e2f00af6e7862420fc56251b
+index 0000000000000000000000000000000000000000..79d685e21ea71ea4b6c66133e841cb414169832c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,492 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -736,6 +753,30 @@ index 0000000000000000000000000000000000000000..a0ead3ff6039caa8e2f00af6e7862420
 +    @Test
 +    void replacementKeepsItsSpawnModeAcrossSeparateListPackets() throws Exception {
 +        checkProfileRefresh(19, true);
++    }
++
++    @Test
++    void refreshingTheOldActorBeforeRemovalKeepsTheReplacementMode() throws Exception {
++        final Fixture fixture = new Fixture();
++        final UUID remote = UUID.randomUUID();
++        fixture.players.addPlayer(remote, 20, "old");
++        final var tracker = fixture.user.get(EntityTracker.class);
++        tracker.addEntity(new PlayerEntity(fixture.user, 201, tracker.getNextJavaEntityId(), remote,
++                new PlayerAbilities(21, (byte) 0, (byte) 0)), false);
++        fixture.players.setGameType(remote, 21, GameType.Spectator);
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.UNSIGNED_VAR_INT.write(input, 3);
++            writeProfile(input, remote, 20, "old");
++            writeRemoval(input, remote);
++            writeProfile(input, remote, 21, "replacement");
++            fixture.translate(ClientboundBedrockPackets.PLAYER_LIST, input);
++        } finally {
++            input.release();
++        }
++        assertEquals(Map.of(remote, GameMode.SPECTATOR), fixture.addedProfileModes());
++        assertFalse(fixture.updatePlayer(21, GameType.Survival).isCancelled());
++        assertEquals(GameMode.SURVIVAL, fixture.players.getJavaGameMode(remote, GameType.Spectator));
 +    }
 +
 +    private static void checkProfileRefresh(final long previousActor, final boolean separatePackets) throws Exception {
