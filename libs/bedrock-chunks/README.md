@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-chunks:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-chunks:0.2.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class ChunksExample {
 ```
 
 ## Host responsibilities
+
+Use `BlockPredictions` to track chained placements. Report authoritative updates before polling acknowledgements with a monotonic clock.
 
 Pass chunk coordinates and the current packet origin to `SubChunkRequests`. Supply the offset limits and packet budget, transmit each batch and complete its entries on reply. Forget queued and pending entries when a chunk unloads.
 

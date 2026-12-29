@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-replay:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-replay:0.3.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class InspectReplay {
 ```
 
 ## Host responsibilities
+
+Save a matching world snapshot with `ReplayCheckpoints` and restore it on seek. Advance from that checkpoint to the requested time.
 
 Build a `PacketIndex` from an ordered journal. Use `packets` to select a direction and ID or `between` for a time interval in nanoseconds. The end time is exclusive.
 

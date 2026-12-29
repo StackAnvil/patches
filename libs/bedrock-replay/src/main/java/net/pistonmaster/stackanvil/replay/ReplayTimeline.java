@@ -25,6 +25,39 @@ public class ReplayTimeline {
     private int cursor;
     private long delayed, waitingSince = -1, eligibleSince = -1, frozenTime;
 
+    /** An in-memory playback point. It belongs to this timeline and can be restored repeatedly. */
+    public final class Checkpoint {
+        private final ReplayTimeline owner = ReplayTimeline.this;
+        private final int index = cursor;
+        private final Set<Position> requests = Set.copyOf(requested);
+        private final long elapsed;
+        private final long waiting;
+        private final long eligible;
+        private final long frozen = frozenTime;
+
+        private Checkpoint(long now) {
+            elapsed = now - started - delayed;
+            waiting = waitingSince < 0 ? -1 : now - waitingSince;
+            eligible = eligibleSince < 0 ? -1 : now - eligibleSince;
+        }
+    }
+
+    public Checkpoint checkpoint(long now) {
+        return new Checkpoint(now);
+    }
+
+    /** Restore the cursor and outstanding requests without counting the time spent away. */
+    public void restore(Checkpoint point, long now) {
+        if (point.owner != this) throw new IllegalArgumentException("Checkpoint belongs to another replay");
+        cursor = point.index;
+        requested.clear();
+        requested.addAll(point.requests);
+        delayed = now - started - point.elapsed;
+        waitingSince = point.waiting < 0 ? -1 : now - point.waiting;
+        eligibleSince = point.eligible < 0 ? -1 : now - point.eligible;
+        frozenTime = point.frozen;
+    }
+
     /** Positions in one reply. Only non-air positions need a matching client request. */
     public record Batch(Set<Position> positions, Set<Position> nonAir) {
         public Batch {

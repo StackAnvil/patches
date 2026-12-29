@@ -17,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-particles:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-particles:0.4.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class ParticleTick {
 ```
 
 ## Host responsibilities
+
+Supply terrain boxes to `ParticleContacts.resolve` and apply the resulting position and velocity before drawing the particle.
 
 Validate component names with `EmitterRates.validate` and supply expression evaluation to each emitter. Use `BillboardFrame` for UV coordinates and velocity facing.
 

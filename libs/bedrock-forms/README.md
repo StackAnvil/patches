@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-forms:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-forms:0.4.0")
 }
 ```
 
@@ -37,6 +37,8 @@ class FormExample {
 ```
 
 ## Host responsibilities
+
+Pass pack files to `DataDrivenScreen` in increasing priority order. Supply the current data store and translation callbacks when resolving a screen.
 
 Pass the form and current values to `FormScene` for initial bindings and normalized input descriptions. Use button ordinals when sending responses.
 

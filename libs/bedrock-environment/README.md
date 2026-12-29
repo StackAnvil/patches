@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-environment:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-environment:0.3.0")
 }
 ```
 
@@ -35,6 +35,8 @@ class FogExample {
 ```
 
 ## Host responsibilities
+
+Feed legacy time and clock packets to `WorldClocks` and pass game ticks when sampling a dimension.
 
 Update the rain weight with `Weather.weatherWeight` and pass it to `weatherBlend`. Use `applySunrise` for the directional sky tint and `cloudFog` to check cloud visibility.
 

@@ -17,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-movement:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-movement:0.4.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class MovementExample {
 ```
 
 ## Host responsibilities
+
+Feed `MovementSources` position updates in order and call `beforePhysics` once per simulation step.
 
 Use `PhysicalReplayHistory` for bounded rollback and `EffectTimeline` to replay timed effects. Supply independent snapshots and restore the simulation before replaying inputs.
 

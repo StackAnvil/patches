@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-hud:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-hud:0.3.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class HudExample {
 ```
 
 ## Host responsibilities
+
+Apply waypoint updates in order with `Waypoints`. Publish intermediate snapshots when an ID is removed and reused.
 
 Use `Sidebar` to track the active objective and `ChatHistory.preview` to lay out a notification. Append it only after the scene resolves.
 
