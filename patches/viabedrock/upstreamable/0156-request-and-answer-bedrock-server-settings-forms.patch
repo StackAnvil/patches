@@ -78,6 +78,10 @@ notice with gui.ok and keep the request ID active until dismissal.
 The close path at 0x1465c1270 cancels unloaded forms. Avoid copying
 untrusted form contents or parser exception text into client logs.
 
+Java 26.4.1 custom clicks carry an optional NBT tag. Reject non-compound
+values before dispatch so malformed input cannot throw or dismiss an
+active form. Keep absent payloads valid for actions without input.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/ServerSettingsFormMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/ServerSettingsFormMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..871227b095fa0f58cf1573263c6b8a97b5b4ab5d
@@ -478,7 +482,7 @@ index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..a9749ffe9cba2d875eca9515459cfa89
       * Native clients write a whole-number slider value without a fraction, such as {@code 6}. The forms library
       * serializes the Java float as {@code 6.0}, which servers that compare or parse the raw value can reject.
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 4e9133c9e923734bab1d0a81fe05238417580b7f..293b7585ad487a8187264ed1c0c7bea463016f38 100644
+index 4e9133c9e923734bab1d0a81fe05238417580b7f..c686a8cde0a021ed87be7c1a381199251e29c581 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -39,10 +39,8 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
@@ -511,7 +515,20 @@ index 4e9133c9e923734bab1d0a81fe05238417580b7f..293b7585ad487a8187264ed1c0c7bea4
          });
          protocol.registerClientbound(ClientboundBedrockPackets.PLAYER_HOTBAR, ClientboundPackets26_4.SET_HELD_SLOT, wrapper -> {
              final InventoryContainer inventoryContainer = wrapper.user().get(InventoryTracker.class).getInventoryContainer();
-@@ -362,6 +365,9 @@ public final class InventoryPackets {
+@@ -355,13 +358,21 @@ public final class InventoryPackets {
+         });
+         protocol.registerServerbound(ServerboundPackets26_3.CUSTOM_CLICK_ACTION, ServerboundBedrockPackets.MODAL_FORM_RESPONSE, wrapper -> {
+             final String id = wrapper.read(Types.STRING); // id
+-            final CompoundTag payload = (CompoundTag) wrapper.read(Types.CUSTOM_CLICK_ACTION_TAG); // payload
++            final Tag data = wrapper.read(Types.CUSTOM_CLICK_ACTION_TAG);
++            if (data != null && !(data instanceof CompoundTag)) {
++                wrapper.cancel();
++                return;
++            }
++            final CompoundTag payload = (CompoundTag) data;
+             if (NpcDialoguePackets.handleResponse(wrapper, id, payload)) {
+                 return;
+             }
              if (DataDrivenUiPackets.handleResponse(wrapper, id, payload)) {
                  return;
              }
@@ -521,7 +538,7 @@ index 4e9133c9e923734bab1d0a81fe05238417580b7f..293b7585ad487a8187264ed1c0c7bea4
              final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
              if (inventoryTracker.getCurrentForm() == null) {
                  wrapper.cancel();
-@@ -375,7 +381,7 @@ public final class InventoryPackets {
+@@ -375,7 +386,7 @@ public final class InventoryPackets {
                  return;
              }
  
@@ -530,7 +547,7 @@ index 4e9133c9e923734bab1d0a81fe05238417580b7f..293b7585ad487a8187264ed1c0c7bea4
                  inventoryTracker.setCurrentFormTextLimits(List.of());
                  wrapper.cancel();
                  final Dialog dialog = FormPackets.createFormDialog(wrapper.user(), formId, form, null);
-@@ -387,59 +393,16 @@ public final class InventoryPackets {
+@@ -387,59 +398,16 @@ public final class InventoryPackets {
              }
              final List<Integer> textLimits = inventoryTracker.getCurrentFormTextLimits();
              inventoryTracker.setCurrentForm(null);
@@ -561,7 +578,7 @@ index 4e9133c9e923734bab1d0a81fe05238417580b7f..293b7585ad487a8187264ed1c0c7bea4
 +            if (response == null) {
                  wrapper.write(Types.BYTE, (byte) ModalFormCancelReason.UserClosed.getValue()); // cancel reason
 -                return;
-             }
+-            }
 -
 -            if (form instanceof ModalForm modalForm) {
 -                modalForm.setClickedButton(payload.getInt("button_id"));
@@ -588,7 +605,7 @@ index 4e9133c9e923734bab1d0a81fe05238417580b7f..293b7585ad487a8187264ed1c0c7bea4
 -                }
 -            } else {
 -                throw new IllegalArgumentException("Unhandled form type: " + form.getClass().getSimpleName());
--            }
+             }
 -
 -            wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, formId); // id
 -            wrapper.write(Types.BOOLEAN, true); // has response
@@ -668,10 +685,10 @@ index 0000000000000000000000000000000000000000..f6847cc25bb1fc67052a28ba4d78fa50
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..336c9b48f1ca2fc264490da92538a19e80bb99d5
+index 0000000000000000000000000000000000000000..6c415df113aa8e101855fbb16bf081145c1d69e2
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,277 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -692,6 +709,7 @@ index 0000000000000000000000000000000000000000..336c9b48f1ca2fc264490da92538a19e
 +package net.raphimc.viabedrock.protocol.packet;
 +
 +import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.StringTag;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.protocol.Protocol;
 +import com.viaversion.viaversion.api.protocol.packet.PacketType;
@@ -865,6 +883,34 @@ index 0000000000000000000000000000000000000000..336c9b48f1ca2fc264490da92538a19e
 +            } finally {
 +                input.release();
 +            }
++        }
++    }
++
++    @Test
++    void nonCompoundClickKeepsTheActiveFormOpen() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        InventoryPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerServerbound(eq(ServerboundPackets26_3.CUSTOM_CLICK_ACTION),
++                eq(ServerboundBedrockPackets.MODAL_FORM_RESPONSE), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var inventory = new InventoryTracker(user);
++        when(user.get(InventoryTracker.class)).thenReturn(inventory);
++
++        final String action = """
++                {"type":"form","title":"Color","content":"","buttons":[{"text":"Red"}]}
++                """;
++        inventory.setCurrentForm(IntObjectPair.of(8, FormSerializer.deserialize(action)));
++        final var buffer = Unpooled.buffer();
++        try {
++            Types.STRING.write(buffer, "viabedrock:form/8");
++            Types.CUSTOM_CLICK_ACTION_TAG.write(buffer, new StringTag("broken"));
++            final var packet = new PacketWrapperImpl(0, buffer, user);
++            handler.getValue().handle(packet);
++            assertTrue(packet.isCancelled());
++            assertEquals(8, inventory.getCurrentForm().leftInt());
++        } finally {
++            buffer.release();
 +        }
 +    }
 +
