@@ -16,6 +16,14 @@ translated type before forwarding a pickup so a stale ID that now
 names a nonliving actor cannot fail that cast. Keep mob collectors
 and reject incomplete ID pairs or trailing data before dispatch.
 
+Decode the entire protocol 2259 AddItemActor payload before allocating
+a Java ID or replacing an existing drop. Reject truncated descriptors,
+metadata and missing or trailing bytes at the fishing flag. Bedrock
+1.26.70.3 sets this flag on all four recorded catches and clears it on
+ordinary drops. The take handler at 0x1479d9fa0 selects acquisition
+method 11, which 0x14cea4660 admits alongside method 1. Both use the
+same item spawn and pickup framing.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..22c6b45297a92fb7934c6ffc26a7b36d70ea4ab7
@@ -80,7 +88,7 @@ index 0000000000000000000000000000000000000000..22c6b45297a92fb7934c6ffc26a7b36d
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index b2a97125bd15ce82e3fd40201accb5de0f98eb4d..be34427aaecf94c86539243327a9bcb57f05525b 100644
+index b2a97125bd15ce82e3fd40201accb5de0f98eb4d..a51b63dab58924448c0cf454d509c97e4fc29926 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -50,6 +50,7 @@ import net.raphimc.viabedrock.api.model.RemotePlayerMovement;
@@ -91,9 +99,44 @@ index b2a97125bd15ce82e3fd40201accb5de0f98eb4d..be34427aaecf94c86539243327a9bcb5
  import net.raphimc.viabedrock.api.model.entity.Entity;
  import net.raphimc.viabedrock.api.model.entity.LivingEntity;
  import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
-@@ -306,7 +307,9 @@ public final class EntityPackets {
-             final EntityData[] entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY); // entity data
-             wrapper.read(Types.BOOLEAN); // from fishing
+@@ -294,19 +295,36 @@ public final class EntityPackets {
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+             final ItemRewriter itemRewriter = wrapper.user().get(ItemRewriter.class);
+ 
+-            final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // entity unique id
+-            final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+-            if (entityTracker.conflictsWithClientPlayer(entityUniqueId, entityRuntimeId)) {
++            final long entityUniqueId;
++            final long entityRuntimeId;
++            final BedrockItem item;
++            final Position3f position;
++            final Position3f motion;
++            final EntityData[] entityData;
++            try {
++                entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG);
++                entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                if (entityTracker.conflictsWithClientPlayer(entityUniqueId, entityRuntimeId)) {
++                    wrapper.cancel();
++                    return;
++                }
++                item = wrapper.read(itemRewriter.newItemType());
++                position = wrapper.read(BedrockTypes.POSITION_3F);
++                motion = wrapper.read(BedrockTypes.POSITION_3F);
++                entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY);
++                wrapper.read(Types.BOOLEAN); // from fishing
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
+                 wrapper.cancel();
+                 return;
+             }
+-            final BedrockItem item = wrapper.read(itemRewriter.newItemType()); // item
+-            final Position3f position = wrapper.read(BedrockTypes.POSITION_3F); // position
+-            final Position3f motion = wrapper.read(BedrockTypes.POSITION_3F); // motion
+-            final EntityData[] entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY); // entity data
+-            wrapper.read(Types.BOOLEAN); // from fishing
  
 -            final Entity entity = entityTracker.addEntity(entityUniqueId, entityRuntimeId, "minecraft:item", EntityTypes26_4.ITEM);
 +            final var stack = itemRewriter.javaItem(item);
@@ -102,7 +145,7 @@ index b2a97125bd15ce82e3fd40201accb5de0f98eb4d..be34427aaecf94c86539243327a9bcb5
              entity.setPosition(position);
  
              wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
-@@ -326,7 +329,7 @@ public final class EntityPackets {
+@@ -326,7 +344,7 @@ public final class EntityPackets {
  
              final List<EntityData> javaEntityData = new ArrayList<>();
              entity.updateEntityData(entityData, javaEntityData);
@@ -111,7 +154,7 @@ index b2a97125bd15ce82e3fd40201accb5de0f98eb4d..be34427aaecf94c86539243327a9bcb5
              final PacketWrapper setEntityData = PacketWrapper.create(ClientboundPackets26_4.SET_ENTITY_DATA, wrapper.user());
              setEntityData.write(Types.VAR_INT, entity.javaId()); // entity id
              setEntityData.write(VersionedTypes.V26_4.entityDataList, javaEntityData); // entity data
-@@ -842,6 +845,17 @@ public final class EntityPackets {
+@@ -842,6 +860,17 @@ public final class EntityPackets {
                          livingEntity.sendAttribute("minecraft:health");
                      }
                  }
@@ -129,7 +172,7 @@ index b2a97125bd15ce82e3fd40201accb5de0f98eb4d..be34427aaecf94c86539243327a9bcb5
                  case LEASH_DESTROYED -> {
                      wrapper.cancel();
                      dropLeash(wrapper.user(), entity);
-@@ -1102,18 +1116,38 @@ public final class EntityPackets {
+@@ -1102,18 +1131,38 @@ public final class EntityPackets {
          });
          protocol.registerClientbound(ClientboundBedrockPackets.TAKE_ITEM_ENTITY, ClientboundPackets26_4.TAKE_ITEM_ENTITY, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
@@ -217,6 +260,93 @@ index 0000000000000000000000000000000000000000..9a9b3b9711064ca5014ab8e123c30edc
 +        assertEquals(1, spawn.amount());
 +        assertEquals(3, first.amount());
 +        assertTrue(drop.updateStackSize(0).isEmpty());
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/AddItemEntityTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/AddItemEntityTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..267d7c28a6e96b7abd18c794630706caff9dc97e
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/AddItemEntityTest.java
+@@ -0,0 +1,81 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.*;
++
++final class AddItemEntityTest {
++
++    @Test
++    void malformedSpawnsCannotReplaceAnExistingDrop() throws Exception {
++        final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
++        final var tracker = mock(EntityTracker.class);
++        final var items = mock(ItemRewriter.class);
++        doReturn(tracker).when(user).get(EntityTracker.class);
++        doReturn(items).when(user).get(ItemRewriter.class);
++        // Supply a decoded stack so this test isolates the spawn frame from item codec changes.
++        when(items.newItemType()).thenReturn(new Type<>(BedrockItem.class) {
++            @Override
++            public BedrockItem read(final ByteBuf buffer) {
++                return new BedrockItem(buffer.readShortLE(), (short) 0, (byte) 1);
++            }
++
++            @Override
++            public void write(final ByteBuf buffer, final BedrockItem value) {
++                buffer.writeShortLE(value.identifier());
++            }
++        });
++        final var protocol = new BedrockProtocol() {
++            void spawn(final byte... tail) throws Exception {
++                final var input = Unpooled.buffer();
++                try {
++                    input.writeByte(20).writeByte(11);
++                    input.writeShortLE(264);
++                    input.writeZero(24).writeByte(0).writeBytes(tail);
++                    final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.ADD_ITEM_ENTITY, input, user);
++                    final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                    mapping.applyType(packet);
++                    mapping.handler().handle(packet);
++                    assertTrue(packet.isCancelled());
++                } finally {
++                    input.release();
++                }
++            }
++        };
++        EntityPackets.register(protocol);
++        protocol.spawn((byte) 1, (byte) 0);
++        protocol.spawn();
++        verify(tracker, never()).getNextJavaEntityId();
++        verify(items, never()).javaItem(any(BedrockItem.class));
 +    }
 +
 +}
