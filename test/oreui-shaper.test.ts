@@ -1,12 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { restoreOreUi } from "../scripts/restore-oreui.ts";
 import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
 import {
   hostOreUiShaperPlatform,
+  installOreUiShaper,
+  restoreOreUi,
   oreUiShaperArguments,
   oreUiShaperPlatforms,
   oreUiShaperResource,
@@ -90,9 +92,7 @@ async function installation(
     platform,
     architecture,
     sourceSha256: source.sha256,
-    patchSha256: hash(
-      await readFile(join(sourceDirectory, "compatibility.patch")),
-    ),
+    patchSha256: source.patchSha256,
     library:
       platform === "windows"
         ? "stackanvil_oreui_harfbuzz.dll"
@@ -227,7 +227,7 @@ test("a local add-on embeds only the installed engines and needs the host's", as
   ).rejects.toThrow("missing for macos-arm64");
   await expect(
     oreUiShaperArguments("viafabricplus-bedrock", fixture.directory, undefined, local),
-  ).rejects.toThrow("bun run shaper build");
+  ).rejects.toThrow("bun run shaper install");
   const host = await installation("macos-arm64", fixture.directory);
   expect(
     await oreUiShaperArguments("viafabricplus-bedrock", fixture.directory, undefined, local),
@@ -254,4 +254,13 @@ test("the host platform selects the matching engine library", () => {
   expect(hostOreUiShaperPlatform("darwin", "x64")).toBe("macos-x64");
   expect(hostOreUiShaperPlatform("linux", "ia32")).toBeUndefined();
   expect(hostOreUiShaperPlatform("freebsd", "x64")).toBeUndefined();
+});
+
+test("a Maven checksum mismatch leaves no native installation", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "stackanvil-oreui-download-"));
+  temporary.push(parent);
+  const output = join(parent, "engines");
+  const download = Object.assign(async () => new Response("wrong release"), { preconnect: fetch.preconnect });
+  await expect(installOreUiShaper(output, undefined, download)).rejects.toThrow("JAR checksum mismatch");
+  expect(existsSync(output)).toBe(false);
 });
