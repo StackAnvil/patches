@@ -53,6 +53,11 @@ uses the 128-bit comparison at 0x14356dd90. When a profile returns with
 two new numeric IDs, retire the old player before spawning the new one.
 Clear the UUID binding on despawn and guard the local profile as well.
 
+Protocol 2259 RemoveActorPacketPayload contains one ActorUniqueID.
+Bedrock 1.26.70.3 resolves that ID at 0x143eef6a0. Validate the whole
+payload before looking up or retiring an actor so truncated packets
+and extra bytes cannot clear tracked references or pending rides.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeProjectileOwnerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeProjectileOwnerMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..4d912f4709534729b4f54330aa25fa19e5863569
@@ -316,7 +321,7 @@ index 79904b0b62bfff7452125182c55cc0cbf7d7e8c3..767cedf84a097fa837240baf40d1dae7
  
      public final void updateEntityData(final EntityData[] entityData) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index cd2fdc88e05243ce0ecf63897ff6bccf55eaf12d..2be493bc6d26142b989870aca9cf6d980cafeeda 100644
+index cd2fdc88e05243ce0ecf63897ff6bccf55eaf12d..43a33dadfcd2aa42cea115beca9a6b55a70ca11c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -153,6 +153,10 @@ public final class EntityPackets {
@@ -361,7 +366,26 @@ index cd2fdc88e05243ce0ecf63897ff6bccf55eaf12d..2be493bc6d26142b989870aca9cf6d98
  
              final List<EntityData> javaEntityData = new ArrayList<>();
              entity.updateEntityData(entityData, javaEntityData);
-@@ -437,6 +447,10 @@ public final class EntityPackets {
+@@ -428,7 +438,17 @@ public final class EntityPackets {
+         protocol.cancelClientbound(ClientboundBedrockPackets.MOTION_PREDICTION_HINTS);
+         protocol.registerClientbound(ClientboundBedrockPackets.REMOVE_ENTITY, ClientboundPackets26_4.REMOVE_ENTITIES, wrapper -> {
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+-            final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // entity unique id
++            final long entityUniqueId;
++            try {
++                entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                wrapper.cancel();
++                return;
++            }
+ 
+             final Entity entity = entityTracker.getEntityByUid(entityUniqueId);
+             if (entity == null) {
+@@ -437,6 +457,10 @@ public final class EntityPackets {
                  return;
              }
              final ClientPlayerEntity clientPlayer = entityTracker.getClientPlayer();
@@ -372,7 +396,7 @@ index cd2fdc88e05243ce0ecf63897ff6bccf55eaf12d..2be493bc6d26142b989870aca9cf6d98
              final boolean dismountingPlayer = clientPlayer != null && clientPlayer.mountEntityRuntimeId() == entity.runtimeId();
              entityTracker.removeEntity(entity);
  
-@@ -453,6 +467,10 @@ public final class EntityPackets {
+@@ -453,6 +477,10 @@ public final class EntityPackets {
  
              final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // entity unique id
              final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
@@ -383,7 +407,7 @@ index cd2fdc88e05243ce0ecf63897ff6bccf55eaf12d..2be493bc6d26142b989870aca9cf6d98
              final Position3f position = wrapper.read(BedrockTypes.POSITION_3F); // position
              final Direction direction = Direction.getFromHorizontalId(wrapper.read(BedrockTypes.VAR_INT), Direction.NORTH); // direction
              final String motive = wrapper.read(BedrockTypes.STRING); // motive
-@@ -493,6 +511,7 @@ public final class EntityPackets {
+@@ -493,6 +521,7 @@ public final class EntityPackets {
              wrapper.write(Types.VAR_INT, direction.verticalId()); // data
              wrapper.send(BedrockProtocol.class);
              wrapper.cancel();
@@ -1116,10 +1140,10 @@ index 0000000000000000000000000000000000000000..26ffebc69a90dbdd03985ef5030272d0
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4920b3c6760d638bb09ec30765092465a7786ee1
+index 0000000000000000000000000000000000000000..cefac7352f45c195aa0faa12ab2a05036db575db
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,695 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1239,7 +1263,7 @@ index 0000000000000000000000000000000000000000..4920b3c6760d638bb09ec30765092465
 +        final ProtocolInfo info = (ProtocolInfo) Proxy.newProxyInstance(ProtocolInfo.class.getClassLoader(), new Class<?>[]{ProtocolInfo.class},
 +                (proxy, method, args) -> switch (method.getName()) {
 +                    case "getServerState", "getClientState" -> State.PLAY;
-+                    case "protocolVersion" -> ProtocolVersion.v26_4;
++                    case "protocolVersion", "serverProtocolVersion" -> ProtocolVersion.v26_4;
 +                    default -> null;
 +                });
 +        final Map<Class<?>, Object> integrations = new HashMap<>();
@@ -1605,10 +1629,25 @@ index 0000000000000000000000000000000000000000..4920b3c6760d638bb09ec30765092465
 +        assertSame(replacement, this.tracker.getEntityByRid(original.runtimeId()));
 +    }
 +
++    @Test
++    void malformedRemovalLeavesTheTrackedActorAvailableByAllIds() throws Exception {
++        this.spawnActor(101, EntityTypes26_4.END_CRYSTAL, new EntityData[0]);
++        final Entity original = this.tracker.getEntityByUid(101);
++        this.assertIgnoredRemoval(Unpooled.buffer().writeByte(0xCA));
++        this.assertIgnoredRemoval(Unpooled.buffer().writeByte(0xCA).writeByte(1).writeByte(0));
++        assertSame(original, this.tracker.getEntityByUid(101));
++        assertSame(original, this.tracker.getEntityByRid(original.runtimeId()));
++        assertSame(original, this.tracker.getEntityByJid(original.javaId()));
++    }
++
 +    private void assertIgnoredRemoval(final long uniqueId) {
 +        final var input = Unpooled.buffer();
++        BedrockTypes.VAR_LONG.write(input, uniqueId);
++        this.assertIgnoredRemoval(input);
++    }
++
++    private void assertIgnoredRemoval(final ByteBuf input) {
 +        try {
-+            BedrockTypes.VAR_LONG.write(input, uniqueId);
 +            final PacketWrapper removal = PacketWrapper.create(ClientboundBedrockPackets.REMOVE_ENTITY, input, this.user);
 +            assertThrows(CancelException.class, () -> new TestProtocol().transform(Direction.CLIENTBOUND, State.PLAY, removal));
 +        } finally {
