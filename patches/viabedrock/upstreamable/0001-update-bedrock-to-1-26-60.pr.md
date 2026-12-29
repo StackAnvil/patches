@@ -11,13 +11,3 @@ Sources and asset hashes remain in `Data Asset Sources.md`.
 Dimension bounds also use the earlier native Hive fixture.
 The native BDS 1.26.60.6 inventory fixture establishes the 57-entry capacity.
 Experimental fallbacks do not establish complete native parity.
-
-The server presence configuration and its `richPresenceId` override are both optional.
-The decoder checks both flags before reading the string.
-A regression test checks that managed chat and all four telemetry fields stay aligned
-when the configuration is absent, empty, or contains an override.
-
-The first patch applies independently to the pinned upstream base without StackAnvil setup or deferred inventory patches.
-Its standalone build, Checkstyle tasks, and the packet-boundary and compatibility tests pass.
-
-The complete four-project build and modpack bundle also pass against the rebased pins.
