@@ -91,6 +91,10 @@ Windows 1.26.70.3 binds MapCloningRecipe to separate crafting and cartography re
 
 BDS 1.26.71.1 accepted crafting recipe 2863 in both input orders. A stack of three blanks produced two maps and left two blanks. A named original retained its map UUID, name and lore. Use the ID from the active registration and keep cartography separate.
 
+Windows 1.26.70.3 binds MapUpgradingRecipe to the crafting grid and cartography stations at 0x1479de911. Match one compass slot and one map slot. Check the filled map display flag as in 0x1444e1610 and both the empty map data value and flag as in 0x149541590. Construct an empty locator map with data 2 or enable player display on a copy of the filled map (0x1438f67d0 and 0x149541190). The original tag stays unchanged.
+
+Windows 1.26.70.3 registers MapExtendingRecipe for the crafting grid and cartography at 0x1479de623. The grid path at 0x1438f50f0 requires the map in the center and eight paper slots. Reject missing, locked and maximum-scale maps and map variants above 2. Resolve the enlarged ID from the family sent by the server, preserving the original stack. The assembler at 0x1438f53b0 returns one map.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d8a6ed8e3e047680756f1058ffd77fbc625483a1
@@ -1660,10 +1664,10 @@ index 856ccce6c3b26b6f73ad7c725add835c471cda38..4c066a9e754dec545f44d90cd22bbdce
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingGridRecipes.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingGridRecipes.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..feb0ab63f04ff9f830cd70160d259ede70581175
+index 0000000000000000000000000000000000000000..d17272c95604598da3eb0a05ed1dae607d60f396
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingGridRecipes.java
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,194 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1683,12 +1687,15 @@ index 0000000000000000000000000000000000000000..feb0ab63f04ff9f830cd70160d259ede
 + */
 +package net.raphimc.viabedrock.api.model.container.block;
 +
++import com.viaversion.nbt.tag.ByteTag;
 +import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.NumberTag;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Enchant_Type;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +import net.raphimc.viabedrock.protocol.storage.CraftingDataStorage;
 +import net.raphimc.viabedrock.protocol.storage.CraftingDataTracker.RecipeMatch;
++import net.raphimc.viabedrock.protocol.storage.MapTracker;
 +
 +import java.util.List;
 +
@@ -1698,13 +1705,15 @@ index 0000000000000000000000000000000000000000..feb0ab63f04ff9f830cd70160d259ede
 +    private CraftingGridRecipes() {
 +    }
 +
-+    public static RecipeMatch match(final CraftingDataStorage data, final BedrockItem[] inputs, final ItemRewriter items) {
++    public static RecipeMatch match(final CraftingDataStorage data, final BedrockItem[] inputs, final ItemRewriter items, final MapTracker maps) {
 +        if (!"crafting_table".equals(data.recipe().getRecipeTag())) {
 +            return null;
 +        }
 +        return switch (data.recipe().getUniqueId()) {
 +            case "RepairItemRecipe" -> repair(data, inputs, items);
 +            case "MapCloningRecipe" -> cloneMap(data, inputs, items);
++            case "MapExtendingRecipe" -> extendMap(data, inputs, items, maps);
++            case "MapUpgradingRecipe" -> upgradeMap(data, inputs, items);
 +            default -> null;
 +        };
 +    }
@@ -1733,6 +1742,81 @@ index 0000000000000000000000000000000000000000..feb0ab63f04ff9f830cd70160d259ede
 +        }
 +        final var result = new BedrockItem(filled.identifier(), filled.data(), (byte) (blanks + 1),
 +                filled.tag() == null ? null : filled.tag().copy());
++        return new RecipeMatch(data, amounts, List.of(result));
++    }
++
++    static boolean canExtend(final BedrockItem item, final MapTracker.MapData map) {
++        return item.data() <= 2 && map != null && !map.locked() && map.scale() != null && map.scale() < 4;
++    }
++
++    static BedrockItem enlargedMap(final BedrockItem input, final List<Long> family) {
++        final var tag = input.tag().copy();
++        tag.putByte("map_is_init", (byte) 1);
++        final int index = family.indexOf(tag.getLong("map_uuid"));
++        if (index >= 0 && index + 1 < family.size()) {
++            tag.putLong("map_uuid", family.get(index + 1));
++        }
++        return new BedrockItem(input.identifier(), input.data(), (byte) 1, tag);
++    }
++
++    private static RecipeMatch extendMap(final CraftingDataStorage data, final BedrockItem[] inputs,
++                                         final ItemRewriter items, final MapTracker maps) {
++        if (inputs.length != 9 || maps == null) {
++            return null;
++        }
++        final var map = inputs[4];
++        if (map.isEmpty() || !"minecraft:filled_map".equals(items.itemIdentifier(map))
++                || map.tag() == null || !(map.tag().get("map_uuid") instanceof NumberTag id)
++                || !canExtend(map, maps.mapData(id.asLong()))) {
++            return null;
++        }
++        final int[] amounts = new int[inputs.length];
++        for (int i = 0; i < inputs.length; i++) {
++            if (i != 4 && (inputs[i].isEmpty() || !"minecraft:paper".equals(items.itemIdentifier(inputs[i])))) {
++                return null;
++            }
++            amounts[i] = 1;
++        }
++        return new RecipeMatch(data, amounts, List.of(enlargedMap(map, maps.creationMapIds(id.asLong()))));
++    }
++
++    static boolean hasLocator(final BedrockItem map, final boolean filled) {
++        return !filled && map.data() == 2 || map.tag() != null
++                && map.tag().get("map_display_players") instanceof ByteTag flag && flag.asByte() != 0;
++    }
++
++    private static RecipeMatch upgradeMap(final CraftingDataStorage data, final BedrockItem[] inputs, final ItemRewriter items) {
++        BedrockItem map = null;
++        boolean compass = false;
++        boolean filled = false;
++        final int[] amounts = new int[inputs.length];
++        for (int i = 0; i < inputs.length; i++) {
++            final BedrockItem item = inputs[i];
++            if (item.isEmpty()) {
++                continue;
++            }
++            final String name = items.itemIdentifier(item);
++            if ("minecraft:compass".equals(name) && !compass) {
++                compass = true;
++            } else if (map == null && ("minecraft:empty_map".equals(name) || "minecraft:filled_map".equals(name))) {
++                map = item;
++                filled = "minecraft:filled_map".equals(name);
++            } else {
++                return null;
++            }
++            amounts[i] = 1;
++        }
++        if (map == null || !compass || hasLocator(map, filled)) {
++            return null;
++        }
++        final BedrockItem result;
++        if (filled) {
++            final var tag = map.tag() == null ? new CompoundTag() : map.tag().copy();
++            tag.putByte("map_display_players", (byte) 1);
++            result = new BedrockItem(map.identifier(), map.data(), (byte) 1, tag);
++        } else {
++            result = new BedrockItem(map.identifier(), (short) 2, (byte) 1);
++        }
 +        return new RecipeMatch(data, amounts, List.of(result));
 +    }
 +
@@ -4292,7 +4376,7 @@ index 80abf34d64a92abacff3be336ca73a438cee5a45..621eec253ec812a219599ba736a381dc
      @Override
      public @NonNull String toString() {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
-index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..9af521c165366ccc879171a7b025d81991d89ee8 100644
+index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..5bcc9253d8b214b5b5c6a4d23b4445381cb7554d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
 @@ -17,6 +17,7 @@
@@ -4651,7 +4735,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..9af521c165366ccc879171a7b025d819
      }
  
      public void updateBrewingReagents(final List<BedrockItem> reagents, final boolean clear) {
-@@ -77,114 +381,270 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -77,114 +381,272 @@ public final class CraftingDataTracker extends StoredObject {
      }
  
      public CraftingDataStorage getRecipeData(final Container container, final String tag) {
@@ -4705,6 +4789,8 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..9af521c165366ccc879171a7b025d819
 +        for (int slot = 0; slot < inputs.length; slot++) {
 +            inputs[slot] = this.input(container, slot);
 +        }
++        final var items = this.user().get(ItemRewriter.class);
++        final var maps = this.user().get(MapTracker.class);
 +        RecipeMatch selected = null;
 +        for (final CraftingDataStorage data : this.recipes) {
 +            if (!contexts.contains(data.recipe().getRecipeTag())) {
@@ -4714,7 +4800,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..9af521c165366ccc879171a7b025d819
 +                continue;
 +            }
 +            if (data.type() == RecipeType.MULTI) {
-+                final RecipeMatch dynamic = CraftingGridRecipes.match(data, inputs, this.user().get(ItemRewriter.class));
++                final RecipeMatch dynamic = CraftingGridRecipes.match(data, inputs, items, maps);
 +                if (dynamic != null) {
 +                    selected = dynamic;
 +                }
@@ -4979,7 +5065,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..9af521c165366ccc879171a7b025d819
          final ItemRewriter rewriter = user.get(ItemRewriter.class);
          final List<StonecutterEntry> entries = new ArrayList<>();
          for (final CraftingDataStorage data : this.recipes) {
-@@ -195,19 +655,17 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -195,19 +657,17 @@ public final class CraftingDataTracker extends StoredObject {
                  continue;
              }
              final ItemDescriptor descriptor = recipe.getIngredients().get(0);
@@ -5005,7 +5091,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..9af521c165366ccc879171a7b025d819
          }
  
          final PacketWrapper packet =
-@@ -228,6 +686,221 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -228,6 +688,221 @@ public final class CraftingDataTracker extends StoredObject {
                      BedrockProtocol.MAPPINGS.getJavaSlotDisplayId("minecraft:item_stack"), entry.output());
          }
          packet.send(BedrockProtocol.class);
@@ -5227,7 +5313,7 @@ index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..9af521c165366ccc879171a7b025d819
      }
  
      /**
-@@ -290,6 +963,198 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -290,6 +965,198 @@ public final class CraftingDataTracker extends StoredObject {
  
      private record StonecutterEntry(int inputId, Item output) { }
  
@@ -14385,10 +14471,10 @@ index 0000000000000000000000000000000000000000..dd25eea5a545ef06f186eaf033ac2c14
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingTableOutputTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingTableOutputTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1322f586de2d25daa4b612701184ff1a16fd8f6b
+index 0000000000000000000000000000000000000000..ff83164cc9d49454878f4b1ebc4f2ee1b41e2808
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingTableOutputTest.java
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,253 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -14411,6 +14497,7 @@ index 0000000000000000000000000000000000000000..1322f586de2d25daa4b612701184ff1a
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.ListTag;
 +import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
 +import net.raphimc.viabedrock.api.model.container.block.CraftingTableContainer;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.recipe.MultiRecipe;
@@ -14435,8 +14522,7 @@ index 0000000000000000000000000000000000000000..1322f586de2d25daa4b612701184ff1a
 +
 +class CraftingTableOutputTest {
 +
-+    @Test
-+    void cloningCountsBlankSlotsAndCopiesOnlyOneFilledMap() {
++    private static MapTable mapTable(final MultiRecipe recipe, final int networkId) {
 +        final Map<Class<?>, Object> storage = new HashMap<>();
 +        final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
 +                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> method.getName().equals("get") ? storage.get(args[0]) : null);
@@ -14447,14 +14533,85 @@ index 0000000000000000000000000000000000000000..1322f586de2d25daa4b612701184ff1a
 +        when(items.itemIdentifier(any(BedrockItem.class))).thenAnswer(call -> switch (call.<BedrockItem>getArgument(0).identifier()) {
 +            case 41 -> "minecraft:filled_map";
 +            case 42 -> "minecraft:empty_map";
++            case 44 -> "minecraft:compass";
 +            default -> "minecraft:paper";
 +        });
 +        final var tracker = new CraftingDataTracker(user);
 +        storage.put(CraftingDataTracker.class, tracker);
 +        final var table = new CraftingTableContainer(user, (byte) 5, null, null);
 +        table.setItems(BedrockItem.emptyArray(table.size()));
++        tracker.updateCraftingDataList(List.of(new CraftingDataStorage(RecipeType.MULTI, networkId, recipe, true)), true);
++        final var maps = new MapTracker(user);
++        storage.put(MapTracker.class, maps);
++        return new MapTable(table, tracker, maps);
++    }
++
++    @Test
++    void eightPaperSlotsEnlargeTheCenterMapUsingTheServerFamily() {
++        final var recipe = new MultiRecipe(UUID.fromString("d392b075-4ba1-40ae-8789-af868d56f6ce"));
++        final var fixture = mapTable(recipe, 2865);
++        final var table = fixture.table();
++        final var tag = new CompoundTag();
++        tag.putLong("map_uuid", 317);
++        final var map = new BedrockItem(41, (short) 0, (byte) 1, tag);
++        table.setItem(36, map);
++        for (int slot = 32; slot < 40; slot++) {
++            if (slot != 36) {
++                table.setItem(slot, new BedrockItem(43));
++            }
++        }
++        final var origin = new BlockPosition(0, 0, 0);
++        final var family = List.of(317L, -21L, 22L, 4L, 55L);
++        fixture.maps().updateData(317, (byte) 0, false, origin, (byte) 0, family);
++        assertTrue(table.getItem(50).isEmpty());
++        table.setItem(40, new BedrockItem(43));
++        final var output = table.getItem(50);
++        assertEquals(41, output.identifier());
++        assertEquals(-21L, output.tag().getLong("map_uuid"));
++        assertEquals(1, output.tag().getByte("map_is_init"));
++        assertNull(tag.get("map_is_init"));
++        assertEquals(317, tag.getLong("map_uuid"));
++        assertEquals(2865, fixture.tracker().getRecipeMatch(table).data().networkId());
++        table.setItem(32, map);
++        table.setItem(36, new BedrockItem(43));
++        assertTrue(table.getItem(50).isEmpty());
++        table.setItem(32, new BedrockItem(43));
++        fixture.maps().updateData(317, (byte) 0, true, origin, (byte) 0, family);
++        table.setItem(36, map);
++        assertTrue(table.getItem(50).isEmpty());
++    }
++
++    @Test
++    void aCompassUpgradesOnlyMapsWithoutPlayerTracking() {
++        final var recipe = new MultiRecipe(UUID.fromString("aecd2294-4b94-434b-8667-4499bb2c9327"));
++        final var table = mapTable(recipe, 2868).table();
++        table.setItem(32, new BedrockItem(44));
++        table.setItem(34, new BedrockItem(42));
++        final var empty = table.getItem(50);
++        assertEquals(42, empty.identifier());
++        assertEquals(2, empty.data());
++        table.setItem(34, empty);
++        assertTrue(table.getItem(50).isEmpty());
++
++        final var tag = new CompoundTag();
++        tag.putLong("map_uuid", 317);
++        table.setItem(34, new BedrockItem(41, (short) 0, (byte) 2, tag));
++        final var filled = table.getItem(50);
++        assertEquals(1, filled.amount());
++        assertEquals(317, filled.tag().getLong("map_uuid"));
++        assertEquals(1, filled.tag().getByte("map_display_players"));
++        assertNull(tag.get("map_display_players"));
++        table.setItem(34, filled);
++        assertTrue(table.getItem(50).isEmpty());
++        table.setItem(34, new BedrockItem(42, (short) 0, (byte) 1, filled.tag()));
++        assertTrue(table.getItem(50).isEmpty());
++    }
++
++    @Test
++    void cloningCountsBlankSlotsAndCopiesOnlyOneFilledMap() {
 +        final var clone = new MultiRecipe(UUID.fromString("85939755-ba10-4d9d-a4cc-efb7a8e943c4"));
-+        tracker.updateCraftingDataList(List.of(new CraftingDataStorage(RecipeType.MULTI, 2863, clone, true)), true);
++        final var fixture = mapTable(clone, 2863);
++        final var table = fixture.table();
 +        final var tag = new CompoundTag();
 +        tag.putLong("map_uuid", 317);
 +        final var display = new CompoundTag();
@@ -14466,7 +14623,7 @@ index 0000000000000000000000000000000000000000..1322f586de2d25daa4b612701184ff1a
 +        table.setItem(39, filled);
 +        assertEquals(2, table.getItem(50).amount());
 +        table.setItem(40, new BedrockItem(42));
-+        final var match = tracker.getRecipeMatch(table);
++        final var match = fixture.tracker().getRecipeMatch(table);
 +        assertEquals(2863, match.data().networkId());
 +        assertArrayEquals(new int[]{1, 0, 0, 0, 0, 0, 0, 1, 1}, match.amounts());
 +        final var result = table.getItem(50);
@@ -14565,6 +14722,9 @@ index 0000000000000000000000000000000000000000..1322f586de2d25daa4b612701184ff1a
 +        assertEquals(planks, table.getItem(50));
 +        table.setItem(32, BedrockItem.empty());
 +        assertTrue(table.getItem(50).isEmpty());
++    }
++
++    private record MapTable(CraftingTableContainer table, CraftingDataTracker tracker, MapTracker maps) {
 +    }
 +
 +}
