@@ -60,7 +60,7 @@ The Bedrock 1.26.60.5 draw routine at `0x145745690` reads all four bounds from t
 
 The locator tests cover pack position, size, visibility, authored alpha and background slice changes, the built-in 12x5 `[5, 1, 5, 1]` metadata, uniform and invalid slice forms, spectator state, and the default fallback. The authored control alpha scales the background and marker colors.
 
-A local protocol 2259 fixture sent the same scripted waypoint groups to Bedrock 1.26.70.3 and the add-on. At GUI scale two, the default survival bar and centered markers matched across visibility changes, removal and immediate replacement. A group with a missing texture drew the same checkerboard on both clients. One angled marker differed by one pixel. These captures cover fixed waypoints, not a second live player or a full HUD replacement.
+A local protocol 2259 fixture sent the same scripted waypoint groups to Bedrock 1.26.70.3 and the add-on. At GUI scale two, the default survival bar and centered markers matched across visibility changes, removal and immediate replacement. A group with a missing texture drew the same checkerboard on both clients. At 1280×720, all 13 marker positions and the 3,624 interior bar pixels matched in each of seven frames. The fixture used fixed waypoints. A second live player and a full HUD replacement remain untested.
 
 ## Source-backed UI images
 
