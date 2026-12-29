@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 22:20:57 +0100
+Subject: [PATCH] feat(ui): render scrolling panorama images in Bedrock scenes
+
+Bedrock 1.26.70.3 updates an image component from the bound texture dimensions at 0x14a52b6a0. Keep the image centered until a horizontal offset or gesture arrives. Consume deltas once, carry momentum on release, and clamp both edges before publishing scroll availability.
+
+Local authored forms showed a 128-column crop of a 256-column image at origins 64 and 88 with offsets 0 and 24. A two-unit drag reached 34, or 24 after release. Preserve the normal image path for unbound or fitting images and reset the window with the scene.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
+index a1d01dd6f6b35b0fa7f236d30b345efb04caf385..455460906978b7842d6a2acd4292cf2ea7626ac3 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
+@@ -240,6 +240,11 @@ public final class NativeUiImages implements AutoCloseable {
+     }
+ 
+     public void draw(final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box, final int color, final NativeUiAnimations animations) {
++        this.draw(graphics, box, color, animations, null);
++    }
++
++    void draw(final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box, final int color,
++              final NativeUiAnimations animations, final NativeUiPanorama panorama) {
+         final NativeUiScene.Node node = box.node();
+         final Image image = this.image(node);
+         if (image == null) {
+@@ -249,12 +254,14 @@ public final class NativeUiImages implements AutoCloseable {
+                 color & 0xFF000000 | 0x303030);
+             return;
+         }
++        final var crop = panorama == null ? null : panorama.source(node, box.bounds(), image.width, image.height);
++        final var source = crop != null ? crop : animations.source(node, image.width, image.height);
+         // Edges round on the physical pixel grid: native draws a background whose left edge is 294.5 units at UI
+         // scale 2 from pixel 589, where whole-unit rounding started it a pixel later.
+         final int pixels = NativeUiViewport.current().scale();
+         boolean scaled = false;
+         try {
+-            for (final var region : NativeUiImageRegions.regions(node, box.bounds(), animations.source(node, image.width, image.height))) {
++            for (final var region : NativeUiImageRegions.regions(node, box.bounds(), source)) {
+                 final int x0 = pixelEdge(Math.min(region.x0(), region.x1()) * pixels), x1 = pixelEdge(Math.max(region.x0(), region.x1()) * pixels);
+                 final int y0 = pixelEdge(Math.min(region.y0(), region.y1()) * pixels), y1 = pixelEdge(Math.max(region.y0(), region.y1()) * pixels);
+                 // Native solid nine-slices can stretch a single texture point across a nonempty region.
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiPanorama.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiPanorama.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e42d1ada7993bd3dddb049ed41a2333e7b91bc0
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiPanorama.java
+@@ -0,0 +1,71 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen.ui;
++
++import com.google.gson.JsonObject;
++import net.pistonmaster.stackanvil.jsonui.NativeUiImageRegions;
++import net.pistonmaster.stackanvil.jsonui.NativeUiLayout;
++
++/** Horizontal source window owned by one panorama image component. */
++final class NativeUiPanorama {
++    static final String RENDERER = "panorama_renderer";
++    private float origin = Float.NaN;
++    private float velocity;
++
++    NativeUiImageRegions.Source source(final NativeUiScene.Node node, final NativeUiLayout.Rect bounds,
++                                       final int width, final int height) {
++        final var value = node.get("property_bag");
++        if (value == null || !value.isJsonObject() || bounds.width() < 1 || bounds.height() < 1) return null;
++        final JsonObject bag = value.getAsJsonObject();
++        if (!node.string("panorama_texture", "").equals(node.string("texture", ""))) return null;
++
++        final float crop = bounds.width() * (height / bounds.height());
++        final float end = width - crop;
++        if (Float.isNaN(this.origin)) this.origin = end * 0.5F;
++        final float offset = consume(bag, "#uv_offset_x");
++        final float delta = consume(bag, "#gesture_mouse_delta_x");
++        if (end <= 0) {
++            bag.addProperty("#can_scroll_left", false);
++            bag.addProperty("#can_scroll_right", false);
++            return null;
++        }
++
++        final float drag = -(bounds.height() / height) * delta;
++        if (offset != 0) this.velocity = 0;
++        else if (this.velocity * drag < 0) this.velocity = drag;
++        else this.velocity += drag;
++        final float motion = NativeUiScene.flag(bag, "#scroll_button_release", false) ? this.velocity : drag * 15;
++        this.origin = Math.clamp(this.origin + (offset + motion), 0, end);
++        this.velocity *= 0.95F;
++        bag.addProperty("#can_scroll_left", this.origin > 0);
++        bag.addProperty("#can_scroll_right", this.origin < end);
++        return new NativeUiImageRegions.Source(this.origin, 0, crop, height);
++    }
++
++    private static float consume(final JsonObject bag, final String name) {
++        final var input = bag.get(name);
++        if (input == null || !input.isJsonPrimitive() || !input.getAsJsonPrimitive().isNumber()) return 0;
++        final float number = input.getAsFloat();
++        if (number != 0) bag.addProperty(name, 0);
++        return Float.isFinite(number) ? number : 0;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
+index 74b9506184fdaa27fd0a61bd29ba7e00cbbba0a2..4da2e6a4346ae0aa12924df4e8e8a4534e173488 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
+@@ -87,11 +87,13 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+             || renderer.equals(JUMP_RENDERER) || renderer.equals(DASH_RENDERER)
+             || renderer.equals(HEART_RENDERER) || renderer.equals(MOUNT_HEART_RENDERER)
+             || renderer.equals(HUNGER_RENDERER) || renderer.equals(BUBBLES_RENDERER) || renderer.equals(BedrockMobEffects.RENDERER)
+-            || renderer.equals(CAMERA_RENDERER) || renderer.equals(ARMOR_RENDERER) || renderer.equals(GRADIENT_RENDERER);
++            || renderer.equals(CAMERA_RENDERER) || renderer.equals(ARMOR_RENDERER) || renderer.equals(GRADIENT_RENDERER)
++            || renderer.equals(NativeUiPanorama.RENDERER);
+     }
+ 
+     private final BedrockCameraItem camera = new BedrockCameraItem();
+     private final NativeUiActorPortraits portraits = new NativeUiActorPortraits();
++    private final Map<NativeUiScene.Node, NativeUiPanorama> panoramas = new IdentityHashMap<>();
+     private NativeUiSplash splash;
+     private final Font font;
+     private final NativeUiImages images;
+@@ -105,12 +107,13 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+         this.images = images;
+     }
+ 
+-    public void reset() { this.splash = null; this.texts.clear(); this.wrapped.clear(); this.hunger.clear(); this.hearts.clear(); this.camera.reset(); }
++    public void reset() { this.splash = null; this.panoramas.clear(); this.texts.clear(); this.wrapped.clear(); this.hunger.clear(); this.hearts.clear(); this.camera.reset(); }
+     public void retain(final List<NativeUiScene.Node> roots) {
+         final Set<NativeUiScene.Node> live = Collections.newSetFromMap(new IdentityHashMap<>());
+         for (final var root : roots) collect(root, live);
+         this.texts.keySet().retainAll(live);
+         this.wrapped.keySet().retainAll(live);
++        this.panoramas.keySet().retainAll(live);
+     }
+ 
+     private static void collect(final NativeUiScene.Node node, final Set<NativeUiScene.Node> live) {
+@@ -223,6 +226,12 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+         else if (node.type().equals("label")) this.label(graphics, draw.box(), draw.alpha());
+         else if (node.type().equals("custom")) {
+             switch (node.string("renderer", "")) {
++                case NativeUiPanorama.RENDERER -> {
++                    if (!node.string("texture", "").isEmpty()) {
++                        this.images.draw(graphics, draw.box(), imageColor(node, draw.alpha(), animations), animations,
++                            this.panoramas.computeIfAbsent(node, ignored -> new NativeUiPanorama()));
++                    }
++                }
+                 case NativeUiItem.RENDERER -> NativeUiItem.drawAuthored(graphics, draw.box(), draw.alpha());
+                 case SPLASH_RENDERER -> this.drawSplash(graphics, draw.box(), draw.alpha());
+                 case TRIAL_TIME_RENDERER -> this.drawTrialTime(graphics, draw.box(), draw.alpha());
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiPanoramaTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiPanoramaTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f38edb6623652b085ab2fefbd769237c202b0f4d
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiPanoramaTest.java
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen.ui;
++
++import net.pistonmaster.stackanvil.jsonui.NativeUiImageRegions;
++import net.pistonmaster.stackanvil.jsonui.NativeUiLayout;
++import org.junit.jupiter.api.Test;
++
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++final class NativeUiPanoramaTest {
++    @Test
++    void wideImageStartsCenteredAndConsumesEachOffsetOnce() {
++        final var node = NativeUiScene.parse("""
++            {"format":2,"root":{"type":"custom","renderer":"panorama_renderer","texture":"textures/ui/ribbon",
++             "panorama_texture":"textures/ui/ribbon","property_bag":{"#uv_offset_x":24}}}
++            """, Set.of()).root();
++        final var view = new NativeUiLayout.Rect(0, 0, 128, 32);
++        final var panorama = new NativeUiPanorama();
++        final var expected = new NativeUiImageRegions.Source(88, 0, 128, 32);
++        assertEquals(expected, panorama.source(node, view, 256, 32));
++        assertEquals(expected, panorama.source(node, view, 256, 32));
++
++        final var bindings = node.get("property_bag").getAsJsonObject();
++        bindings.addProperty("#uv_offset_x", 160);
++        assertEquals(128, panorama.source(node, view, 256, 32).u());
++        bindings.addProperty("#uv_offset_x", -160);
++        assertEquals(0, panorama.source(node, view, 256, 32).u());
++    }
++
++    @Test
++    void dragMovesOnceWhileReleaseCarriesMomentumAndReversesDirection() {
++        final var node = NativeUiScene.parse("""
++            {"format":2,"root":{"type":"custom","renderer":"panorama_renderer","texture":"textures/ui/ribbon",
++             "panorama_texture":"textures/ui/ribbon","property_bag":{"#gesture_mouse_delta_x":2}}}
++            """, Set.of()).root();
++        final var view = new NativeUiLayout.Rect(0, 0, 128, 32);
++        final var panorama = new NativeUiPanorama();
++        assertEquals(34, panorama.source(node, view, 256, 32).u());
++        assertEquals(34, panorama.source(node, view, 256, 32).u());
++        final var bindings = node.get("property_bag").getAsJsonObject();
++        bindings.addProperty("#scroll_button_release", true);
++        assertEquals(32.195F, panorama.source(node, view, 256, 32).u(), 0.001F);
++        bindings.addProperty("#gesture_mouse_delta_x", -1);
++        assertEquals(33.195F, panorama.source(node, view, 256, 32).u(), 0.001F);
++    }
++}
