@@ -25,6 +25,22 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class MapPixelsTest {
     @Test
+    void shadesBlendedWaterAfterAveragingDepthAcrossThePixel() {
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paintSurfaces(1, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, surfaces) -> {
+            if (x != 0 || z < 0 || z > 4) return Float.NaN;
+            // Eight roofed forest tints and one river tint. The first pixel averages 4.75 blocks below.
+            for (int i = 0; i < 4; i++) {
+                surfaces.water(i, 472, 996, 1927, z == 4 ? 9 : i == 0 ? 1 : 6);
+            }
+            return 119;
+        });
+        assertEquals(0xFFD63917, pixels[64 * 128 + 64]);
+        assertEquals(0xFFB83114, pixels[65 * 128 + 64]);
+        assertEquals(0xFF972810, pixels[66 * 128 + 64]);
+    }
+
+    @Test
     void paintsElementShadesBeforeRoundingToMapBytes() {
         final int[] pixels = new int[128 * 128];
         MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {

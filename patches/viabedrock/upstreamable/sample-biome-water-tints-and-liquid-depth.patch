@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:23:15 +0100
+Subject: [PATCH] feat(maps): sample biome water tints and liquid depth
+
+Use the resolved water surface colors from the active pack and server biome registry. This needs both resources after the original terrain patch. Preserve known elevations even when the tint is unavailable, so neighboring slopes retain their shading.
+
+On Bedrock 1.26.70.3 protocol 2259, exposed water at depths 1 through 16 matched the 3 by 3 biome average, the #7184FF base and the depth checkerboard in PaintMapTerrain at 0x1444de62d. Delay rounding until after shading. Leave incomplete pixels for a later request.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
+index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..e1b772fb8c537d1af3940cc134a4d94aad162da5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
+@@ -27,6 +27,8 @@ import com.viaversion.viaversion.libs.fastutil.ints.Int2IntOpenHashMap;
+ import net.raphimc.viabedrock.api.chunk.BedrockChunk;
+ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
+ import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.api.resourcepack.definition.BiomeDefinitions;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+@@ -38,14 +40,19 @@ final class MapTerrain {
+     private static final int SIDE = 128;
+     private static final int UNKNOWN = -1;
+     private static final int TRANSPARENT = -2;
++    private static final int WATER = -3;
++    private static final int TINTED = -4;
++    private final UserConnection user;
++    private final Int2IntOpenHashMap waterColors = new Int2IntOpenHashMap();
+     private final ChunkTracker chunks;
+     private final BlockStateRewriter states;
+     private final Int2IntOpenHashMap colors = new Int2IntOpenHashMap();
+     private final int air;
+ 
+-    private MapTerrain(final ChunkTracker chunks, final BlockStateRewriter states) {
++    private MapTerrain(final UserConnection user, final ChunkTracker chunks) {
++        this.user = user;
+         this.chunks = chunks;
+-        this.states = states;
++        this.states = user.get(BlockStateRewriter.class);
+         this.air = chunks.bedrockAirId();
+     }
+ 
+@@ -65,12 +72,12 @@ final class MapTerrain {
+         }
+         final Position3f player = entities.getClientPlayer().position();
+         final BlockPosition origin = map.origin();
+-        final MapTerrain terrain = new MapTerrain(chunks, user.get(BlockStateRewriter.class));
+-        return MapPixels.paint(map.scale(), origin.x(), origin.z(), player.x(), player.z(), pixels, sent, terrain::sample);
++        final MapTerrain terrain = new MapTerrain(user, chunks);
++        return MapPixels.paintSurfaces(map.scale(), origin.x(), origin.z(), player.x(), player.z(), pixels, sent, terrain::sample);
+     }
+ 
+     // A zoomed-out pixel covers a square of columns. Do not upload a guess for missing terrain.
+-    private float sample(final int x, final int z, final int step, final int[] samples) {
++    private float sample(final int x, final int z, final int step, final MapPixels.Surfaces samples) {
+         final BedrockChunk chunk = this.chunks.getChunk(x >> 4, z >> 4);
+         if (chunk == null) {
+             return Float.NaN;
+@@ -79,7 +86,7 @@ final class MapTerrain {
+         int count = 0;
+         for (int dx = 0; dx < step; dx++) {
+             for (int dz = 0; dz < step; dz++) {
+-                final int surface = this.surface(chunk.getSections(), (x + dx) & 15, (z + dz) & 15, count++, samples);
++                final int surface = this.surface(chunk.getSections(), x + dx, z + dz, count++, samples);
+                 if (surface < 0) {
+                     return Float.NaN;
+                 }
+@@ -90,7 +97,7 @@ final class MapTerrain {
+         return height;
+     }
+ 
+-    private int surface(final BedrockChunkSection[] sections, final int x, final int z, final int index, final int[] samples) {
++    private int surface(final BedrockChunkSection[] sections, final int x, final int z, final int index, final MapPixels.Surfaces samples) {
+         for (int section = sections.length - 1; section >= 0; section--) {
+             final BedrockChunkSection blocks = sections[section];
+             if (blocks == null || blocks.hasPendingBlockUpdates()) {
+@@ -104,7 +111,7 @@ final class MapTerrain {
+                 continue;
+             }
+             for (int y = 15; y >= 0; y--) {
+-                final int id = palette.idAt(x, y, z);
++                final int id = palette.idAt(x & 15, y, z & 15);
+                 if (id == this.air) {
+                     continue;
+                 }
+@@ -115,19 +122,101 @@ final class MapTerrain {
+                 if (color == UNKNOWN) {
+                     return -1;
+                 }
+-                samples[index] = color;
+-                return section * 16 + y;
++                final int surface = section * 16 + y;
++                if (color == WATER) {
++                    this.sampleWater(sections, x, surface, z, index, samples);
++                } else if (color == TINTED) {
++                    samples.heightOnly();
++                } else {
++                    samples.solid(index, color);
++                }
++                return surface;
+             }
+         }
+         return -1;
+     }
+ 
++    private void sampleWater(final BedrockChunkSection[] sections, final int x, final int surface, final int z,
++                             final int index, final MapPixels.Surfaces samples) {
++        int red = 0;
++        int green = 0;
++        int blue = 0;
++        for (int dx = -1; dx <= 1; dx++) {
++            for (int dz = -1; dz <= 1; dz++) {
++                final int tint = this.waterTint(x + dx, surface, z + dz);
++                if (tint == UNKNOWN) {
++                    samples.heightOnly();
++                    return;
++                }
++                red += tint >> 16 & 255;
++                green += tint >> 8 & 255;
++                blue += tint & 255;
++            }
++        }
++
++        // At nine blocks below the surface even the lighter checkerboard cells are dark.
++        // Zoomed pixels average all columns, so their counts cannot be clamped independently.
++        int depth = 0;
++        for (int y = surface - 1; y >= 0 && this.chunks.getMinY() + y > 0; y--) {
++            final BedrockChunkSection section = sections[y >> 4];
++            if (section == null || section.hasPendingBlockUpdates()) {
++                samples.heightOnly();
++                return;
++            }
++            if (section.palettesCount(PaletteType.BLOCKS) == 0) {
++                break;
++            }
++            final int id = section.palettes(PaletteType.BLOCKS).get(0).idAt(x & 15, y & 15, z & 15);
++            if (id == this.air || this.colors.computeIfAbsent(id, this::color) != WATER) {
++                break;
++            }
++            depth++;
++        }
++        samples.water(index, red, green, blue, depth);
++    }
++
++    private int waterTint(final int x, final int surface, final int z) {
++        final BedrockChunk chunk = this.chunks.getChunk(x >> 4, z >> 4);
++        if (chunk == null || surface >> 4 >= chunk.getSections().length) {
++            return UNKNOWN;
++        }
++        final BedrockChunkSection section = chunk.getSections()[surface >> 4];
++        if (section == null) {
++            return UNKNOWN;
++        }
++        final DataPalette biomes = section.palette(PaletteType.BIOMES);
++        if (biomes == null || biomes.size() == 0) {
++            return UNKNOWN;
++        }
++        return this.waterColors.computeIfAbsent(biomes.idAt(x & 15, surface & 15, z & 15), this::biomeWaterColor);
++    }
++
++    private int biomeWaterColor(final int id) {
++        final ResourcePackStorage packs = this.user.get(ResourcePackStorage.class);
++        if (packs == null || packs.getBiomes() == null) {
++            return UNKNOWN;
++        }
++        String name = BedrockProtocol.MAPPINGS.getBedrockBiomes().inverse().get(id);
++        if (name == null) {
++            final GameSessionStorage session = this.user.get(GameSessionStorage.class);
++            if (session != null && session.getServerBiomes() != null) {
++                name = session.getServerBiomes().customBiomes().get(id);
++            }
++        }
++        final BiomeDefinitions.BiomeDefinition biome = name == null ? null : packs.getBiomes().get(name);
++        return biome == null || biome.waterSurfaceColor() == null ? UNKNOWN : biome.waterSurfaceColor() & 0xFFFFFF;
++    }
++
+     private int color(final int id) {
+         final BlockState state = this.states.blockState(id);
+         if (state == null || !"minecraft".equals(state.namespace())) {
+             return UNKNOWN;
+         }
+-        return MapPixels.color(state.identifier());
++        return switch (state.identifier()) {
++            case "water", "flowing_water" -> WATER;
++            case "grass_block", "oak_leaves", "dark_oak_leaves", "jungle_leaves", "mangrove_leaves" -> TINTED;
++            default -> MapPixels.color(state.identifier());
++        };
+     }
+ 
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
+index 8c75c62004e48b6702383484b760efecfdf76d0d..99e63bd77baaec011734c0c0562df000052a41f2 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
+@@ -17,16 +17,19 @@
+  */
+ package net.raphimc.viabedrock.protocol.storage;
+ 
++import com.google.common.collect.ImmutableBiMap;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.minecraft.chunks.PaletteType;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import net.raphimc.viabedrock.MappingOverrides;
+ import net.raphimc.viabedrock.api.chunk.BedrockChunk;
+ import net.raphimc.viabedrock.api.chunk.datapalette.BedrockDataPalette;
+ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
+ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
+ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.api.resourcepack.definition.BiomeDefinitions;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+@@ -44,6 +47,74 @@ import static org.mockito.Mockito.*;
+ 
+ final class MapTerrainTest {
+ 
++    @Test
++    void paintsWaterAcrossSectionAndChunkBoundariesOnlyWithCompleteBiomes() throws Exception {
++        final var chunks = mock(ChunkTracker.class);
++        final var user = playerAtOrigin(chunks);
++        final var packs = mock(ResourcePackStorage.class);
++        final var definitions = mock(BiomeDefinitions.class);
++        final var ocean = mock(BiomeDefinitions.BiomeDefinition.class);
++        when(user.get(ResourcePackStorage.class)).thenReturn(packs);
++        when(packs.getBiomes()).thenReturn(definitions);
++        when(definitions.get("ocean")).thenReturn(ocean);
++        when(ocean.waterSurfaceColor()).thenReturn(0x1787D4);
++        when(user.get(BlockStateRewriter.class).blockState(3)).thenReturn(new BlockState("water", Map.of()));
++        final var bottom = new BedrockChunkSectionImpl(true);
++        final var top = new BedrockChunkSectionImpl(true);
++        final var lower = new BedrockDataPalette();
++        final var upper = new BedrockDataPalette();
++        final var biomes = new BedrockDataPalette();
++        lower.addId(0);
++        upper.addId(0);
++        biomes.addId(5);
++        for (int y = 8; y <= 15; y++) {
++            lower.setIdAt(15, y, 4, 3);
++        }
++        upper.setIdAt(15, 0, 4, 3);
++        upper.setIdAt(15, 1, 4, 3);
++        upper.setIdAt(14, 1, 4, 3);
++        bottom.addPalette(PaletteType.BLOCKS, lower);
++        top.addPalette(PaletteType.BLOCKS, upper);
++        top.addPalette(PaletteType.BIOMES, biomes);
++        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{bottom, top}));
++
++        final var map = new MapTracker.MapData((byte) 0, false, new BlockPosition(0, 0, 0), (byte) 0, List.of());
++        final int[] pixels = new int[16384];
++        try (MappingOverrides mappings = new MappingOverrides()) {
++            mappings.set("bedrockBiomes", ImmutableBiMap.of("ocean", 5));
++            MapTerrain.paint(user, map, pixels, new BitSet());
++            assertEquals(0xFFD4450A, pixels[68 * 128 + 78]);
++            assertEquals(0, pixels[68 * 128 + 79]);
++            final var east = new BedrockChunkSectionImpl(true);
++            east.addPalette(PaletteType.BIOMES, biomes);
++            when(chunks.getChunk(1, 0)).thenReturn(new BedrockChunk(1, 0, new BedrockChunkSection[]{bottom, east}));
++            MapTerrain.paint(user, map, pixels, new BitSet());
++            assertEquals(0xFF953107, pixels[68 * 128 + 79]);
++        }
++    }
++
++    @Test
++    void unpaintedGrassStillSetsTheSlopeOfTheFollowingCanopy() {
++        final var chunks = mock(ChunkTracker.class);
++        final var user = playerAtOrigin(chunks);
++        final var states = user.get(BlockStateRewriter.class);
++        when(states.blockState(3)).thenReturn(new BlockState("grass_block", Map.of()));
++        when(states.blockState(4)).thenReturn(new BlockState("spruce_leaves", Map.of()));
++        final var section = new BedrockChunkSectionImpl(true);
++        final var blocks = new BedrockDataPalette();
++        blocks.addId(0);
++        blocks.setIdAt(0, 4, 0, 3);
++        blocks.setIdAt(0, 10, 1, 4);
++        section.addPalette(PaletteType.BLOCKS, blocks);
++        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{section}));
++
++        final var map = new MapTracker.MapData((byte) 0, false, new BlockPosition(0, 0, 0), (byte) 0, List.of());
++        final int[] pixels = new int[16384];
++        MapTerrain.paint(user, map, pixels, new BitSet());
++        assertEquals(0, pixels[8256]);
++        assertEquals(0xFF345234, pixels[8384]);
++    }
++
+     @Test
+     void glassRevealsTheFurnaceBelowWithoutRaisingTheMapSurface() {
+         final var chunks = mock(ChunkTracker.class);
