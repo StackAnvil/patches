@@ -10,6 +10,12 @@ Keep the translated stack on the dropped entity so updates follow its lifetime, 
 
 Use the current tracked amount for Java pickup animations. Protocol 2259 TakeItemActor carries only runtime IDs. The 1.26.70.3 handler at 0x1479d9fa0 reads the dropped stack at +0x3e8 and also accepts arrow and trident actors. In BDS 1.26.71.1 captures, taking three diamonds from nine emitted event 69 with six remaining. Only the final pickup emitted TakeItemActor, followed by RemoveActor. A recovered arrow and a thrown trident each emitted TakeItemActor without a dropped stack.
 
+Java 26.4.1 ClientPacketListener.handleTakeItemEntity casts the
+resolved collector to LivingEntity at bytecode offset 35. Check the
+translated type before forwarding a pickup so a stale ID that now
+names a nonliving actor cannot fail that cast. Keep mob collectors
+and reject incomplete ID pairs or trailing data before dispatch.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..22c6b45297a92fb7934c6ffc26a7b36d70ea4ab7
@@ -74,7 +80,7 @@ index 0000000000000000000000000000000000000000..22c6b45297a92fb7934c6ffc26a7b36d
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index 0c495c1cb3ae43f1c05c8786f533448c7c145671..76305c58d4903d83ad8086ddfa605818022fc37c 100644
+index 0c495c1cb3ae43f1c05c8786f533448c7c145671..025c6c0d3c8587f2e9ed6f83e7a6bcbb46b30e24 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -50,6 +50,7 @@ import net.raphimc.viabedrock.api.model.RemotePlayerMovement;
@@ -123,12 +129,31 @@ index 0c495c1cb3ae43f1c05c8786f533448c7c145671..76305c58d4903d83ad8086ddfa605818
                  case LEASH_DESTROYED -> {
                      wrapper.cancel();
                      dropLeash(wrapper.user(), entity);
-@@ -1097,13 +1111,21 @@ public final class EntityPackets {
+@@ -1092,18 +1106,38 @@ public final class EntityPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.TAKE_ITEM_ENTITY, ClientboundPackets26_4.TAKE_ITEM_ENTITY, wrapper -> {
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+-            final long itemEntityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // item entity runtime id
+-            final long collectorEntityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // collector entity runtime id
++            final long itemEntityRuntimeId;
++            final long collectorEntityRuntimeId;
++            try {
++                itemEntityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                collectorEntityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                wrapper.cancel();
++                return;
++            }
  
              final Entity itemEntity = entityTracker.getEntityByRid(itemEntityRuntimeId);
              final Entity collectorEntity = entityTracker.getEntityByRid(collectorEntityRuntimeId);
 -            if (itemEntity == null || collectorEntity == null || itemEntity.javaType() != EntityTypes26_4.ITEM) {
-+            if (itemEntity == null || collectorEntity == null) {
++            // The Java listener casts the collector to LivingEntity before playing the pickup.
++            if (itemEntity == null || collectorEntity == null || !collectorEntity.javaType().isOrHasParent(EntityTypes26_4.LIVING_ENTITY)) {
 +                wrapper.cancel();
 +                return;
 +            }
@@ -197,10 +222,10 @@ index 0000000000000000000000000000000000000000..9a9b3b9711064ca5014ab8e123c30edc
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/TakeItemEntityTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/TakeItemEntityTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..70450e227c55aff1fb920910e63444310998561e
+index 0000000000000000000000000000000000000000..803985cc938f53565c16f83fbc5df811d03e8775
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/TakeItemEntityTest.java
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,109 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -268,17 +293,31 @@ index 0000000000000000000000000000000000000000..70450e227c55aff1fb920910e6344431
 +        assertTrue(take(null).isCancelled());
 +    }
 +
++    @Test
++    void pickupsRequireCompleteIdsAndLivingCollectorsOnJava() throws Exception {
++        final var drop = new DroppedItemEntity(null, 10, 11, 42, new StructuredItem(7, 3, new StructuredDataContainer()), 64);
++        assertTrue(take(drop, EntityTypes26_4.ITEM, new byte[]{11, 12}).isCancelled());
++        assertTrue(take(drop, EntityTypes26_4.PLAYER, new byte[]{11, 12, 0}).isCancelled());
++        assertTrue(take(drop, EntityTypes26_4.PLAYER, new byte[]{11, -128}).isCancelled());
++        assertEquals(3, take(drop, EntityTypes26_4.ZOMBIE, new byte[]{11, 12}).get(Types.VAR_INT, 2));
++    }
++
 +    private static PacketWrapperImpl take(final Entity entity) throws Exception {
-+        final var user = mock(UserConnection.class);
++        return take(entity, EntityTypes26_4.PLAYER, new byte[]{11, 12});
++    }
++
++    private static PacketWrapperImpl take(final Entity entity, final EntityTypes26_4 collectorType, final byte[] payload) throws Exception {
++        final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
 +        final var tracker = mock(EntityTracker.class);
 +        final var collector = mock(Entity.class);
-+        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        doReturn(tracker).when(user).get(EntityTracker.class);
 +        when(tracker.getEntityByRid(11)).thenReturn(entity);
 +        when(tracker.getEntityByRid(12)).thenReturn(collector);
 +        when(collector.javaId()).thenReturn(93);
++        when(collector.javaType()).thenReturn(collectorType);
 +        final var protocol = new BedrockProtocol() {
 +            PacketWrapperImpl handle() throws Exception {
-+                final var input = Unpooled.wrappedBuffer(new byte[]{11, 12});
++                final var input = Unpooled.wrappedBuffer(payload);
 +                try {
 +                    final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.TAKE_ITEM_ENTITY, input, user);
 +                    final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
