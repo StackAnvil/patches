@@ -17,6 +17,14 @@ or respawn clears the add-on's physical history. On BDS 1.26.71.1
 the next input acknowledged the old height until a server correction.
 Apply subsequent targets directly until a fresh input binds a frame.
 
+In 1.26.70.3 the MovementEffect handler at 0x143ef0bd0 reads the
+signed duration at +0x3c. It keeps -1 and nonnegative values but
+stores zero for lower values. Normalize before caching and publishing
+so a late subscriber receives the same clear as an active client.
+
+The handler skips the sentinel ID -1. Limit the add-on channel to the
+three effects named in protocol 2259, matching the core entity cache.
+
 diff --git a/build.gradle b/build.gradle
 index 7216d562ab272d701cee99d8d54ae45603d19859..c1c798278e46441b31cb7acf051e3a0907d54275 100644
 --- a/build.gradle
@@ -2572,10 +2580,10 @@ index dbeb0ffc27f87541c84d2b89b62758e1525b9b6a..1b6aac2b2e0795a543fb063c4737a3f2
          clientPlayer.setAbilities(clientPlayer.abilities());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MovementEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MovementEffectPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1894349fb69f24cd732d84f1e558d4c57a0df4ad
+index 0000000000000000000000000000000000000000..d2acfdb8da109362703a0bea6921dcffb11c4777
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MovementEffectPackets.java
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,72 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2601,6 +2609,7 @@ index 0000000000000000000000000000000000000000..1894349fb69f24cd732d84f1e558d4c5
 +import net.raphimc.viabedrock.api.model.entity.Entity;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MovementEffectType;
 +import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
@@ -2617,6 +2626,10 @@ index 0000000000000000000000000000000000000000..1894349fb69f24cd732d84f1e558d4c5
 +            if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
 +                throw new IllegalArgumentException("Unexpected movement effect fields");
 +            }
++            if (MovementEffectType.getByValue(type) == null) {
++                wrapper.cancel();
++                return;
++            }
 +            final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(runtimeId);
 +            if (entity == null) {
 +                wrapper.cancel();
@@ -2625,7 +2638,8 @@ index 0000000000000000000000000000000000000000..1894349fb69f24cd732d84f1e558d4c5
 +            final PlayerPredictionStorage predictions = wrapper.user().get(PlayerPredictionStorage.class);
 +            final long frame = predictions.clientFrame(tick);
 +            final boolean localPlayer = entity == wrapper.user().get(EntityTracker.class).getClientPlayer();
-+            final MovementEffect effect = new MovementEffect(entity.javaId(), type, duration, tick, frame,
++            // The native handler preserves -1 (indefinite) and clears the effect for lower values.
++            final MovementEffect effect = new MovementEffect(entity.javaId(), type, duration < -1 ? 0 : duration, tick, frame,
 +                    localPlayer ? predictions.inputTick() : 0, localPlayer ? predictions.inputFrame() : -1, predictions.oldestInputTick());
 +            entity.setMovementEffect(effect);
 +            if (wrapper.user().get(ChannelStorage.class).hasChannel(MovementEffect.CHANNEL)) {
@@ -9004,10 +9018,10 @@ index 0000000000000000000000000000000000000000..97a308e27c0f7a0b6dc5f789c83043bf
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MovementEffectPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MovementEffectPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2463d849bfd88cbd585ba523486edd03ad9cbafd
+index 0000000000000000000000000000000000000000..d1650c32be6786aa9367faf2832177e7d90a8615
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MovementEffectPacketsTest.java
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,133 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -9093,18 +9107,23 @@ index 0000000000000000000000000000000000000000..2463d849bfd88cbd585ba523486edd03
 +            final EntityTracker tracker = trackers[0] = new EntityTracker(user);
 +            final ClientPlayerEntity player = tracker.addEntity(new ClientPlayerEntity(user, 1, UUID.randomUUID(),
 +                    new PlayerAbilities(1, (byte) 0, (byte) 0)), false);
-+            for (int type : new int[]{0, 1, 2}) {
++            for (int type : new int[]{0, 1, 2, -1, 3}) {
 +                for (long tick : new long[]{91, 92, 0}) {
 +                    final var input = Unpooled.buffer();
 +                    final var output = Unpooled.buffer();
 +                    try {
 +                        BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, player.runtimeId());
 +                        BedrockTypes.VAR_INT.writePrimitive(input, type);
-+                        BedrockTypes.VAR_INT.writePrimitive(input, -1);
++                        BedrockTypes.VAR_INT.writePrimitive(input, tick == 92 ? -2 : -1);
 +                        BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, tick);
 +                        final PacketWrapper packet = new PacketWrapperImpl(ClientboundBedrockPackets.MOVEMENT_EFFECT, input, user);
 +                        new TestProtocol().translate(packet);
-+                        final MovementEffect effect = new MovementEffect(player.javaId(), type, -1, tick, tick == 91 ? 42 : -1, 91, 42, predictions.oldestInputTick());
++                        if (type == -1 || type == 3) {
++                            assertTrue(packet.isCancelled());
++                            continue;
++                        }
++                        final MovementEffect effect = new MovementEffect(player.javaId(), type, tick == 92 ? 0 : -1,
++                                tick, tick == 91 ? 42 : -1, 91, 42, predictions.oldestInputTick());
 +                        assertEquals(effect, player.movementEffect(MovementEffectType.getByValue(type)));
 +                        assertEquals(!supported, packet.isCancelled());
 +                        if (supported) {
