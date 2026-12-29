@@ -9,12 +9,14 @@ Honor Start Delay Seconds in Mojang protocol 2259 PlaySoundPacketPayload. The 1.
 
 Reserve decoded bytes while waiting and allocate the channel at the deadline. Account for elapsed PCM frames, loops and controls before first playback. Cancel pending starts on handle replacement, stop and teardown.
 
+Use bedrock-audio for PCM cursor accounting, scheduling and fades. The client retains ownership of audio channels.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cdadbcd7de13623fa2436fa48603e7c514c1e836
+index 0000000000000000000000000000000000000000..db56ed9ed1e7a597f698fcf81fb8c57fc80e6086
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,35 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -38,79 +40,17 @@ index 0000000000000000000000000000000000000000..cdadbcd7de13623fa2436fa48603e7c5
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import net.pistonmaster.stackanvil.audio.PcmPlayback;
++
 +import net.minecraft.client.sounds.AudioStream;
 +
 +import javax.sound.sampled.AudioFormat;
-+import java.nio.ByteBuffer;
-+import java.util.ArrayDeque;
 +
-+/** Repeats whole PCM frames without duplicating the sample, and tracks queued OpenAL frames. */
-+public final class BedrockPcmStream implements AudioStream {
-+    private final byte[] pcm;
-+    private final AudioFormat format;
-+    private final int frameCount;
-+    private final int loops;
-+    private final long end;
-+    private final ArrayDeque<Integer> queued = new ArrayDeque<>();
-+    private long cursor, processed;
-+    private boolean closed;
++public final class BedrockPcmStream extends PcmPlayback implements AudioStream {
 +
 +    BedrockPcmStream(final byte[] pcm, final AudioFormat format, final int loops, final float offset) {
-+        if (pcm.length == 0 || pcm.length % format.getFrameSize() != 0 || loops < -1
-+                || !Float.isFinite(offset) || offset < 0) throw new IllegalArgumentException("Invalid sound playback bounds");
-+        this.pcm = pcm;
-+        this.format = format;
-+        this.frameCount = pcm.length / format.getFrameSize();
-+        this.loops = loops;
-+        this.end = loops == -1 ? Long.MAX_VALUE : (loops + 1L) * this.frameCount;
-+        this.cursor = this.processed = Math.min(this.frameCount, (long) (offset * format.getSampleRate()));
++        super(pcm, format, loops, offset);
 +    }
-+
-+    /** Advance an explicitly scheduled sound before the first OpenAL buffer is filled. */
-+    void catchUp(final double seconds) {
-+        final long frames = (long) (seconds * this.format.getSampleRate());
-+        this.cursor += Math.clamp(frames, 0L, this.end - this.cursor);
-+        this.processed = this.cursor;
-+    }
-+
-+    boolean finished() {
-+        return this.cursor == this.end;
-+    }
-+
-+    @Override public AudioFormat getFormat() { return this.format; }
-+
-+    @Override
-+    public ByteBuffer read(final int requested) {
-+        if (requested < 0) throw new IllegalArgumentException("Negative PCM buffer size");
-+        final int frames = this.closed ? 0 : (int) Math.min(requested / this.format.getFrameSize(), this.end - this.cursor);
-+        if (frames == 0) return null;
-+        final ByteBuffer bytes = ByteBuffer.allocateDirect(frames * this.format.getFrameSize());
-+        int remaining = frames;
-+        while (remaining > 0) {
-+            final int start = (int) (this.cursor % this.frameCount);
-+            final int count = Math.min(remaining, this.frameCount - start);
-+            bytes.put(this.pcm, start * this.format.getFrameSize(), count * this.format.getFrameSize());
-+            this.cursor += count;
-+            remaining -= count;
-+        }
-+        if (frames > 0) this.queued.addLast(frames);
-+        return bytes.flip();
-+    }
-+
-+    /** Called on the sound executor after Channel removes processed OpenAL buffers. */
-+    public void processed(final int count) {
-+        for (int index = 0; index < count; index++) {
-+            final Integer frames = this.queued.pollFirst();
-+            if (frames == null) throw new IllegalStateException("Unexpected processed PCM buffer");
-+            this.processed += frames;
-+        }
-+    }
-+
-+    int remainingLoops(final int sampleOffset) {
-+        return this.loops == -1 ? -1 : (int) Math.max(0, this.loops - (this.processed + Math.max(0, sampleOffset)) / this.frameCount);
-+    }
-+
-+    @Override public void close() { this.closed = true; }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerSounds.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerSounds.java
 new file mode 100644
@@ -373,74 +313,12 @@ index 0000000000000000000000000000000000000000..6dedbcbaeff5cce6f52ab44300f80830
 +
 +    private record Row(SoundCaptions.Caption caption, List<FormattedCharSequence> lines, int height) {}
 +}
-diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelope.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelope.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..97b0b884c90454276a35364d99403410c6f46ffb
---- /dev/null
-+++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelope.java
-@@ -0,0 +1,56 @@
-+/*
-+ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
-+ * Copyright (C) 2021-2026 the original authors
-+ *                         - Florian Reuth <git@florianreuth.de>
-+ *                         - RK_01/RaphiMC
-+ * Copyright (C) 2023-2026 ViaVersion and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+
-+package com.viaversion.viafabricplus.bedrock.appearance;
-+
-+/** Volume requests and fades remain relative to the selected sample's authored gain. */
-+final class BedrockSoundEnvelope {
-+    private float start, target;
-+    private long begins;
-+    private double duration;
-+
-+    BedrockSoundEnvelope(final float volume) { this.set(volume); }
-+
-+    void set(final float volume) {
-+        this.start = this.target = finite(volume);
-+        this.duration = 0;
-+    }
-+
-+    void fade(final float seconds, final float volume, final long now) {
-+        final float next = finite(volume);
-+        if (!Float.isFinite(seconds) || seconds < 0) throw new IllegalArgumentException("Invalid sound fade duration");
-+        this.start = this.volume(now);
-+        this.target = next;
-+        this.begins = now;
-+        this.duration = seconds * 1_000_000_000D;
-+    }
-+
-+    float volume(final long now) {
-+        if (this.duration == 0) return this.target;
-+        final double amount = Math.clamp((now - this.begins) / this.duration, 0, 1);
-+        return (float) (this.start + (this.target - this.start) * amount);
-+    }
-+
-+    private static float finite(final float volume) {
-+        if (!Float.isFinite(volume) || volume < 0) throw new IllegalArgumentException("Invalid sound volume");
-+        return volume;
-+    }
-+}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2090b7d4c2f5804e28a7cbae6074e07d9c6ebb3b
+index 0000000000000000000000000000000000000000..a588a79f4385de16e513c3621499f7c43fc41191
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
-@@ -0,0 +1,582 @@
+@@ -0,0 +1,584 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -463,6 +341,8 @@ index 0000000000000000000000000000000000000000..2090b7d4c2f5804e28a7cbae6074e07d
 + */
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.pistonmaster.stackanvil.audio.BedrockSoundEnvelope;
 +
 +import com.mojang.blaze3d.audio.Channel;
 +import com.mojang.blaze3d.audio.Library;
@@ -1417,10 +1297,10 @@ index 0000000000000000000000000000000000000000..b0b0f8259e25a91556c06a127a317420
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelopeTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelopeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d9142da00fd2a7be6163d736524d116d87b614c1
+index 0000000000000000000000000000000000000000..717a39390f14669b8d4fe78490bfce8aa475c027
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelopeTest.java
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,48 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1443,6 +1323,8 @@ index 0000000000000000000000000000000000000000..d9142da00fd2a7be6163d736524d116d
 + */
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.pistonmaster.stackanvil.audio.BedrockSoundEnvelope;
 +
 +import org.junit.jupiter.api.Test;
 +

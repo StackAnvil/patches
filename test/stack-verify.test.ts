@@ -200,6 +200,7 @@ test.each([
   "bedrock-assets",
   "bedrock-realms",
   "bedrock-social",
+  "bedrock-skins",
   "bedrock-emotes",
   "bedrock-marketplace",
 ])("changes in libs/%s check the consuming add-on", (library) => {
@@ -219,6 +220,10 @@ test.each([
   "bedrock-environment",
   "bedrock-blocks",
   "bedrock-inventory",
+  "bedrock-maps",
+  "bedrock-shapes",
+  "bedrock-text",
+  "bedrock-commands",
   "bedrock-lighting",
   "bedrock-fonts",
   "bedrock-hud",

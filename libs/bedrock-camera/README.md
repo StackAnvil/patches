@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-camera:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-camera:0.2.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class CameraExample {
 ```
 
 ## Host responsibilities
+
+Pass collision boxes to `CameraRaycast` and `CameraAimAssistBlocks`. Keep one `FollowRuntime` per camera and supply the current actor samples.
 
 Keep a timeline for each active blend. Advance it by elapsed seconds. Supply actor poses and raycasts for tracking and collision avoidance. Your host decodes instructions and applies the resulting pose to the view.
 

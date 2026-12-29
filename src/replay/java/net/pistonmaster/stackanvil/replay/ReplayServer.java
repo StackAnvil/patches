@@ -23,10 +23,11 @@ public final class ReplayServer {
             throw new IllegalArgumentException("ReplayServer <recording-directory> <port> [--in-band-packs]");
         Path directory = Path.of(args[0]).toAbsolutePath();
         List<PacketJournal.Entry> entries = PacketJournal.read(directory.resolve("packets.sbr"), ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
-        byte[] info = entries.stream().filter(e -> e.clientbound() && e.id() == 6).findFirst().orElseThrow().payload();
-        PacketJournal.Entry stack = entries.stream().filter(e -> e.clientbound() && e.id() == 7).findFirst().orElseThrow();
+        PacketIndex index = new PacketIndex(entries);
+        byte[] info = index.packets(true, 6).getFirst().payload();
+        PacketJournal.Entry stack = index.packets(true, 7).getFirst();
         long sceneOrigin = ScenePlayback.origin(entries, stack);
-        if (entries.stream().noneMatch(e -> e.clientbound() && e.id() == 11)) throw new IllegalStateException("Recording did not reach StartGame");
+        if (index.packets(true, 11).isEmpty()) throw new IllegalStateException("Recording did not reach StartGame");
         List<PacketJournal.Entry> scene = entries.stream().filter(e -> e.clientbound() && !Set.of(3, 5, 6, 7, 82, 83, 85, 143).contains(e.id()))
                 .filter(e -> !(e.id() == 2 && e.payload().length == 5 && e.payload()[4] == 0)).toList();
         HttpServer http = inBand ? null : packServer(directory);

@@ -17,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-movement:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-movement:0.3.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class MovementExample {
 ```
 
 ## Host responsibilities
+
+Use `PhysicalReplayHistory` for bounded rollback and `EffectTimeline` to replay timed effects. Supply independent snapshots and restore the simulation before replaying inputs.
 
 Supply actor attributes, input and world collision boxes. Apply the result in the correct order for your simulation. The host samples the view direction for gliding and manages prediction history.
 

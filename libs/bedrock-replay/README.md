@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-replay:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-replay:0.2.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class InspectReplay {
 ```
 
 ## Host responsibilities
+
+Build a `PacketIndex` from an ordered journal. Use `packets` to select a direction and ID or `between` for a time interval in nanoseconds. The end time is exclusive.
 
 Supply the protocol number used during capture. Keep journals private. Your host handles NetherNet connections, packet decoding and request matching. Pass monotonic nanosecond timestamps to the playback clock.
 

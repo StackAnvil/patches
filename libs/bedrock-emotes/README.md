@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-emotes:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-emotes:0.2.0")
 }
 ```
 
@@ -34,6 +34,8 @@ class EmotesExample {
 ```
 
 ## Host responsibilities
+
+Use `EmoteWheel.equip` after a loadout change and `advertise` when assets become ready. Call `resetConnection` before advertising to a new server.
 
 Supply the pack files by path. Decode the animation for your renderer and pass it to `EmotePlayback`. Use the same monotonic clock for receipt and sampling so a slow load does not restart the emote.
 
