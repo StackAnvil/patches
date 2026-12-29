@@ -7,8 +7,15 @@ Servers such as Galaxite can withhold game items until the client registers a bo
 
 The 1.26.70.3 handler checks the active ID list before replying. PlayerAdded copies both names and PlayerRemoved uses empty names. Both keep the constructor defaults of zero health, blue and progress. The original probes had zero health and could not distinguish a copy from this default.
 
+Read the full protocol 2259 BossEventPacketPayload before mutating a
+bar or replying. Reject non-finite progress on Add and Update_Percent
+so it cannot reach HUD rendering. Bedrock 1.26.70.3 at 0x1479e95f0
+acknowledges registration changes only. A BDS 1.26.71.1 test with
+eight events confirmed no reply for an unknown actor or a duplicate
+Add and byte-exact defaults for both local registration replies.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index 613f826747ddec30203e5117be8bb7197000e2da..2911333ae02bb0bf458da8f1f0d8db7df1962bf4 100644
+index 613f826747ddec30203e5117be8bb7197000e2da..41be0fd687613db15d5192fb68336b3417c6a443 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 @@ -55,6 +55,7 @@ import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
@@ -40,16 +47,49 @@ index 613f826747ddec30203e5117be8bb7197000e2da..2911333ae02bb0bf458da8f1f0d8db7d
      /**
       * Native boss bars are rows of the HUD's boss_bars collection. An accepted HUD can present a row through
       * its own controls and hide it from the native boss panel, so the Java bar follows that authored panel.
-@@ -542,7 +557,7 @@ public final class HudPackets {
+@@ -533,19 +548,30 @@ public final class HudPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.BOSS_EVENT, null, wrapper -> {
+             wrapper.cancel();
+-            final long bossEntityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // boss entity unique id
+-            final int rawUpdateType = wrapper.read(Types.BYTE); // update type
+-            final BossEventUpdateType updateType = BossEventUpdateType.getByValue(rawUpdateType);
+-            if (updateType == null) {
+-                ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Unknown BossEventUpdateType: " + rawUpdateType);
++            final long bossEntityUniqueId;
++            final BossEventUpdateType updateType;
++            final String bossName;
++            final String filteredBossName;
++            final float healthPercent;
++            final int color;
++            final int overlay;
++            try {
++                bossEntityUniqueId = wrapper.read(BedrockTypes.VAR_LONG);
++                updateType = BossEventUpdateType.getByValue(wrapper.read(Types.BYTE));
++                bossName = wrapper.read(BedrockTypes.STRING);
++                filteredBossName = wrapper.read(BedrockTypes.STRING);
++                healthPercent = wrapper.read(BedrockTypes.FLOAT_LE);
++                color = MathUtil.getOrFallback(wrapper.read(Types.BYTE), 0, 5, 0);
++                overlay = wrapper.read(Types.BYTE);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0 || updateType == null) {
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                return;
++            }
++            if ((updateType == BossEventUpdateType.Add || updateType == BossEventUpdateType.Update_Percent) && !Float.isFinite(healthPercent)) {
+                 return;
              }
- 
-             final String bossName = wrapper.read(BedrockTypes.STRING);
+-
+-            final String bossName = wrapper.read(BedrockTypes.STRING);
 -            wrapper.read(BedrockTypes.STRING); // filtered boss name
-+            final String filteredBossName = wrapper.read(BedrockTypes.STRING); // filtered boss name
-             final float healthPercent = wrapper.read(BedrockTypes.FLOAT_LE);
-             final int color = MathUtil.getOrFallback(wrapper.read(Types.BYTE), 0, 5, 0);
-             final int overlay = wrapper.read(Types.BYTE);
-@@ -559,12 +574,14 @@ public final class HudPackets {
+-            final float healthPercent = wrapper.read(BedrockTypes.FLOAT_LE);
+-            final int color = MathUtil.getOrFallback(wrapper.read(Types.BYTE), 0, 5, 0);
+-            final int overlay = wrapper.read(Types.BYTE);
+ 
+             final UserConnection user = wrapper.user();
+             final Entity entity = user.get(EntityTracker.class).getEntityByUid(bossEntityUniqueId);
+@@ -559,12 +585,14 @@ public final class HudPackets {
                      if (!bossBars.add(bossEntityUniqueId, bossName, healthPercent, color, overlay)) {
                          return;
                      }
@@ -66,10 +106,10 @@ index 613f826747ddec30203e5117be8bb7197000e2da..2911333ae02bb0bf458da8f1f0d8db7d
                          sendJavaBossEvent(user, entity, BossEventOperationType.REMOVE, null);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5cfb2e2f152d8300711745a1bed2298bf671edfd
+index 0000000000000000000000000000000000000000..bbc0832347f459da6e4aeac2d542f14bd546a409
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,182 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -125,6 +165,29 @@ index 0000000000000000000000000000000000000000..5cfb2e2f152d8300711745a1bed2298b
 +    private static final String UPDATE_PERCENT = "a899caa2b9d49581010400000000003f0000";
 +
 +    @Test
++    void malformedBossEventsLeaveRegistrationAndProgressIntact() throws Exception {
++        final var fixture = new Fixture(LOCAL_PLAYER);
++        final var bars = fixture.user.get(NativeHudBossBars.class);
++        fixture.receive(ADD + "00");
++        fixture.receive(ADD.substring(0, ADD.length() - 2));
++        assertNull(bars.get(LOCAL_PLAYER));
++        assertTrue(fixture.sent.isEmpty());
++
++        fixture.receive(ADD);
++        fixture.receive(UPDATE_PERCENT + "00");
++        fixture.receive("a899caa2b9d49581010400000000c07f0000");
++        fixture.receive(REMOVE + "00");
++        assertEquals(0F, bars.get(LOCAL_PLAYER).progress());
++        assertEquals(List.of(PLAYER_ADDED), fixture.sent);
++
++        fixture.receive(UPDATE_PERCENT);
++        assertEquals(0.5F, bars.get(LOCAL_PLAYER).progress());
++        fixture.receive(REMOVE);
++        assertNull(bars.get(LOCAL_PLAYER));
++        assertEquals(List.of(PLAYER_ADDED, PLAYER_REMOVED), fixture.sent);
++    }
++
++    @Test
 +    void acknowledgesOnlyRegistrationChangesAndKeepsReplyDefaults() throws Exception {
 +        final var fixture = new Fixture(LOCAL_PLAYER);
 +        // Distinct names, half health and a non-default style distinguish copied fields from defaults.
@@ -176,7 +239,7 @@ index 0000000000000000000000000000000000000000..5cfb2e2f152d8300711745a1bed2298b
 +                    ChannelStorage.class, new ChannelStorage());
 +            ConnectionFixtures.bindStorage(this.user, storage);
 +            when(this.user.has(any())).thenAnswer(call -> storage.containsKey(call.getArgument(0)));
-+            final var info = mock(ProtocolInfo.class);
++            final var info = mock(ProtocolInfo.class, RETURNS_DEEP_STUBS);
 +            when(info.getClientState()).thenReturn(State.PLAY);
 +            when(this.user.getProtocolInfo()).thenReturn(info);
 +        }
