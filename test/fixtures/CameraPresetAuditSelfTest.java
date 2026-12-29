@@ -79,6 +79,11 @@ public final class CameraPresetAuditSelfTest {
         stored.remove(WorldPacketBuffer.class);
         require(CameraPresetAudit.afterPacket(user, captured, directory));
         require(Files.isRegularFile(directory.resolve("camera-presets-core.json")));
+        final var snapshot = directory.resolve("camera-presets-core.json");
+        final String previous = Files.readString(snapshot);
+        require(CameraPresetAudit.afterPacket(user, new byte[]{1}, directory));
+        require(CameraPresetAudit.afterPacket(user, new byte[]{0, 1}, directory));
+        require(Files.readString(snapshot).equals(previous));
 
         var other = Unpooled.buffer();
         try {

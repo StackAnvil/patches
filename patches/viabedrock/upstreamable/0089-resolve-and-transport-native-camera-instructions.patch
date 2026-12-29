@@ -10,6 +10,12 @@ easing values, and can refer to a named spline sent earlier.
 Bound spline allocations and retain the resolved camera state for
 integrations. Missing optional fields must not consume the next instruction.
 
+Protocol 2259 frames each camera packet independently. Decode the complete
+update before changing the view or replacing a registry. A private replay
+with one missing spline record previously disconnected before the next
+instruction. Drop truncated or trailing fields at the packet boundary
+without swallowing failures from state application or transport.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAudioListener.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAudioListener.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..265b68de4ed2fe4d9f381ad8b8ec7bb5791640cf
@@ -656,10 +662,10 @@ index 0000000000000000000000000000000000000000..65d30214603e834b47a2558a61da303e
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/CameraPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/CameraPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3e0dd92fb93f38b06c6a6395960cc93f48686ada
+index 0000000000000000000000000000000000000000..bb14de2f82a3f0d2d64570f6aba82730fdf6c80c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/CameraPackets.java
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,108 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -679,20 +685,18 @@ index 0000000000000000000000000000000000000000..3e0dd92fb93f38b06c6a6395960cc93f
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
-+import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.type.Type;
-+
-+import java.util.function.BiConsumer;
-+
-+import net.raphimc.viabedrock.protocol.model.CameraAimAssistData;
-+import net.raphimc.viabedrock.protocol.model.CameraAimAssistRegistry;
-+
-+import net.raphimc.viabedrock.ViaBedrock;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.exception.InformativeException;
 +import net.pistonmaster.stackanvil.camera.CameraShakeState;
++import net.raphimc.viabedrock.ViaBedrock;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.CameraShakeAction;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.CameraShakeType;
++import net.raphimc.viabedrock.protocol.model.CameraAimAssistData;
++import net.raphimc.viabedrock.protocol.model.CameraAimAssistRegistry;
 +import net.raphimc.viabedrock.protocol.model.CameraInstruction;
 +import net.raphimc.viabedrock.protocol.model.CameraPreset;
 +import net.raphimc.viabedrock.protocol.model.CameraPresetRegistry;
@@ -701,114 +705,68 @@ index 0000000000000000000000000000000000000000..3e0dd92fb93f38b06c6a6395960cc93f
 +import net.raphimc.viabedrock.protocol.storage.CameraEffectsStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
++import java.util.function.BiConsumer;
++import java.util.function.Function;
++
 +public final class CameraPackets {
 +
 +    public static void register(final BedrockProtocol protocol) {
-+        protocol.registerClientbound(ClientboundBedrockPackets.CONTROL_SCHEME_SET, null, wrapper -> {
-+            wrapper.cancel();
-+            final int scheme = wrapper.read(Types.UNSIGNED_BYTE);
-+            if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
-+                throw new IllegalArgumentException("Unexpected control-scheme fields");
-+            }
-+            wrapper.user().get(CameraEffectsStorage.class).setControlScheme(scheme);
-+        });
++        registerUpdate(protocol, ClientboundBedrockPackets.CONTROL_SCHEME_SET, wrapper -> wrapper.read(Types.UNSIGNED_BYTE),
++                (storage, scheme) -> storage.setControlScheme(scheme));
 +        registerAimAssist(protocol, ClientboundBedrockPackets.CAMERA_AIM_ASSIST, CameraAimAssistData.Command.TYPE, CameraAimAssistRegistry::submit);
 +        registerAimAssist(protocol, ClientboundBedrockPackets.CAMERA_AIM_ASSIST_PRESETS, CameraAimAssistData.Definitions.TYPE, CameraAimAssistRegistry::apply);
 +        registerAimAssist(protocol, ClientboundBedrockPackets.CAMERA_AIM_ASSIST_ACTOR_PRIORITY, CameraAimAssistData.ActorPriorities.TYPE, CameraAimAssistRegistry::apply);
-+        protocol.registerClientbound(ClientboundBedrockPackets.CAMERA_SPLINE, null, wrapper -> {
-+            wrapper.cancel();
-+            final var definitions = wrapper.read(CameraSplineDefinition.LIST_TYPE);
-+            if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
-+                throw new IllegalArgumentException("Unexpected camera spline fields");
-+            }
-+            wrapper.user().get(CameraEffectsStorage.class).setSplines(new CameraSplineRegistry(definitions));
-+        });
-+        protocol.registerClientbound(ClientboundBedrockPackets.CAMERA_PRESETS, null, wrapper -> {
-+            wrapper.cancel();
-+            final var presets = wrapper.read(CameraPreset.LIST_TYPE);
-+            if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
-+                throw new IllegalArgumentException("Unexpected camera preset fields");
-+            }
-+            try {
-+                final CameraPresetRegistry registry = new CameraPresetRegistry(presets);
-+                wrapper.user().get(CameraEffectsStorage.class).setPresets(registry);
-+                if (!registry.unresolved().isEmpty()) {
-+                    ViaBedrock.getPlatform().getLogger().warning("Unresolved camera presets: " + registry.unresolved());
-+                }
-+            } catch (final IllegalArgumentException exception) {
-+                ViaBedrock.getPlatform().getLogger().warning("Ignoring invalid camera presets: " + exception.getMessage());
++        registerUpdate(protocol, ClientboundBedrockPackets.CAMERA_SPLINE, wrapper -> wrapper.read(CameraSplineDefinition.LIST_TYPE),
++                (storage, definitions) -> storage.setSplines(new CameraSplineRegistry(definitions)));
++        registerUpdate(protocol, ClientboundBedrockPackets.CAMERA_PRESETS, wrapper -> wrapper.read(CameraPreset.LIST_TYPE), (storage, presets) -> {
++            final CameraPresetRegistry registry = new CameraPresetRegistry(presets);
++            storage.setPresets(registry);
++            if (!registry.unresolved().isEmpty()) {
++                ViaBedrock.getPlatform().getLogger().warning("Unresolved camera presets: " + registry.unresolved());
 +            }
 +        });
-+        protocol.registerClientbound(
-+                ClientboundBedrockPackets.CAMERA_SHAKE,
-+                null,
-+                wrapper -> {
-+                    wrapper.cancel();
-+                    final float intensity = wrapper.read(BedrockTypes.FLOAT_LE);
-+                    final float duration = wrapper.read(BedrockTypes.FLOAT_LE);
-+                    final int type = wrapper.read(Types.UNSIGNED_BYTE);
-+                    final int action = wrapper.read(Types.UNSIGNED_BYTE);
-+                    if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
-+                        throw new IllegalArgumentException("Unexpected camera shake fields");
-+                    }
-+                    if (action == CameraShakeAction.Stop.getValue()) {
-+                        wrapper.user()
-+                                .get(CameraEffectsStorage.class)
-+                                .applyShake(new CameraShakeState.Command(true, 0, 0, 0));
-+                    } else if (action == CameraShakeAction.Add.getValue()
-+                            && CameraShakeType.getByValue(type) != null
-+                            && Float.isFinite(intensity)
-+                            && intensity > 0
-+                            && Float.isFinite(duration)
-+                            && duration > 0) {
-+                        try {
-+                            wrapper.user()
-+                                    .get(CameraEffectsStorage.class)
-+                                    .applyShake(
-+                                            new CameraShakeState.Command(
-+                                                    false, type, intensity, duration));
-+                        } catch (final IllegalArgumentException exception) {
-+                            ViaBedrock.getPlatform()
-+                                    .getLogger()
-+                                    .warning(
-+                                            "Ignoring invalid camera shake: "
-+                                                    + exception.getMessage());
-+                        }
-+                    }
-+                });
-+        protocol.registerClientbound(
-+                ClientboundBedrockPackets.CAMERA_INSTRUCTION,
-+                null,
-+                wrapper -> {
-+                    wrapper.cancel();
-+                    final CameraInstruction instruction = wrapper.read(CameraInstruction.TYPE);
-+                    if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
-+                        throw new IllegalArgumentException("Unexpected camera instruction fields");
-+                    }
-+                    try {
-+                        wrapper.user().get(CameraEffectsStorage.class).apply(instruction);
-+                    } catch (final IllegalArgumentException exception) {
-+                        ViaBedrock.getPlatform()
-+                                .getLogger()
-+                                .warning(
-+                                        "Ignoring invalid camera effect: "
-+                                                + exception.getMessage());
-+                    }
-+                });
++        registerUpdate(protocol, ClientboundBedrockPackets.CAMERA_SHAKE, CameraPackets::readShake, CameraEffectsStorage::applyShake);
++        registerUpdate(protocol, ClientboundBedrockPackets.CAMERA_INSTRUCTION, wrapper -> wrapper.read(CameraInstruction.TYPE), CameraEffectsStorage::apply);
++    }
++
++    private static CameraShakeState.Command readShake(final PacketWrapper wrapper) {
++        final float intensity = wrapper.read(BedrockTypes.FLOAT_LE);
++        final float duration = wrapper.read(BedrockTypes.FLOAT_LE);
++        final int type = wrapper.read(Types.UNSIGNED_BYTE);
++        final int action = wrapper.read(Types.UNSIGNED_BYTE);
++        if (action == CameraShakeAction.Stop.getValue()) {
++            return new CameraShakeState.Command(true, 0, 0, 0);
++        }
++        if (action != CameraShakeAction.Add.getValue() || CameraShakeType.getByValue(type) == null
++                || !Float.isFinite(intensity) || intensity <= 0 || !Float.isFinite(duration) || duration <= 0) {
++            return null;
++        }
++        return new CameraShakeState.Command(false, type, intensity, duration);
 +    }
 +
 +    private static <T> void registerAimAssist(final BedrockProtocol protocol, final ClientboundBedrockPackets packet, final Type<T> type,
 +                                              final BiConsumer<CameraAimAssistRegistry, T> apply) {
++        registerUpdate(protocol, packet, wrapper -> wrapper.read(type), (storage, data) -> apply.accept(storage.aimAssist(), data));
++    }
++
++    private static <T> void registerUpdate(final BedrockProtocol protocol, final ClientboundBedrockPackets packet,
++                                           final Function<PacketWrapper, T> decode, final BiConsumer<CameraEffectsStorage, T> apply) {
 +        protocol.registerClientbound(packet, null, wrapper -> {
 +            wrapper.cancel();
-+            final T data = wrapper.read(type);
-+            if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
-+                throw new IllegalArgumentException("Unexpected aim-assist fields");
++            final T update;
++            try {
++                update = decode.apply(wrapper);
++                if (update == null || wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    return;
++                }
++            } catch (final InformativeException | IllegalArgumentException malformed) {
++                // A partial update must leave the active camera and its registries intact.
++                return;
 +            }
 +            try {
-+                apply.accept(wrapper.user().get(CameraEffectsStorage.class).aimAssist(), data);
++                apply.accept(wrapper.user().get(CameraEffectsStorage.class), update);
 +            } catch (final IllegalArgumentException exception) {
-+                ViaBedrock.getPlatform().getLogger().warning("Ignoring invalid aim-assist update: " + exception.getMessage());
++                ViaBedrock.getPlatform().getLogger().warning("Ignoring invalid " + packet + " update: " + exception.getMessage());
 +            }
 +        });
 +    }
@@ -1811,10 +1769,10 @@ index 0000000000000000000000000000000000000000..c3c0365f5c274145e42a07f39b731a83
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/CameraAimAssistBridgeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/CameraAimAssistBridgeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0afdb678d12eb270b0128c9645de360a445f9a8a
+index 0000000000000000000000000000000000000000..85a4bbc6b607ed6f76e77b37779df0e176def0fa
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/model/CameraAimAssistBridgeTest.java
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,153 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1909,6 +1867,34 @@ index 0000000000000000000000000000000000000000..0afdb678d12eb270b0128c9645de360a
 +    }
 +
 +    @Test
++    void incompleteCameraUpdatesDoNotDisconnectOrReplaceTheCurrentView() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        CameraPackets.register(protocol);
++        final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
++        final var storage = mock(CameraEffectsStorage.class);
++        doReturn(storage).when(user).get(CameraEffectsStorage.class);
++        for (final var packet : List.of(ClientboundBedrockPackets.CAMERA_PRESETS, ClientboundBedrockPackets.CAMERA_SPLINE,
++                ClientboundBedrockPackets.CAMERA_INSTRUCTION, ClientboundBedrockPackets.CAMERA_AIM_ASSIST,
++                ClientboundBedrockPackets.CAMERA_AIM_ASSIST_PRESETS, ClientboundBedrockPackets.CAMERA_AIM_ASSIST_ACTOR_PRIORITY,
++                ClientboundBedrockPackets.CAMERA_SHAKE, ClientboundBedrockPackets.CONTROL_SCHEME_SET)) {
++            final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++            verify(protocol).registerClientbound(eq(packet), isNull(), handler.capture());
++            final var b = Unpooled.buffer();
++            try {
++                if (packet != ClientboundBedrockPackets.CONTROL_SCHEME_SET) {
++                    b.writeByte(1);
++                }
++                final var wrapper = new PacketWrapperImpl(packet, b, user);
++                handler.getValue().handle(wrapper);
++                assertTrue(wrapper.isCancelled());
++            } finally {
++                b.release();
++            }
++        }
++        verifyNoInteractions(storage);
++    }
++
++    @Test
 +    void controlSchemeHandlerRetainsEveryRawByteAndRejectsTrailingFieldsBeforeMutation() throws Exception {
 +        final var protocol = mock(BedrockProtocol.class);
 +        CameraPackets.register(protocol);
@@ -1932,7 +1918,7 @@ index 0000000000000000000000000000000000000000..0afdb678d12eb270b0128c9645de360a
 +        }
 +        final var trailing = Unpooled.buffer().writeByte(1).writeByte(2);
 +        try {
-+            assertThrows(IllegalArgumentException.class, () -> handler.getValue().handle(new PacketWrapperImpl(ClientboundBedrockPackets.CONTROL_SCHEME_SET, trailing, user)));
++            handler.getValue().handle(new PacketWrapperImpl(ClientboundBedrockPackets.CONTROL_SCHEME_SET, trailing, user));
 +            assertEquals(255, storage.controlScheme());
 +        } finally {
 +            trailing.release();

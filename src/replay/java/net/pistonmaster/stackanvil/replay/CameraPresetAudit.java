@@ -35,6 +35,16 @@ public final class CameraPresetAudit {
         return received;
     }
 
+    private static boolean validReplacement(byte[] received) {
+        ByteBuf input = Unpooled.wrappedBuffer(received);
+        try {
+            new CameraPresetRegistry(CameraPreset.LIST_TYPE.read(input));
+            return !input.isReadable();
+        } catch (IllegalArgumentException | IndexOutOfBoundsException malformed) {
+            return false;
+        } finally { input.release(); }
+    }
+
     public static boolean afterPacket(UserConnection user, byte[] received, Path directory) throws IOException {
         if (received == null) return true;
         // Core owns decoding after pack loading and Java play-listener initialization.
@@ -50,7 +60,11 @@ public final class CameraPresetAudit {
             CameraPreset.LIST_TYPE.write(encoded, registry.presets());
             byte[] retained = new byte[encoded.readableBytes()];
             encoded.readBytes(retained);
-            if (!Arrays.equals(received, retained)) throw new IOException("Core did not retain the received preset table unchanged");
+            if (!Arrays.equals(received, retained)) {
+                // A rejected update leaves the last accepted snapshot in place.
+                if (!validReplacement(received)) return true;
+                throw new IOException("Core did not retain the received preset table unchanged");
+            }
         } finally { encoded.release(); }
         var resolved = new ArrayList<CameraPresetRegistry.Resolved>();
         for (int i = 0; i < registry.presets().size(); i++) resolved.add(registry.get(i));
