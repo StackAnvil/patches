@@ -10,12 +10,10 @@ This library does not run Bedrock screen scripts or distribute game assets.
 
 ## Use the published libraries
 
-The repository URL pins the Maven layout for 0.1.0 to its publication commit.
-
 ```kotlin
 repositories {
     mavenCentral()
-    maven("https://raw.githubusercontent.com/StackAnvil/maven/3f396f59836fd885c065073af714547d7e209fb7/site/") {
+    maven("https://stackanvil-maven.pistonmaster.net/") {
         content { includeGroup("net.pistonmaster.stackanvil") }
     }
     maven("https://libraries.minecraft.net/")
