@@ -60,6 +60,15 @@ high-surrogate continuation and lone low-surrogate bytes. Keep C-string
 termination and case-sensitive names, with valid script casing handled by
 client bindings. Direct and ViaProxy share the same core hash implementation.
 
+Protocol 2259 ends SpawnParticleEffect with the optional Molang
+variables. Discard incomplete packets and unexpected trailers before
+building a Java particle or wrapping its fallback bytes. Reject invalid
+coordinates after resolving actor offsets, since finite inputs can
+overflow on addition.
+
+The Bedrock 1.26.70.3 receiver at 0x143ef15f0 checks the dimension,
+uses -1 for world effects and requires a resolved actor otherwise.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MolangVariables.java b/src/main/java/net/raphimc/viabedrock/api/model/MolangVariables.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..4ae1e124875686d25b7414fd0b7a2039f59cc1ef
@@ -463,10 +472,10 @@ index 0000000000000000000000000000000000000000..d12684c6edbccbbe5cec5dbbd8d65f3a
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/SpawnParticleEffect.java b/src/main/java/net/raphimc/viabedrock/protocol/model/SpawnParticleEffect.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3c8f910e8cfc35729cdef35fd581930f4c5d8eb
+index 0000000000000000000000000000000000000000..12c93e43987a7f19c59593f7ee07263bff9b0326
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/SpawnParticleEffect.java
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,67 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -526,18 +535,27 @@ index 0000000000000000000000000000000000000000..a3c8f910e8cfc35729cdef35fd581930
 +
 +    /** A missing attached actor is a no-op; world-space effects do not require one. */
 +    public Position3f resolvePosition(final Position3f actorOrigin) {
-+        if (this.actorUniqueId == WORLD) {
-+            return this.position;
++        if (this.actorUniqueId != WORLD && actorOrigin == null) {
++            return null;
 +        }
-+        return actorOrigin == null ? null : actorOrigin.add(this.position);
++        final Position3f resolved = this.actorUniqueId == WORLD ? this.position : actorOrigin.add(this.position);
++        return Float.isFinite(resolved.x()) && Float.isFinite(resolved.y()) && Float.isFinite(resolved.z()) ? resolved : null;
 +    }
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-index 44b5987dd01f431424466d68a88f3e7ad23b4a08..beca635f4e6e1f5a636478274b442474e86b2840 100644
+index 44b5987dd01f431424466d68a88f3e7ad23b4a08..a61b3c7557a4155769767d86b545f58c07c44f0d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-@@ -36,7 +36,10 @@ import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
+@@ -26,6 +26,7 @@ import com.viaversion.viaversion.api.minecraft.Particle;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import com.viaversion.viaversion.util.Key;
+ import net.pistonmaster.cubeconverter.resource.LanguageTable;
+@@ -36,7 +37,10 @@ import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
  import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
  import net.raphimc.viabedrock.api.model.entity.Entity;
  import net.raphimc.viabedrock.api.util.MathUtil;
@@ -548,12 +566,22 @@ index 44b5987dd01f431424466d68a88f3e7ad23b4a08..beca635f4e6e1f5a636478274b442474
  import net.raphimc.viabedrock.api.util.TextUtil;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
-@@ -123,34 +126,61 @@ public final class WorldEffectPackets {
+@@ -123,34 +127,71 @@ public final class WorldEffectPackets {
              }
          });
          protocol.registerClientbound(ClientboundBedrockPackets.SPAWN_PARTICLE_EFFECT, ClientboundPackets26_4.LEVEL_PARTICLES, wrapper -> {
 -            final Dimension dimension = Dimension.getByValue(wrapper.read(Types.BYTE)); // dimension
-+            final SpawnParticleEffect effect = wrapper.read(SpawnParticleEffect.TYPE);
++            final SpawnParticleEffect effect;
++            try {
++                effect = wrapper.read(SpawnParticleEffect.TYPE);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException | IllegalArgumentException malformed) {
++                wrapper.cancel();
++                return;
++            }
 +            final Dimension dimension = Dimension.getByValue(effect.dimension());
              if (dimension != wrapper.user().get(ChunkTracker.class).getDimension()) {
                  wrapper.cancel();
@@ -851,10 +879,10 @@ index 0000000000000000000000000000000000000000..a71d22cc0dc5bc664cfef24e09bceb5b
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/SpawnParticleEffectTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/SpawnParticleEffectTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba461352bf38519709f983e90b342e9539eab9f0
+index 0000000000000000000000000000000000000000..03775004c85d3bfa4f40fbf5e20256a9dbecea7b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/model/SpawnParticleEffectTest.java
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,133 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -875,17 +903,51 @@ index 0000000000000000000000000000000000000000..ba461352bf38519709f983e90b342e95
 +package net.raphimc.viabedrock.protocol.model;
 +
 +import com.google.gson.JsonParser;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.ByteBufUtil;
 +import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.packet.WorldEffectPackets;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +
 +import java.util.HexFormat;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.*;
 +
 +class SpawnParticleEffectTest {
++
++    @Test
++    void malformedEffectsCannotReachWorldLookupOrLeakBytesIntoJavaParticles() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        WorldEffectPackets.register(protocol);
++        final var packet = ClientboundBedrockPackets.SPAWN_PARTICLE_EFFECT;
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(packet), eq(ClientboundPackets26_4.LEVEL_PARTICLES), handler.capture());
++        final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
++        for (final byte[] tail : new byte[][]{{}, {1, 4, 123}, {0, 1}}) {
++            final var buffer = Unpooled.buffer();
++            try {
++                SpawnParticleEffect.TYPE.write(buffer, new SpawnParticleEffect(0, -1, Position3f.ZERO, "test:spark", null));
++                buffer.writerIndex(buffer.writerIndex() - 1).writeBytes(tail);
++                final var wrapper = new PacketWrapperImpl(packet, buffer, user);
++                handler.getValue().handle(wrapper);
++                assertTrue(wrapper.isCancelled());
++            } finally {
++                buffer.release();
++            }
++        }
++        verify(user, never()).get(ChunkTracker.class);
++    }
 +
 +    @Test
 +    void readsNativeFieldOrderAndPreservesTypedNestedVariables() {
@@ -929,6 +991,15 @@ index 0000000000000000000000000000000000000000..ba461352bf38519709f983e90b342e95
 +                }
 +            }
 +        }
++    }
++
++    @Test
++    void rejectsNonFiniteWorldCoordinatesAndOverflowingActorOffsets() {
++        final var world = new SpawnParticleEffect(0, -1, new Position3f(0, Float.NaN, 0), "test:spark", null);
++        assertNull(world.resolvePosition(null));
++        final var offset = new Position3f(Float.MAX_VALUE, 0, 0);
++        final var attached = new SpawnParticleEffect(0, 8, offset, "test:spark", null);
++        assertNull(attached.resolvePosition(offset));
 +    }
 +
 +    @Test
