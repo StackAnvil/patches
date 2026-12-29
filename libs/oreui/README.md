@@ -32,7 +32,11 @@ The native JAR contains HarfBuzz for Linux, macOS and Windows on x64 and arm64.
 
 ## Build and test
 
-Use JDK 25. Run `./gradlew build` for both Java modules or
+StackAnvil uses Gradle composite builds. Change the library and its consuming patch in one PR.
+Run `bun run build viafabricplus-bedrock` from the repository root to test both together.
+Standalone upstream builds use the published Maven dependencies.
+
+For a library-only build, use JDK 25 and change to `libs/oreui`. Run `./gradlew build` for both Java modules or
 `./gradlew :oreui-core:build --configure-on-demand` for the core alone.
 Run `./gradlew publishToMavenLocal` to install the two Java artifacts locally
 under `net.pistonmaster.stackanvil`.
@@ -58,16 +62,13 @@ The original notices remain in the sources. See [LICENSE](LICENSE) and
 [HarfBuzz licensing](oreui-native/COPYING).
 
 
-## Stage a Maven release
+## Development builds
 
-Run the native workflow and merge its six verified artifact directories.
-Pass the directory containing the combined `assets/` tree to Gradle.
+CI builds and tests the native engine for six platforms. It stages the three Maven modules after the add-on passes.
+The Maven publisher imports successful main builds hourly. The version uses the Git tree ID of this directory.
+Run `git rev-parse HEAD:libs/oreui` and prefix the result with `0.1.1-dev.` to get the exact version.
+Identical trees reuse the same version. The stable example above remains pinned.
 
-```sh
-./gradlew -PoreUiEngines=/absolute/path/to/engines publishAllPublicationsToStagingRepository
-```
-
-Verify all six manifests and libraries before copying the generated
-`build/maven/` tree into [StackAnvil/maven](https://github.com/StackAnvil/maven).
-Use a new version for each release. Version 0.1.0 reuses the engines from
-StackAnvil 0.10.14 with the same HarfBuzz and compatibility patch digests.
+To stage the modules locally, merge the six engine directories into one directory that contains `assets/`.
+Run `./gradlew -PoreUiEngines=/absolute/path/to/engines publishAllPublicationsToStagingRepository`.
+Gradle writes the files to `build/maven/`.

@@ -4,7 +4,7 @@ This module applies the Bedrock 1.26.60.5 layout policy to HarfBuzz 14.3.0.
 It rounds signed anchors separately and preserves variation-device admission and scaling.
 It uses FreeType callbacks from Java.
 
-Use CMake 3.24 or newer, Git and a C++ compiler. From the repository root, run
+Use CMake 3.24 or newer, Git and a C++ compiler. From `libs/oreui`, run
 
 ```sh
 cmake -S oreui-native -B build/native -DCMAKE_BUILD_TYPE=Release
