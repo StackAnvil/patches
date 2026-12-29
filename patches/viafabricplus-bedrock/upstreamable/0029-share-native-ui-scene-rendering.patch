@@ -96,6 +96,17 @@ line added ten. Leave oversized or unavailable panels to the host.
 
 Classify supported material feature combinations independently of the graphics API.
 
+Bedrock 1.26.70.3 reads gradient_direction in 0x145e60d60 and
+routes the exact horizontal value to the other fill path at
+0x14e63cf80. Rotate the unit square before the control transform
+so a wide gradient still covers the same rectangle and applies
+control opacity to both endpoint colors.
+
+Both fill paths at 0x141c3f060 and 0x141c3ed10 truncate RGBA
+channels. A local red to blue control at half opacity reached 127
+over black on Bedrock but 128 with the image color conversion.
+Use the existing truncating channel conversion for gradients.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index da4a499e915d7c53ee8690d6700bae0b336f46e5..8a3f3337af87d4530af6001dc33be5aa14a00ef7 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -5606,10 +5617,10 @@ index 0000000000000000000000000000000000000000..e62b1ad53e9391acb1cfa56158aaf34c
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..040612ff975430fc8aa0b9ef0611dcf6219fb39c
+index 0000000000000000000000000000000000000000..f3ca3711265a99a2a93093742cafea399e7a7596
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,459 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -5911,10 +5922,13 @@ index 0000000000000000000000000000000000000000..040612ff975430fc8aa0b9ef0611dcf6
 +        }
 +    }
 +
-+    /**
-+     * Fills the control from color1 at the top to color2 at the bottom. The vanilla death screen uses
-+     * [0.313, 0, 0, 0.37] to [0.5, 0.188, 0.188, 0.627], Java's own death gradient 0x60500000 to 0xA0803030.
-+     */
++    private static int gradientColor(final NativeUiColor color, final float alpha) {
++        // Both native gradient paths truncate each channel after applying the control opacity.
++        return textChannel(color.alpha() * alpha) << 24 | textChannel(color.red()) << 16
++            | textChannel(color.green()) << 8 | textChannel(color.blue());
++    }
++
++    /** Gradients run from top to bottom unless the pack asks for a horizontal fill. */
 +    static void gradient(final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box, final float alpha) {
 +        final var bounds = box.bounds();
 +        if (bounds.width() <= 0 || bounds.height() <= 0) return;
@@ -5922,8 +5936,11 @@ index 0000000000000000000000000000000000000000..040612ff975430fc8aa0b9ef0611dcf6
 +        try {
 +            graphics.pose().translate(bounds.x(), bounds.y());
 +            graphics.pose().scale(bounds.width(), bounds.height());
-+            graphics.fillGradient(0, 0, 1, 1, NativeUiColor.parse(box.node().get("color1")).argb(alpha),
-+                NativeUiColor.parse(box.node().get("color2")).argb(alpha));
++            // Rotate the unit square around its center before scaling to the control bounds.
++            if (box.node().string("gradient_direction", "vertical").equals("horizontal"))
++                graphics.pose().translate(0, 1).rotate((float) (-Math.PI / 2));
++            graphics.fillGradient(0, 0, 1, 1, gradientColor(NativeUiColor.parse(box.node().get("color1")), alpha),
++                gradientColor(NativeUiColor.parse(box.node().get("color2")), alpha));
 +        } finally {
 +            graphics.pose().popMatrix();
 +        }
@@ -13896,10 +13913,10 @@ index 0000000000000000000000000000000000000000..14895fb259ed16302e7134c914a76b99
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRendererTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRendererTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..189b82d6d2870f2082aa6ab1c0ac9d95a745c485
+index 0000000000000000000000000000000000000000..3733137e25222be429b5ca5cb6831d87ce22f9c4
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRendererTest.java
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,302 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -13973,6 +13990,30 @@ index 0000000000000000000000000000000000000000..189b82d6d2870f2082aa6ab1c0ac9d95
 +        verify(images).draw(eq(graphics), argThat(box -> box.bounds().equals(new NativeUiLayout.Rect(124, 82, 61, 18))),
 +            eq(0xFFFFFFFF), eq(animations));
 +        verify(graphics).text(font, text, 129, 87, 0xFFFFFFFF, false);
++    }
++
++    @Test
++    void horizontalGradientPlacesTheFirstColorOnTheLeftAndKeepsTheControlBounds() {
++        final var node = NativeUiScene.parse("""
++            {"format":2,"root":{"type":"custom","renderer":"gradient_renderer","gradient_direction":"horizontal",
++            "color1":[1,0.5,0],"color2":[0,0,1,0.5]}}
++            """, Set.of()).root();
++        final var bounds = new NativeUiLayout.Rect(16, 8, 120, 32);
++        final var box = new NativeUiLayout.Box(node, bounds, bounds, null, null, 0, List.of());
++        final var graphics = mock(GuiGraphicsExtractor.class);
++        final var pose = new Matrix3x2fStack(4);
++        when(graphics.pose()).thenReturn(pose);
++        doAnswer(call -> {
++            assertEquals(16F, pose.m20(), 0.001F);
++            assertEquals(40F, pose.m21(), 0.001F);
++            assertEquals(136F, pose.m20() + pose.m10(), 0.001F);
++            assertEquals(8F, pose.m21() + pose.m01(), 0.001F);
++            return null;
++        }).when(graphics).fillGradient(0, 0, 1, 1, 0x7FFF7F00, 0x3F0000FF);
++
++        NativeUiRenderer.gradient(graphics, box, 0.5F);
++        verify(graphics).fillGradient(0, 0, 1, 1, 0x7FFF7F00, 0x3F0000FF);
++        assertEquals(0F, pose.m20());
 +    }
 +
 +    @Test
