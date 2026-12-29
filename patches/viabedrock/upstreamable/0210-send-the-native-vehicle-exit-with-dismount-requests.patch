@@ -14,32 +14,39 @@ the interact. Bedrock 1.26.60.5 captures of stationary boats and
 minecarts try the vehicle position offset by one block north, south,
 north-east, south-east, north-west, south-west, east and west, then the
 vehicle position itself. The order does not change with vehicle or rider
-yaw. Offsets keep the vehicle's exact x and z. A spot needs a floor in
-the vehicle's block layer, either that block's collision top or a full
-block below an empty one, and the player's collision box must fit. A
-slab floor raises the exit by half a block. A full block or a drop
-rejects the spot.
+yaw. Offsets keep the vehicle's exact x and z. Prefer a floor in
+the vehicle's block layer, including the top of a full block below.
+Only use the top of a full block in that layer if no lower spot fits.
 
-Send that position with the request and place the player there when the
-unlink arrives. Server-initiated unlinks keep the vehicle position.
+On BDS 1.26.71.1, Bedrock 1.26.70.3 left a boat at x 6.3, z 1.5
+in deep water for the northeast bank at x 7.3, z 0.5. Adding a lower
+floor to the northwest moved the exit there, even though northeast
+comes first. A two-block bank left the rider over the hull. When no
+spot fits, retain the boat's seated fallback 0.3 above its position.
+Other vehicles without a known fallback send no exit.
 
-Evidence: InteractPacket vtable 0x14f159990. A runtime trace shows the
-dismount request built at 0x14694eb20, which copies the exit from its
-third argument into the packet with action 3. Head-height obstacle
-trials on BDS 1.26.66.1 established the order and floor rule.
-
-When no spot fits, as on open water, a native boat rider sends its seated
-position, 0.301 above the boat in the boat's column (eye 1.921 above it in
-boxed-in trials). Without a request Java left the player inside the hull, so it
-fell through the boat. Other vehicles have no capture and send no exit.
+InteractPacket action 3 at 0x1477160f0 copies its third argument to
+the packet. Boat and minecart captures show a clearance of 0.001 in
+that request. Keep it separate from the position after unlink so
+the player stands on the floor.
 
 Bedrock 1.26.70.3 sent no raw sneak edges while seated in a minecart
 on BDS 1.26.71.1, including when a dismount lock blocked the exit.
 Consume passenger Shift events even without a stop-riding request.
 Retain the existing hold latch for the ticks after an accepted exit.
 
+The first unmounted PlayerAuthInput also carries the interact height.
+Both shallow and deep water trials lost the extra 0.001 when the rider
+settled on the floor. Use the request eye until unlink and keep the
+floor position for placement.
+
+A strict BDS run with a lower floor northwest of the boat exposed an
+old-seat movement between two reports at the correct exit. The server
+then moved the rider back into the hull. Hold the correction until Java
+acknowledges its signed teleport ID, as for other position sync waits.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 7a1d157e5d20ec7e4c807de59277a98d829bcac3..abbc5cc792d72032337437afeaad0a0fb4aeff82 100644
+index 7a1d157e5d20ec7e4c807de59277a98d829bcac3..68534198407b8eede022eaed934a39507c96b725 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -26,6 +26,7 @@ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -110,11 +117,11 @@ index 7a1d157e5d20ec7e4c807de59277a98d829bcac3..abbc5cc792d72032337437afeaad0a0f
 +            final Entity vehicle = entityTracker == null ? null : entityTracker.getEntityByRid(this.mountRuntimeId);
 +            this.requestDismount(vehicle == null ? null : this.dismountExit(vehicle));
 +            this.dismountSneakHeld = true;
-+        }
+         }
 +        final boolean held = this.dismountSneakHeld;
 +        if (held && !rawSneaking && !this.inputFlags.contains(InputFlag.SHIFT)) {
 +            this.dismountSneakHeld = false;
-         }
++        }
 +        return held;
 +    }
 +
@@ -124,7 +131,7 @@ index 7a1d157e5d20ec7e4c807de59277a98d829bcac3..abbc5cc792d72032337437afeaad0a0f
      }
  
      public void sendPlayerPositionPacketToClient(final Set<Relative> relatives) {
-@@ -578,10 +610,84 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -578,18 +610,100 @@ public class ClientPlayerEntity extends PlayerEntity {
              return;
          }
  
@@ -151,11 +158,13 @@ index 7a1d157e5d20ec7e4c807de59277a98d829bcac3..abbc5cc792d72032337437afeaad0a0f
 +    }
 +
 +    private void requestDismount(final Position3f exit) {
-+        this.sendDismountRequest(exit == null ? null : exit.add(0F, this.eyeOffset(), 0F));
++        // The interact and initial input include a small clearance. The unlink places the player on the floor.
++        final Position3f eye = exit == null ? null : exit.add(0F, this.eyeOffset() + 0.001F, 0F);
++        this.sendDismountRequest(eye);
 +        this.requestedDismount = true;
 +        this.requestedDismountExit = exit;
-+        if (exit != null) {
-+            this.setPosition(exit.add(0F, this.eyeOffset(), 0F));
++        if (eye != null) {
++            this.setPosition(eye);
 +        }
 +    }
 +
@@ -212,7 +221,22 @@ index 7a1d157e5d20ec7e4c807de59277a98d829bcac3..abbc5cc792d72032337437afeaad0a0f
      }
  
      public void scheduleDismountPositionCorrection() {
-@@ -638,18 +744,23 @@ public class ClientPlayerEntity extends PlayerEntity {
+         final PacketWrapper playerPosition = PacketWrapper.create(ClientboundPackets26_4.PLAYER_POSITION, this.user);
+-        this.writePlayerPositionPacketToClient(playerPosition, Relative.union(Relative.ROTATION, Relative.VELOCITY), true);
++        this.writeDismountPositionCorrection(playerPosition);
+         playerPosition.scheduleSend(BedrockProtocol.class);
+     }
+ 
++    void writeDismountPositionCorrection(final PacketWrapper playerPosition) {
++        // A final Java movement from the old seat can arrive before the client applies the unlink.
++        this.waitingForPositionSync = true;
++        this.writePlayerPositionPacketToClient(playerPosition, Relative.union(Relative.ROTATION, Relative.VELOCITY), true);
++    }
++
+     public boolean isShieldBlocking() {
+         return this.shieldBlockingHand != null;
+     }
+@@ -638,18 +752,23 @@ public class ClientPlayerEntity extends PlayerEntity {
                  : Position3f.ZERO;
          this.predictedVehicleRuntimeId = vehicle.runtimeId();
          this.previousVehiclePosition = vehicle.position();
@@ -238,10 +262,10 @@ index 7a1d157e5d20ec7e4c807de59277a98d829bcac3..abbc5cc792d72032337437afeaad0a0f
          super.setMountEntityRuntimeId(runtimeId);
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7407e207a596833ef04f364399ca4b6675d0a289
+index 0000000000000000000000000000000000000000..50477c72bb6a588fb8e255ee7f13b7330772cfde
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,210 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -274,9 +298,9 @@ index 0000000000000000000000000000000000000000..7407e207a596833ef04f364399ca4b66
 + * The order follows the vehicle's horizontal motion. Native 1.26.60.5 boats pushed east, west, south and north on ice
 + * first tried the block clockwise of the motion (south, north, west and east), then counter-clockwise, the two rear
 + * diagonals, the two front diagonals, behind, ahead, and finally the seat itself. A stationary boat or minecart uses
-+ * the west order (north, south, north-east, south-east, north-west, south-west, east, west), whatever its yaw. The offsets keep the vehicle's exact x and z. A spot needs a floor in the vehicle's block layer: the collision
-+ * top of that block, or the block below when it is empty. A full block or a missing floor rejects the spot. The player's
-+ * collision box must also fit there.
++ * the west order (north, south, north-east, south-east, north-west, south-west, east, west), whatever its yaw.
++ * Keep the vehicle's exact x and z. Prefer a floor in its block layer, including the top of a full block below.
++ * When none fits, the rider can step onto a bank one layer higher. Both exits need room for the player's collision box.
 + * <p>
 + * The search starts at the rider's seat rather than the vehicle center. A native horse capture (yaw -90) left from x 50.3
 + * beside a horse at x 50.5, which is its {@code minecraft:rideable} seat {@code [0, 1.1, -0.2]} turned by the vehicle yaw.
@@ -284,7 +308,7 @@ index 0000000000000000000000000000000000000000..7407e207a596833ef04f364399ca4b66
 +public final class VehicleDismount {
 +
 +    private static final float CONTACT_TOLERANCE = 1.0E-5F;
-+    private static final float BOAT_SEATED_FEET = 0.301F;
++    private static final float BOAT_SEATED_FEET = 0.3F;
 +    private static final Set<String> BOATS = Set.of("minecraft:boat", "minecraft:chest_boat");
 +
 +    /**
@@ -341,23 +365,27 @@ index 0000000000000000000000000000000000000000..7407e207a596833ef04f364399ca4b66
 +    public static Position3f exit(final Position3f vehicle, final Position3f motion, final float width, final float height,
 +                                  final ActorStepSounds.ShapeLookup shapes) {
 +        final int layer = floor(vehicle.y());
++        Position3f bank = null;
 +        for (final int[] offset : offsets(motion)) {
 +            final float x = vehicle.x() + offset[0];
 +            final float z = vehicle.z() + offset[1];
 +            final float floorHeight = floorHeight(shapes, floor(x), layer, floor(z));
-+            if (Float.isInfinite(floorHeight) || floorHeight >= 1F) {
++            if (Float.isInfinite(floorHeight) || floorHeight > 1F || (floorHeight == 1F && bank != null)) {
 +                continue;
 +            }
 +            final float y = layer + floorHeight;
 +            if (fits(shapes, x - width / 2F, y, z - width / 2F, x + width / 2F, y + height, z + width / 2F)) {
-+                return new Position3f(x, y, z);
++                if (floorHeight < 1F) {
++                    return new Position3f(x, y, z);
++                }
++                bank = new Position3f(x, y, z);
 +            }
 +        }
-+        return null;
++        return bank;
 +    }
 +
 +    /**
-+     * The exit a native boat rider sends when no spot fits, for example on open water: its seated position, 0.301 above
++     * The exit a native boat rider sends when no spot fits, for example on open water: its seated position, 0.3 above
 +     * the boat's position in the boat's own column. Native 1.26.60.5 sent an eye position 1.921 above the boat in two
 +     * boxed-in trials on stone and 1.919 above a bobbing boat on water. Other vehicles have no native capture and send no
 +     * exit.
@@ -574,12 +602,79 @@ index 67e7c2b5f0b87182499ceb4945b7c865861606cb..3ddd6e26c7b869624ac957576a9def4f
                  this.clientPlayerEntity.scheduleDismountPositionCorrection();
              }
              return;
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerTeleportTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerTeleportTest.java
+index 6c16328f0a9b1d2f44e7a719787968b6c6c2d2c9..1c3d2e08ca4377a34aadb92e9e3037ba1778bb67 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerTeleportTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerTeleportTest.java
+@@ -22,15 +22,19 @@ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import net.raphimc.viabedrock.api.model.PlayerCorrection;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerAuthInputData;
+ import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.lang.reflect.Proxy;
++import java.util.List;
+ import java.util.UUID;
+ 
++import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+@@ -69,24 +73,23 @@ class ClientPlayerTeleportTest {
+     }
+ 
+     @Test
+-    void localCorrectionRequiresTheExactSignedAcknowledgement() throws ReflectiveOperationException {
++    void dismountRejectsOldSeatMovementUntilTheExactSignedAcknowledgement() {
+         final ClientPlayerEntity player = player();
+         player.setInitiallySpawned();
+         player.setPosition(new Position3f(3F, 64F, 5F));
+-        final var waiting = ClientPlayerEntity.class.getDeclaredField("waitingForPositionSync");
+-        waiting.setAccessible(true);
+-        waiting.setBoolean(player, true);
+         final PacketWrapper correction = new PacketWrapperImpl(ClientboundPackets26_4.PLAYER_POSITION, null, null);
+-        player.writePlayerPositionPacketToClient(correction, Relative.ROTATION, true);
++        player.writeDismountPositionCorrection(correction);
+         final int id = correction.get(Types.VAR_INT, 0);
+         assertTrue(id < 0);
+         player.confirmTeleport(-id);
+         player.confirmTeleport(0);
+         player.confirmTeleport(Integer.MIN_VALUE);
+-        assertTrue(waiting.getBoolean(player));
++        player.updatePlayerPosition(4D, 64D, 6D, (short) 0);
++        assertEquals(new Position3f(3F, 64F, 5F), player.position());
+         assertFalse(player.authInputData().contains(PlayerAuthInputData.HandledTeleport));
+         player.confirmTeleport(id);
+-        assertFalse(waiting.getBoolean(player));
++        player.updatePlayerPosition(4D, 64D, 6D, (short) 0);
++        assertEquals(new Position3f(4F, 64F + player.eyeOffset(), 6F), player.position());
+         assertFalse(player.authInputData().contains(PlayerAuthInputData.HandledTeleport));
+         player.confirmTeleport(-id);
+         assertFalse(player.authInputData().contains(PlayerAuthInputData.HandledTeleport));
+@@ -141,8 +144,10 @@ class ClientPlayerTeleportTest {
+     }
+ 
+     private static ClientPlayerEntity player() {
++        final ChannelStorage channels = new ChannelStorage();
++        channels.addChannels(List.of(PlayerCorrection.CHANNEL));
+         final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
+-                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> null);
++                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> method.getName().equals("get") && args[0] == ChannelStorage.class ? channels : null);
+         return new ClientPlayerEntity(user, 1, UUID.randomUUID(), new PlayerAbilities(1, (byte) 0, (byte) 0));
+     }
+ 
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bc59670c8cb59ca327cec108040ee87ee472fabb
+index 0000000000000000000000000000000000000000..2521bff160847d9e3ac6db832a33761452cf6566
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,148 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -648,6 +743,17 @@ index 0000000000000000000000000000000000000000..bc59670c8cb59ca327cec108040ee87e
 +    }
 +
 +    @Test
++    void deepWaterUsesTheBankOnlyWhenTheLowerFloorIsUnreachable() {
++        final Position3f boat = new Position3f(6.3F, 79.98F, 1.5F);
++        final Map<BlockPosition, float[]> world = new HashMap<>();
++        world.put(new BlockPosition(7, 79, 0), FULL);
++        assertEquals(new Position3f(7.3F, 80F, 0.5F), VehicleDismount.exit(boat, Position3f.ZERO, 0.6F, 1.8F, lookup(world)));
++
++        world.put(new BlockPosition(5, 78, 0), FULL);
++        assertEquals(new Position3f(5.3F, 79F, 0.5F), VehicleDismount.exit(boat, Position3f.ZERO, 0.6F, 1.8F, lookup(world)));
++    }
++
++    @Test
 +    void keepsTheVehiclesExactHorizontalPosition() {
 +        final Position3f exit = VehicleDismount.exit(new Position3f(50.7F, 101.375F, 53.7F), Position3f.ZERO, 0.6F, 1.8F, lookup(floor()));
 +        assertEquals(new Position3f(50.7F, 101F, 52.7F), exit);
@@ -688,7 +794,7 @@ index 0000000000000000000000000000000000000000..bc59670c8cb59ca327cec108040ee87e
 +        }
 +        assertNull(exit(world));
 +        final Position3f exit = VehicleDismount.fallback("minecraft:boat", BOAT);
-+        assertEquals(103.296F, exit.y() + 1.62F, 1.0E-3F);
++        assertEquals(101.675F, exit.y(), 1.0E-4F);
 +        assertEquals(BOAT.x(), exit.x());
 +        assertEquals(BOAT.z(), exit.z());
 +        assertNull(VehicleDismount.fallback("minecraft:horse", BOAT));
@@ -718,7 +824,7 @@ index 0000000000000000000000000000000000000000..bc59670c8cb59ca327cec108040ee87e
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
-index 377d230690df30b8367e17b3034dfc1455f1ddfe..bbb6e65db186f4eab903ec5fd32bb0aaf9baf589 100644
+index 377d230690df30b8367e17b3034dfc1455f1ddfe..97b7161d8ea383935798ddc08cfa21b83cd3cc74 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
 @@ -23,6 +23,7 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
@@ -778,7 +884,7 @@ index 377d230690df30b8367e17b3034dfc1455f1ddfe..bbb6e65db186f4eab903ec5fd32bb0aa
 +        // Native 1.26.60.5 answers a server unlink with its own stop-riding interact that carries the exit.
 +        tracker.applyEntityLink(link(boat.uniqueId(), player.uniqueId(), ActorLinkType.None));
 +
-+        assertEquals(List.of(new Position3f(50.5F, 102.62001F, 52.5F)), requests);
++        assertEquals(List.of(new Position3f(50.5F, 102.62101F, 52.5F)), requests);
 +        assertEquals(new Position3f(50.5F, 102.62001F, 52.5F), player.position());
 +        assertEquals(-1, player.mountEntityRuntimeId());
 +    }
@@ -815,7 +921,7 @@ index 377d230690df30b8367e17b3034dfc1455f1ddfe..bbb6e65db186f4eab903ec5fd32bb0aa
 +        // Native 1.26.60.5 left this boat one block from the 0.2 seat (z 86.7), where the server kept it; the -0.6 seat gave 85.9.
 +        tracker.applyEntityLink(link(boat.uniqueId(), player.uniqueId(), ActorLinkType.None));
 +
-+        assertEquals(List.of(new Position3f(60.5F, 101.375F + player.eyeOffset(), 87.7F)), requests);
++        assertEquals(List.of(new Position3f(60.5F, 101.375F + player.eyeOffset() + 0.001F, 87.7F)), requests);
 +        assertEquals(List.of(villager.uniqueId()), boat.passengers());
 +    }
 +
@@ -861,9 +967,9 @@ index 377d230690df30b8367e17b3034dfc1455f1ddfe..bbb6e65db186f4eab903ec5fd32bb0aa
 +        // Native 1.26.60.5 sends the interact on the press tick, and that tick's input already stands at the exit.
 +        player.setInputFlags(EnumSet.of(InputFlag.SHIFT));
 +        assertTrue(player.dismountOnSneakPress(true));
-+        assertEquals(List.of(eye), requests);
++        assertEquals(List.of(eye.add(0F, 0.001F, 0F)), requests);
 +        assertTrue(player.isLeavingVehicle());
-+        assertEquals(eye, player.position());
++        assertEquals(requests.getFirst(), player.position());
 +
 +        // The held key stays the dismount press after the unlink, through the tick that releases it.
 +        tracker.applyEntityLink(link(horse.uniqueId(), player.uniqueId(), ActorLinkType.None));
@@ -872,7 +978,7 @@ index 377d230690df30b8367e17b3034dfc1455f1ddfe..bbb6e65db186f4eab903ec5fd32bb0aa
 +        player.setInputFlags(EnumSet.noneOf(InputFlag.class));
 +        assertTrue(player.dismountOnSneakPress(false));
 +        assertFalse(player.dismountOnSneakPress(false));
-+        assertEquals(List.of(eye), requests);
++        assertEquals(List.of(eye.add(0F, 0.001F, 0F)), requests);
 +        assertEquals(eye, player.position());
 +    }
 +
@@ -901,7 +1007,7 @@ index 377d230690df30b8367e17b3034dfc1455f1ddfe..bbb6e65db186f4eab903ec5fd32bb0aa
 +        tracker.applyEntityLink(link(second.uniqueId(), player.uniqueId(), ActorLinkType.None));
 +        assertEquals(2, requests.size());
 +        assertEquals(new Position3f(80.3F, 102F + player.eyeOffset(), 12.5F), player.position());
-+        assertEquals(player.position(), requests.getLast());
++        assertEquals(player.position().add(0F, 0.001F, 0F), requests.getLast());
 +    }
 +
      @Test
