@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:52:02 +0100
+Subject: [PATCH] fix(world): validate single block updates before changing
+ terrain
+
+The old synchronized handler applied the change and acknowledged the position before reading the unique actor ID and sync message. A truncated update could therefore change the world even when decoding failed.
+
+Read the entire frame before touching the chunk tracker. Both packet types share the same state and layer fields. Protocol 2259 UpdateBlockSyncedPacketPayload adds two unsigned 64-bit values. Bedrock 1.26.70.3 queues the complete update at 0x143ef1060 and the plain variant at 0x143ef11e0. Keep Java block rendering unchanged for complete frames.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index dc56ba61b82acc35c6ccadb47a854b02c8046e2c..52e5b3fc41cc685cc49e16b33ffbcfd6b85f1b2c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -32,6 +32,7 @@ import com.viaversion.viaversion.api.protocol.packet.State;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+ import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.util.Key;
+ import com.viaversion.viaversion.libs.fastutil.ints.IntObjectPair;
+ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+@@ -90,17 +91,31 @@ import java.util.logging.Level;
+ 
+ public final class WorldPackets {
+ 
+-    private static final PacketHandler UPDATE_BLOCK_HANDLER = wrapper -> {
+-        final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
+-        final BlockPosition position = wrapper.get(Types.BLOCK_POSITION1_14, 0);
+-        final int blockState = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // block state
+-        wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // flags
+-        final int layer = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // layer
+-        if (layer < 0 || layer > 1) {
++    private static void updateBlock(final PacketWrapper wrapper, final boolean synced) {
++        final BlockPosition position;
++        final int blockState;
++        final int layer;
++        try {
++            position = wrapper.read(BedrockTypes.BLOCK_POSITION);
++            blockState = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
++            wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // flags
++            layer = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
++            if (synced) {
++                // Both fields belong to the update. A truncated event must not acknowledge a prediction.
++                wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // unique actor id
++                wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // actor sync message
++            }
++            if (layer < 0 || layer > 1 || wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                wrapper.cancel();
++                return;
++            }
++        } catch (final InformativeException malformed) {
+             wrapper.cancel();
+             return;
+         }
+ 
++        wrapper.write(Types.BLOCK_POSITION1_14, position);
++        final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
+         final boolean removedJukebox = layer == 0 && isJukebox(chunkTracker.getJavaBlockState(position));
+         final IntObjectPair<BlockEntity> remappedBlock = chunkTracker.handleBlockChange(position, layer, blockState);
+         if (remappedBlock == null) {
+@@ -121,7 +136,7 @@ public final class WorldPackets {
+             wrapper.cancel();
+             PacketFactory.sendJavaBlockEntityData(wrapper.user(), position, remappedBlock.value());
+         }
+-    };
++    }
+ 
+     static void writeRespawn(final PacketWrapper wrapper, final Dimension dimension, final ClientPlayerEntity clientPlayer,
+                              final boolean flat) {
+@@ -462,22 +477,8 @@ public final class WorldPackets {
+                 }
+             }
+         });
+-        protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_BLOCK, ClientboundPackets26_4.BLOCK_UPDATE, new PacketHandlers() {
+-            @Override
+-            protected void register() {
+-                map(BedrockTypes.BLOCK_POSITION, Types.BLOCK_POSITION1_14); // position
+-                handler(UPDATE_BLOCK_HANDLER);
+-            }
+-        });
+-        protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_BLOCK_SYNCED, ClientboundPackets26_4.BLOCK_UPDATE, new PacketHandlers() {
+-            @Override
+-            protected void register() {
+-                map(BedrockTypes.BLOCK_POSITION, Types.BLOCK_POSITION1_14); // position
+-                handler(UPDATE_BLOCK_HANDLER);
+-                read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+-                read(BedrockTypes.UNSIGNED_VAR_LONG); // block sync type
+-            }
+-        });
++        protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_BLOCK, ClientboundPackets26_4.BLOCK_UPDATE, wrapper -> updateBlock(wrapper, false));
++        protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_BLOCK_SYNCED, ClientboundPackets26_4.BLOCK_UPDATE, wrapper -> updateBlock(wrapper, true));
+         protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_SUB_CHUNK_BLOCKS, null, wrapper -> {
+             wrapper.cancel(); // Need multiple packets because offsets can go over chunk boundaries
+             final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SingleBlockUpdateTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SingleBlockUpdateTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f962cc97ac83d0b54da907e70cf64da269530776
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SingleBlockUpdateTest.java
+@@ -0,0 +1,99 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.google.common.collect.HashBiMap;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.libs.fastutil.ints.IntObjectImmutablePair;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.MappingOverrides;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.verifyNoInteractions;
++import static org.mockito.Mockito.when;
++
++class SingleBlockUpdateTest {
++
++    @Test
++    void incompleteActorUpdatesCannotChangeBlocksOrAcknowledgePredictions() throws Exception {
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        final var tracker = mock(ChunkTracker.class);
++        when(user.get(ChunkTracker.class)).thenReturn(tracker);
++        final var position = new BlockPosition(-3, 64, 11);
++        final var protocol = new BedrockProtocol() {
++            PacketWrapperImpl update(final ClientboundBedrockPackets type, final int... tail) throws Exception {
++                final var input = Unpooled.buffer();
++                try {
++                    BedrockTypes.BLOCK_POSITION.write(input, position);
++                    BedrockTypes.UNSIGNED_VAR_INT.write(input, 123);
++                    BedrockTypes.UNSIGNED_VAR_INT.write(input, 3);
++                    for (int value : tail) {
++                        input.writeByte(value);
++                    }
++                    final var packet = new PacketWrapperImpl(type, input, user);
++                    final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                    mapping.applyType(packet);
++                    mapping.handler().handle(packet);
++                    return packet;
++                } finally {
++                    input.release();
++                }
++            }
++        };
++        WorldPackets.register(protocol);
++        try (var mappings = new MappingOverrides()) {
++            mappings.set("javaBlockStates", HashBiMap.create());
++            final var synced = ClientboundBedrockPackets.UPDATE_BLOCK_SYNCED;
++            assertTrue(protocol.update(synced, 0, 7, 0x80).isCancelled());
++            assertTrue(protocol.update(synced, 0, 7, 2, 0).isCancelled());
++            assertTrue(protocol.update(ClientboundBedrockPackets.UPDATE_BLOCK, 1, 0).isCancelled());
++            assertTrue(protocol.update(synced, 2, 7, 1).isCancelled());
++            verifyNoInteractions(tracker);
++
++            when(tracker.handleBlockChange(position, 0, 123)).thenReturn(new IntObjectImmutablePair<>(456, null));
++            final var packet = protocol.update(synced, 0, 0x81, 1, 2);
++            assertEquals(ClientboundPackets26_4.BLOCK_UPDATE, packet.getPacketType());
++            assertEquals(position, packet.get(Types.BLOCK_POSITION1_14, 0));
++            assertEquals(456, packet.get(Types.VAR_INT, 0));
++            verify(tracker).observeBlockUpdates(List.of(position));
++
++            when(tracker.handleBlockChange(position, 1, 123)).thenReturn(new IntObjectImmutablePair<>(457, null));
++            final var water = protocol.update(ClientboundBedrockPackets.UPDATE_BLOCK, 1);
++            assertEquals(457, water.get(Types.VAR_INT, 0));
++        }
++    }
++
++}
