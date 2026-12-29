@@ -58,7 +58,7 @@ const lines = (prefix: string, changes: Record<number, string> = {}) =>
  * A Git repository of patches for one project. Patch 0001 changes note.txt, and patch 0002 adds
  * c.txt and changes note.txt further down, so editing 0001 rewrites 0002's blob hashes.
  */
-async function repositoryFixture({ deferred = false } = {}) {
+async function repositoryFixture({ deferred = false, gradle = "" } = {}) {
   const fixture = await mkdtemp(join(tmpdir(), "stackanvil-resolve-"));
   fixtures.push(fixture);
   const upstream = join(fixture, "upstream");
@@ -67,6 +67,7 @@ async function repositoryFixture({ deferred = false } = {}) {
   await git(["init", "-b", "main"], upstream);
   await identify(upstream);
   await commit(upstream, "note.txt", lines("n"), "chore(test): create base");
+  if (gradle) await commit(upstream, "build.gradle", gradle, "build: add dependencies");
   const baseSha = await git(["rev-parse", "HEAD"], upstream);
 
   const patches = join(project, "patches", "fixture");
@@ -156,6 +157,12 @@ test("stack resolve merges both sides' edits of one patch stack during a rebase"
   await cli(["stack", "sync", "fixture"]);
 
   await git(["checkout", "-b", "feature"], project);
+  await cli(["stack", "edit", "fixture", "0001-first.patch"]);
+  await git(
+    ["commit", "--amend", "-m", "feat(test): rename first", "-m", "Clarify its purpose."],
+    checkout,
+  );
+  await cli(["stack", "rebuild", "fixture"]);
   await editPatch("0002-second.patch", "c.txt", lines("c", { 11: "feature" }));
   await commit(checkout, "d.txt", "d\n", "feat(test): add d");
   await cli(["stack", "add", "fixture", "upstreamable"]);
@@ -177,6 +184,7 @@ test("stack resolve merges both sides' edits of one patch stack during a rebase"
   await git(["rebase", "--continue"], project);
 
   const series = JSON.parse(await readFile(join(patches, "series.json"), "utf8"));
+  expect(series.upstreamable[0].title).toBe("feat(test): rename first");
   expect(series.upstreamable.map(({ file }: { file: string }) => file)).toEqual([
     "0001-first.patch",
     "0002-second.patch",
@@ -249,6 +257,42 @@ test("pr deps names an earlier patch whose lines a patch needs", async () => {
 
   expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
     "patches/fixture/upstreamable/0001-first.patch (missing from prerequisites): note.txt",
+  );
+}, 600_000);
+
+test("pr deps ignores Gradle test setup removed from the upstream change", async () => {
+  const { cli, editPatch } = await repositoryFixture();
+  await cli(["stack", "sync", "fixture"]);
+  const build = 'dependencies {\n    testImplementation("fixture:1")\n}\n';
+  await editPatch("0001-first.patch", "build.gradle", build);
+  await editPatch("0002-second.patch", "build.gradle", build.replace("fixture:1", "fixture:2"));
+
+  expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
+    "uses lines from 0 earlier patches",
+  );
+}, 600_000);
+
+test("pr deps keeps the last context owner after dropping a test dependency", async () => {
+  const gradle = [
+    "dependencies {",
+    '    testImplementation("fixture:1")',
+    '    implementation("library:1")',
+    "}",
+    "",
+    "// upstream",
+    "",
+  ].join("\n");
+  const { cli, editPatch } = await repositoryFixture({ gradle });
+  await cli(["stack", "sync", "fixture"]);
+  const first = gradle.replace("// upstream", "// feature");
+  await editPatch("0001-first.patch", "build.gradle", first);
+  await editPatch(
+    "0002-second.patch",
+    "build.gradle",
+    first.replace("fixture:1", "fixture:2").replace("library:1", "library:2"),
+  );
+  expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
+    "0001-first.patch (missing from prerequisites): build.gradle",
   );
 }, 600_000);
 
@@ -368,4 +412,25 @@ test("local policy stays last when deferred and upstreamable patches are added",
   expect(await cli(["pr", "check", "fixture", "--patch", "local-policy.patch"], true)).toContain(
     "No upstreamable patch local-policy.patch",
   );
+}, 600_000);
+
+test("stack resolve keeps a line moved to a later patch when main edits that patch", async () => {
+  const { checkout, cli, editPatch, project } = await repositoryFixture();
+  await cli(["stack", "sync", "fixture"]);
+  await git(["checkout", "--detach"], project);
+  await editPatch("0001-first.patch", "note.txt", lines("n", { 6: "earlier" }));
+  const expected = lines("n", { 2: "first", 6: "earlier", 10: "second" });
+  await editPatch("0002-second.patch", "note.txt", expected);
+  await git(["commit", "-am", "refactor: move the first line to the second patch"], project);
+  const moved = await git(["rev-parse", "HEAD"], project);
+
+  await git(["checkout", "main"], project);
+  await cli(["stack", "sync", "fixture"]);
+  await editPatch("0002-second.patch", "c.txt", lines("c", { 2: "main" }));
+  await git(["commit", "-am", "fix: edit the second patch"], project);
+  await run("git", ["cherry-pick", moved], project, true);
+  await cli(["stack", "resolve"]);
+
+  expect(await readFile(join(checkout, "note.txt"), "utf8")).toBe(expected);
+  expect(await readFile(join(checkout, "c.txt"), "utf8")).toBe(lines("c", { 2: "main" }));
 }, 600_000);

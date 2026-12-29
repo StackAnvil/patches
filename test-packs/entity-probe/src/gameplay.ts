@@ -1398,6 +1398,19 @@ world.afterEvents.playerPlaceBlock.subscribe((event) => {
   active.fixture.placed = event.block;
 });
 
+define("inventory-to-hotbar", "inventory", async (player) => {
+  await prepareArena(player);
+  inventory(player).setItem(9, new ItemStack("minecraft:emerald", 4));
+  return {};
+}, player => {
+  const slots = inventory(player);
+  const target = slots.getItem(0);
+  const observed = { sourceEmpty: !slots.getItem(9), hotbar: target?.typeId === "minecraft:emerald" ? target.amount : 0,
+    total: countItem(slots, "minecraft:emerald") };
+  return { passed: observed.sourceEmpty && observed.hotbar === 4 && observed.total === 4,
+    observed, expected: { sourceEmpty: true, hotbar: 4, total: 4 } };
+});
+
 define("chest-transfer", "inventory", async (player) => {
   await prepareArena(player);
   blockAt(player.dimension, 0, 1, 2).setType("minecraft:chest");

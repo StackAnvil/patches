@@ -4,4 +4,4 @@ Compare two custom blocks that share a carrier. Verify their individual bounds, 
 
 ## Local regression coverage
 
-`BedrockBlockModelBoundsTest`, `BedrockCarrierSelectorsTest`, `BedrockCustomCullingTest`
+`BedrockBlockModelBoundsTest`, `BedrockCustomCullingTest`, `BedrockTerrainLightingTest`

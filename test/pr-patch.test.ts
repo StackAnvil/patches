@@ -357,3 +357,52 @@ test("PR checks require the pinned Java notice and spacing, including staged res
     await rm(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("the Java baseline applies without replacing upstream's Maven version", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stackanvil-pr-version-"));
+  const git = fixtureGit(directory);
+  try {
+    await initFixture(git);
+    const upstream =
+      "java_version=17\nmaven_group=example\nmaven_name=demo\nmaven_version=1.0-SNAPSHOT\n";
+    const path = join(directory, "gradle.properties");
+    await writeFile(path, upstream);
+    await git(["add", "gradle.properties"]);
+    await git(["commit", "-m", "chore: set upstream version"]);
+    const setup = upstream.replace("SNAPSHOT", "StackAnvil");
+    await writeFile(path, setup);
+    await git(["add", "gradle.properties"]);
+    await writeFile(path, setup.replace("java_version=17", "java_version=25"));
+    const saved = await git(["diff", "--full-index"], false);
+    await writeFile(join(directory, ".git/pr.patch"), projectPrPatch(saved, "viabedrock").patch);
+    await git(["restore", "--source=HEAD", "--staged", "--worktree", "gradle.properties"]);
+    await git(["apply", "--index", ".git/pr.patch"]);
+    expect(await readFile(path, "utf8")).toBe(
+      upstream.replace("java_version=17", "java_version=25"),
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a leading property applies when the branded version is the only context", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stackanvil-pr-insert-"));
+  const git = fixtureGit(directory);
+  try {
+    await initFixture(git);
+    const path = join(directory, "gradle.properties");
+    const upstream = "maven_version=1.0-SNAPSHOT\n";
+    const setup = upstream.replace("SNAPSHOT", "StackAnvil");
+    await writeFile(path, setup);
+    await git(["add", "gradle.properties"]);
+    await writeFile(path, "java_version=25\n" + setup);
+    const diff = await git(["diff", "--full-index"], false);
+    await writeFile(join(directory, ".git/pr.patch"), projectPrPatch(diff, "viabedrock").patch);
+    await writeFile(path, upstream);
+    await git(["add", "gradle.properties"]);
+    await git(["apply", "--index", ".git/pr.patch"]);
+    expect(await readFile(path, "utf8")).toBe("java_version=25\n" + upstream);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);
