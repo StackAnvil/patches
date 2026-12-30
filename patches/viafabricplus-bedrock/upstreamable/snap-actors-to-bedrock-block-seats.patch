@@ -13,6 +13,13 @@ legs. Apply the seat query during avatar extraction without adding a
 Java vehicle. Bind it to the player instance so a rejoin cannot inherit
 the old posture, even with the same entity ID and UUID.
 
+Bedrock 1.26.70.3 queues SetActorLink at 0x143ef7250 and applies it
+at 0x140c78150. A mount and dismount in one frame ended the block
+pose, while a stray unlink left the seat intact. Clear the avatar
+pose on a successful mount even when no vehicle frame is drawn.
+Keep seat updates sent immediately after AddPlayer from losing
+their angle to the first body tick.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index d96e74ebbf1fab524fbe9854d5bff5b2c031228b..ca6cfa2e00c84fc3b79902d25cc8c6e751fdebaf 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -53,12 +60,40 @@ index 816877b1e6b53657332d4f356ced0bcc1997378f..94158d5b3df7daaf67ac39aff9a6307c
          state.skin = BedrockPlayerSkins.skin(entity.getUUID(), state.skin);
          ((BedrockPlayerAttachables.State) state).bedrockArmorHidden(BedrockPlayerAttachables.armorHidden(entity));
          BedrockShoulderParrots.extract(entity, state);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockRidingPosition.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockRidingPosition.java
+index 8c2df51642e67afc8397feee2875282aec90449e..d70bca988190ba18d0afb49af56ccd90674f4e79 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockRidingPosition.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockRidingPosition.java
+@@ -25,13 +25,23 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+ import com.viaversion.viafabricplus.ViaFabricPlus;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockRidingAnchors;
++import com.viaversion.viafabricplus.bedrock.render.BlockSeatPayload;
+ import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.phys.Vec3;
+ import org.spongepowered.asm.mixin.Mixin;
+ import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+ 
+ @Mixin(Entity.class)
+ public abstract class MixinBedrockRidingPosition {
++    // A link and its removal can both arrive before the next avatar render.
++    @Inject(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z", at = @At("RETURN"))
++    private void leaveBlockSeatOnMount(final Entity vehicle, final boolean force, final boolean broadcast,
++                                       final CallbackInfoReturnable<Boolean> cir) {
++        if (cir.getReturnValueZ()) BlockSeatPayload.mounted((Entity) (Object) this);
++    }
++
+     @WrapOperation(method = "positionRider(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/Entity$MoveFunction;)V",
+             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;getPassengerRidingPosition(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/phys/Vec3;"))
+     private Vec3 nativePassengerAnchor(final Entity vehicle, final Entity passenger, final Operation<Vec3> original) {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..44f6fd69c011d8db4239419fdc96c90bf73ba262
+index 0000000000000000000000000000000000000000..43553a0e58b889d69f317a5762be068470412ca0
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,120 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -127,6 +162,10 @@ index 0000000000000000000000000000000000000000..44f6fd69c011d8db4239419fdc96c90b
 +        }
 +    }
 +
++    public static void mounted(final Entity actor) {
++        if (actor instanceof Avatar player) RIDERS.remove(player);
++    }
++
 +    public static boolean riding(final Avatar player) {
 +        if (player.isPassenger() || player.isRemoved()) RIDERS.remove(player);
 +        return RIDERS.contains(player);
@@ -164,6 +203,7 @@ index 0000000000000000000000000000000000000000..44f6fd69c011d8db4239419fdc96c90b
 +            living.yHeadRotO = yaw;
 +            living.yBodyRot = yaw;
 +            living.yBodyRotO = yaw;
++            if (living instanceof SpawnBodyYawPayload.BodyControl control) control.viaFabricPlusBedrock$initializeBodyYaw();
 +        } else if (actor instanceof Interaction proxy) {
 +            SpawnBodyYawPayload.clear(proxy);
 +        }
@@ -191,10 +231,10 @@ index c1697564aaaa511de1a0a61fd6ac688fb60ca398..177d8baa15fc3aa0d488aa69e83411aa
      }
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..396e36775530d1a746bf1092468835c0a0b9c82b
+index 0000000000000000000000000000000000000000..939d4819f13ad076490a1257dc218f2d64f8ff0a
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,119 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -260,6 +300,16 @@ index 0000000000000000000000000000000000000000..396e36775530d1a746bf1092468835c0
 +        seated.apply(player);
 +        when(player.isPassenger()).thenReturn(true, false);
 +        assertFalse(BlockSeatPayload.riding(player));
++        assertFalse(BlockSeatPayload.riding(player));
++    }
++
++    @Test
++    void aRideBetweenFramesClearsTheBlockPoseBeforeDismount() {
++        final Avatar player = mock(Avatar.class);
++        final UUID id = UUID.randomUUID();
++        when(player.getUUID()).thenReturn(id);
++        new BlockSeatPayload.Posture(id, true).apply(player);
++        BlockSeatPayload.mounted(player);
 +        assertFalse(BlockSeatPayload.riding(player));
 +    }
 +
