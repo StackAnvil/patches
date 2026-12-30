@@ -1,7 +1,7 @@
 # Cooking actions
 
 Use this reference when changing furnace, smoker, or blast-furnace recipe controls.
-Core executes snapshot-bound recipe actions through native transfer batches.
+Core checks each recipe action against the snapshot that the player saw.
 Default desktop cooking screens use supported authored bindings. When the required bindings are unavailable, the add-on keeps ordinary Java controls.
 
 ## Ownership
@@ -119,8 +119,10 @@ Retain a local source reset through publications with unchanged selected-source 
 Native layout and tab callbacks clear hover while core retains ownership of the selected source.
 Read transfer quantities from native descriptors and current stack identity.
 Respect item locks, source permissions, destination capacity, and carried stacks.
-Reconcile ordinary transfer batches and recipe requests with the authoritative response owner.
-Failed requests must restore the appropriate snapshot without changing another menu.
+For server-managed inventories, send the recipe transfers as a batch of stack requests.
+Use the server responses to reconcile each request with its snapshot.
+For client-managed inventories, send one normal inventory transaction per transfer, with the player slot first.
+Return the old ingredient before loading its replacement. If a transfer fails, restore only the unsent transfer.
 
 ## Search and names
 

@@ -174,6 +174,12 @@ records only for family bytes 1 through 3. Ignore other families before
 publishing a book or sending an edit. Preserve unknown tab and layout
 values inside a supported family.
 
+Bedrock 1.26.70.3 (2259) keeps the authored recipe book in client-managed
+furnaces. In an isolated inventory comparison, replacing a recipe returned
+the old stack and then loaded the next ingredient in separate normal
+transactions, each with the player slot first. Reuse the placement plan
+without requiring server stack IDs and commit each transfer separately.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d8a6ed8e3e047680756f1058ffd77fbc625483a1
@@ -1095,10 +1101,10 @@ index 0000000000000000000000000000000000000000..423e06b9def55f0d478863a87ba70ecd
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCookingRecipeSelection.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCookingRecipeSelection.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d5d726a63856424b82265adad582d6f3d8d56d3
+index 0000000000000000000000000000000000000000..97a28d4bc5eb40f02cd9849c90cb04dc3c23c62d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCookingRecipeSelection.java
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,244 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1119,11 +1125,13 @@ index 0000000000000000000000000000000000000000..9d5d726a63856424b82265adad582d6f
 +package net.raphimc.viabedrock.api.model.container;
 +
 +import com.viaversion.nbt.tag.ByteTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
 +import net.raphimc.viabedrock.api.model.container.block.FurnaceContainer;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.recipe.ItemRecipeKey;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
 +
 +import java.util.ArrayList;
 +import java.util.Arrays;
@@ -1229,6 +1237,31 @@ index 0000000000000000000000000000000000000000..9d5d726a63856424b82265adad582d6f
 +    public record Plan(List<Transfer> transfers, Selection selection) {
 +        public Plan {
 +            transfers = List.copyOf(transfers);
++        }
++
++        public boolean sendLegacy(final UserConnection user, final InventoryTracker inventory) {
++            // Each transfer is final once sent. Only roll back the unsent pair on failure.
++            for (final var transfer : this.transfers) {
++                final var source = transfer.source();
++                final var destination = transfer.destination();
++                final var from = source.owner().getItem(source.index());
++                final var to = destination.owner().getItem(destination.index());
++                final var click = new LegacyStorageClick(inventory, inventory.getHudContainer().copy());
++                click.snapshot(source.owner());
++                click.snapshot(destination.owner());
++                try {
++                    final var moved = to.isEmpty() ? from.copy() : to.copy();
++                    moved.setAmount(to.amount() + transfer.count());
++                    source.owner().setItem(source.index(), remainder(from, transfer.count()));
++                    destination.owner().setItem(destination.index(), moved);
++                    if (!click.send(user, false)) {
++                        return false;
++                    }
++                } finally {
++                    click.rollbackUnlessSent();
++                }
++            }
++            return true;
 +        }
 +    }
 +
@@ -2531,7 +2564,7 @@ index 2d003b0741ae6ea3658d427e4086cc6e16a22be5..7d8f8bf9fab984ba9ae754e42e7bbb24
  
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/FurnaceContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/FurnaceContainer.java
-index bca72ed5f94a789d50ad697ee841ea99775bb682..b4f434a5c75b53189f3f08c6def51d3e1fb88c36 100644
+index bca72ed5f94a789d50ad697ee841ea99775bb682..15437e5b0e5fb5d3d4784c338241379e4abf5e93 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/block/FurnaceContainer.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/FurnaceContainer.java
 @@ -17,22 +17,51 @@
@@ -2586,7 +2619,7 @@ index bca72ed5f94a789d50ad697ee841ea99775bb682..b4f434a5c75b53189f3f08c6def51d3e
      public FurnaceContainer(
              final UserConnection user, final byte containerId, final TextComponent title, final BlockPosition position) {
          super(
-@@ -55,6 +84,184 @@ public class FurnaceContainer extends Container {
+@@ -55,6 +84,200 @@ public class FurnaceContainer extends Container {
          super(user, containerId, type, title, position, 3, validBlockTags);
      }
  
@@ -2648,7 +2681,7 @@ index bca72ed5f94a789d50ad697ee841ea99775bb682..b4f434a5c75b53189f3f08c6def51d3e
 +        final var inventory = this.user.get(InventoryTracker.class);
 +        final var requests = this.user.get(InventoryRequestTracker.class);
 +        final var session = this.user.get(GameSessionStorage.class);
-+        if (session == null || !session.isInventoryServerAuthoritative()
++        if (session == null
 +                || inventory.getCurrentContainer() != this || inventory.getPendingCloseContainer() != null
 +                || !requests.canStartRecipePlacement() || requests.isPredictingClick()
 +                || !focused && !inventory.getHudContainer().getItem(0).isEmpty() || !this.acceptsRecipe(data)) {
@@ -2671,6 +2704,22 @@ index bca72ed5f94a789d50ad697ee841ea99775bb682..b4f434a5c75b53189f3f08c6def51d3e
 +                || !Arrays.equals(stationBefore, this.getItems()) || !Arrays.equals(playerBefore, player.getItems())
 +                || cursor.serverRevision() != cursorRevision || !Arrays.equals(cursorBefore, cursor.getItems())) {
 +            return false;
++        }
++        if (!session.isInventoryServerAuthoritative()) {
++            requests.setPredictingClick(true);
++            try {
++                if (!plan.sendLegacy(this.user, inventory)) {
++                    return false;
++                }
++                this.nativeSelection = plan.selection();
++                return true;
++            } finally {
++                requests.setPredictingClick(false);
++                if (!plan.transfers().isEmpty()) {
++                    PacketFactory.sendJavaContainerSetContent(this.user, this);
++                    PacketFactory.sendJavaContainerSetContent(this.user, player);
++                }
++            }
 +        }
 +        for (final var transfer : plan.transfers()) {
 +            for (final var slot : List.of(transfer.source(), transfer.destination())) {
@@ -2771,7 +2820,7 @@ index bca72ed5f94a789d50ad697ee841ea99775bb682..b4f434a5c75b53189f3f08c6def51d3e
      @Override
      public FullContainerName getFullContainerName(final int slot) {
          return switch (slot) {
-@@ -89,11 +296,8 @@ public class FurnaceContainer extends Container {
+@@ -89,11 +312,8 @@ public class FurnaceContainer extends Container {
          }
          final ItemRewriter items = this.user.get(ItemRewriter.class);
          final String identifier = items.itemIdentifier(item);
@@ -2785,7 +2834,7 @@ index bca72ed5f94a789d50ad697ee841ea99775bb682..b4f434a5c75b53189f3f08c6def51d3e
      }
  
      public CookingUi.Family cookingFamily() {
-@@ -107,13 +311,9 @@ public class FurnaceContainer extends Container {
+@@ -107,13 +327,9 @@ public class FurnaceContainer extends Container {
  
      @Override
      public short translateContainerData(final int containerData) {
@@ -6386,7 +6435,7 @@ index 5e7da12fbd84c50acc0d33f43feb222d85890751..27c8d0e6a27df993c2abacdf1c8495ca
      public long currentContainerGeneration() {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeCookingUiState.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeCookingUiState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a8d44ec1c91772283b57f064344cc5654286ff8e
+index 0000000000000000000000000000000000000000..b77d7c3a1ad76ab5bacbbc210b8a8bfd07290432
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeCookingUiState.java
 @@ -0,0 +1,846 @@
@@ -6503,7 +6552,7 @@ index 0000000000000000000000000000000000000000..a8d44ec1c91772283b57f064344cc565
 +        return channels != null && channels.hasChannel(NativeCookingMessage.CHANNEL) && channels.hasChannel(NativeCookingProgress.CHANNEL)
 +                && ResourcePackStorage.nativeUiContext(user, NativeCookingMessage.CHANNEL) != 0
 +                && user.getProtocolInfo().getClientState() == State.PLAY
-+                && user.get(GameSessionStorage.class).isInventoryServerAuthoritative();
++                && user.get(GameSessionStorage.class) != null;
 +    }
 +
 +    /** The client receives results; the core receives actions on a separate channel. */
@@ -6937,7 +6986,7 @@ index 0000000000000000000000000000000000000000..a8d44ec1c91772283b57f064344cc565
 +    }
 +
 +    private boolean applyAction(final NativeCookingAction action) {
-+        if (this.heldQuantity != null || !this.user().get(GameSessionStorage.class).isInventoryServerAuthoritative()
++        if (this.heldQuantity != null
 +                || !this.ownsMenu() || action.requestSequence() <= this.lastRequestSequence) {
 +            return false;
 +        }
@@ -15338,10 +15387,10 @@ index 0000000000000000000000000000000000000000..77bd4937eb55b57353aaeac0c12c5629
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/FurnaceRecipeRequestTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/FurnaceRecipeRequestTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7716656a15b5fde8ed203bb32af326864ea07861
+index 0000000000000000000000000000000000000000..b738558258a87c73a3d9b08171c4e8900611d713
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/FurnaceRecipeRequestTest.java
-@@ -0,0 +1,788 @@
+@@ -0,0 +1,785 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -15684,7 +15733,7 @@ index 0000000000000000000000000000000000000000..7716656a15b5fde8ed203bb32af32686
 +    }
 +
 +    @Test
-+    void nativeSelectionRequiresServerAuthorityConfirmedIdentitiesAndAnEmptyCursor() {
++    void serverManagedSelectionRequiresConfirmedIdentitiesAndAnEmptyCursor() {
 +        final var f = fixture();
 +        final var station = new FurnaceContainer(f.user, (byte) 5, null, null);
 +        f.inventory.setCurrentContainer(station);
@@ -15700,9 +15749,6 @@ index 0000000000000000000000000000000000000000..7716656a15b5fde8ed203bb32af32686
 +            f.inventory.getHudContainer().setItem(0, item(3, 1, 42));
 +            assertFalse(station.handleNativeRecipeSelection(catalog, recipe, false));
 +            f.inventory.getHudContainer().setItem(0, BedrockItem.empty());
-+            when(f.user.get(GameSessionStorage.class).isInventoryServerAuthoritative()).thenReturn(false);
-+            assertFalse(station.handleNativeRecipeSelection(catalog, recipe, false));
-+            when(f.user.get(GameSessionStorage.class).isInventoryServerAuthoritative()).thenReturn(true);
 +            f.user.get(CraftingDataTracker.class).updateCraftingDataList(List.of(), true);
 +            assertFalse(station.handleNativeRecipeSelection(catalog, recipe, false));
 +            assertTrue(station.getItem(0).isEmpty());
@@ -16184,10 +16230,10 @@ index 7e30d4ec2a235e19dcbbe055e001c1a8e1297d5d..0a9024479b40947b3ea6272633d66638
              when(items.maxStackSize(any())).thenReturn(64);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeCookingUiStateTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeCookingUiStateTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..dee5c8878eaf7b013ea3829cade79d544dcba8c0
+index 0000000000000000000000000000000000000000..c21996da1d0e80714981acaf5de95c8cfaac9dda
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeCookingUiStateTest.java
-@@ -0,0 +1,1205 @@
+@@ -0,0 +1,1240 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -16230,6 +16276,7 @@ index 0000000000000000000000000000000000000000..dee5c8878eaf7b013ea3829cade79d54
 +import net.raphimc.viabedrock.api.model.NativeCookingSourceResult;
 +import net.raphimc.viabedrock.api.model.container.Container;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemStackNetResult;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseInfo;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseContainerInfo;
@@ -16888,7 +16935,7 @@ index 0000000000000000000000000000000000000000..dee5c8878eaf7b013ea3829cade79d54
 +            assertFalse(outbound.getLast().get(NativeCookingActionResult.TYPE, 0).accepted());
 +            packets.verify(() -> PacketFactory.sendBedrockInventoryRequest(eq(f.user), any()), times(1));
 +            assertEquals(10, f.station.getItem(0).amount());
-+            when(f.user.get(GameSessionStorage.class).isInventoryServerAuthoritative()).thenReturn(false);
++            f.user.get(ChannelStorage.class).removeChannels(List.of(NativeCookingProgress.CHANNEL));
 +            NativeCookingUiState.sendUpdate(f.user);
 +            assertEquals("minecraft:unregister", outbound.getLast().get(Types.STRING, 0));
 +            assertNull(f.state.update());
@@ -16896,7 +16943,7 @@ index 0000000000000000000000000000000000000000..dee5c8878eaf7b013ea3829cade79d54
 +    }
 +
 +    @Test
-+    void capabilityRequiresEveryReceiverAndPlayAuthority() throws Exception {
++    void capabilityRequiresEveryReceiverAndPlayState() throws Exception {
 +        final var required = List.of(NativeCookingMessage.CHANNEL, NativeCookingProgress.CHANNEL, NativeCookingActionResult.CHANNEL);
 +        for (final String missing : required) {
 +            final var f = fixture(CookingUi.Family.FURNACE);
@@ -16912,11 +16959,6 @@ index 0000000000000000000000000000000000000000..dee5c8878eaf7b013ea3829cade79d54
 +                assertFalse(NativeCookingUiState.actionsEnabled(f.user));
 +                factory.verifyNoInteractions();
 +                when(f.user.getProtocolInfo().getClientState()).thenReturn(State.PLAY);
-+                when(f.user.get(GameSessionStorage.class).isInventoryServerAuthoritative()).thenReturn(false);
-+                f.state.refreshActionCapability();
-+                assertFalse(NativeCookingUiState.actionsEnabled(f.user));
-+                factory.verifyNoInteractions();
-+                when(f.user.get(GameSessionStorage.class).isInventoryServerAuthoritative()).thenReturn(true);
 +                final var packet = mock(PacketWrapper.class);
 +                factory.when(() -> PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, f.user)).thenReturn(packet);
 +                f.state.refreshActionCapability();
@@ -16986,6 +17028,45 @@ index 0000000000000000000000000000000000000000..dee5c8878eaf7b013ea3829cade79d54
 +            assertEquals(1, sent.size());
 +            assertEquals(10, f.station.getItem(0).amount());
 +            assertTrue(f.user.get(InventoryRequestTracker.class).hasPending());
++        }
++    }
++
++    @Test
++    void clientManagedSelectionCombinesBothInventoryStacksUsingPhysicalTransactions() {
++        final var f = fixture(CookingUi.Family.FURNACE);
++        prepareActions(f);
++        when(f.user.get(GameSessionStorage.class).isInventoryServerAuthoritative()).thenReturn(false);
++        final var player = f.inventory.getInventoryContainer();
++        player.getItem(0).setNetId(null);
++        player.getItem(9).setNetId(null);
++        f.user.get(InventoryOptionsStorage.class).apply(new FurnaceOptions(1, 1, false, 2));
++        f.station.markServerUpdate();
++        f.user.get(ChannelStorage.class).addChannels(List.of(NativeCookingMessage.CHANNEL, NativeCookingProgress.CHANNEL, NativeCookingActionResult.CHANNEL));
++        assertTrue(NativeCookingUiState.actionsEnabled(f.user));
++        final var message = f.state.begin(new ContainerUi.Title("container.furnace", true)).message();
++        final int visible = message.view().book().visibleRecipes().iterator().next();
++        try (var packets = mockStatic(PacketFactory.class)) {
++            assertTrue(f.state.handleAction(action(message, visible, 0, 1)));
++            final var sent = ArgumentCaptor.forClass(BedrockInventoryTransaction.class);
++            packets.verify(() -> PacketFactory.sendBedrockInventoryTransaction(eq(f.user), sent.capture()), times(2));
++            packets.verify(() -> PacketFactory.sendBedrockInventoryRequest(eq(f.user), any()), never());
++            final var transactions = sent.getAllValues();
++            int total = 0;
++            for (final var transaction : transactions) {
++                final var actions = transaction.actions();
++                assertEquals(2, actions.size());
++                assertEquals(player.containerId(), actions.getFirst().source().containerId());
++                assertTrue(actions.getFirst().toItem().isEmpty());
++                assertEquals(f.station.containerId(), actions.getLast().source().containerId());
++                assertEquals(0, actions.getLast().slot());
++                assertEquals(total, actions.getLast().fromItem().amount());
++                total += actions.getFirst().fromItem().amount();
++                assertEquals(total, actions.getLast().toItem().amount());
++            }
++            assertEquals(10, total);
++            assertEquals(10, f.station.getItem(0).amount());
++            assertTrue(player.getItem(0).isEmpty() && player.getItem(9).isEmpty());
++            assertFalse(f.user.get(InventoryRequestTracker.class).hasPending());
 +        }
 +    }
 +
