@@ -115,8 +115,20 @@ public final class NativeUiFocus {
      */
     public static Target initial(final NativeUiLayout.Box root, final Predicate<UiScene.Node> actionable,
                                  final Predicate<UiScene.Node> inert, final float viewportWidth) {
-        final Target target = initial(targets(root, node -> actionable.test(node) || inert.test(node)), viewportWidth);
+        final var candidates = targets(root, node -> actionable.test(node) || inert.test(node));
+        // A form can already have focus on a default row when its server-counted lists receive their rows.
+        // Keep all rows available for subsequent navigation.
+        final boolean hasDefaultRows = candidates.stream().anyMatch(target -> inFormList(target, false));
+        final Target target = initial(hasDefaultRows ? candidates.stream().filter(candidate -> !inFormList(candidate, true)).toList() : candidates,
+            viewportWidth);
         return target == null || !actionable.test(target.box().node()) ? null : target;
+    }
+
+    private static boolean inFormList(final Target target, final boolean bound) {
+        for (final var ancestor : target.ancestors) {
+            if (ancestor.node().has("form_length_bound")) return ancestor.node().flag("form_length_bound", false) == bound;
+        }
+        return false;
     }
 
     public static Target initial(final List<Target> targets, final float viewportWidth) {
