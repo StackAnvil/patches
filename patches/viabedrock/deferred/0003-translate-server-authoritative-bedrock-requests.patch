@@ -454,6 +454,16 @@ Keep the semantic refusal path for unsupported capacities, invalid
 window IDs and busy screens. The native handlers at 0x1479eb210
 and 0x1479ebbe0 track those sessions even when no menu opens.
 
+Bedrock 1.26.70.3 on protocol 2259 returned Closed/UserBusy for
+a valid VirtualContainerOpen immediately before PlayStatus PlayerSpawn.
+A request for the same session then received Closed/ServerRequested,
+a fresh session opened and the old ID remained retired. The previous
+Java client instead kept a nine-slot menu open through the join.
+
+Include initial spawn in the existing virtual menu busy check. Retire
+the session and validate contents in the same order as during a
+dimension load. Allow fresh IDs as soon as the player is ready.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -16785,7 +16795,7 @@ index 0000000000000000000000000000000000000000..4a3c0063bdaf2be437de614a907928da
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
-index 41b1f754a57ca735e1b4957af8632c1e35216200..f499af546a218e20d9ea9e2419f26d870fef7697 100644
+index 41b1f754a57ca735e1b4957af8632c1e35216200..95f52e07906bd55c0a121abbeddebbac8c679a70 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 @@ -1,6 +1,11 @@
@@ -16967,7 +16977,7 @@ index 41b1f754a57ca735e1b4957af8632c1e35216200..f499af546a218e20d9ea9e2419f26d87
      public BundleContainer getDynamicContainer(final FullContainerName containerName) {
          return this.dynamicContainerRegistry.get(containerName);
      }
-@@ -116,68 +207,242 @@ public class InventoryTracker extends StoredObject {
+@@ -116,68 +207,244 @@ public class InventoryTracker extends StoredObject {
          this.dynamicContainerRegistry.remove(containerName);
      }
  
@@ -17016,7 +17026,9 @@ index 41b1f754a57ca735e1b4957af8632c1e35216200..f499af546a218e20d9ea9e2419f26d87
 +    }
 +
 +    public boolean isVirtualContainerBusy() {
-+        return this.loadingDimension || this.isAnyScreenOpen();
++        final EntityTracker entities = this.user().get(EntityTracker.class);
++        final var player = entities != null ? entities.getClientPlayer() : null;
++        return player == null || !player.isInitiallySpawned() || this.loadingDimension || this.isAnyScreenOpen();
 +    }
 +
 +    public void finishDimensionLoad() {
@@ -17221,7 +17233,7 @@ index 41b1f754a57ca735e1b4957af8632c1e35216200..f499af546a218e20d9ea9e2419f26d87
                  this.forceCloseCurrentContainer();
              }
          }
-@@ -214,22 +479,90 @@ public class InventoryTracker extends StoredObject {
+@@ -214,22 +481,90 @@ public class InventoryTracker extends StoredObject {
          return this.hudContainer;
      }
  
@@ -17318,7 +17330,7 @@ index 41b1f754a57ca735e1b4957af8632c1e35216200..f499af546a218e20d9ea9e2419f26d87
      }
  
      public Container getPendingCloseContainer() {
-@@ -259,8 +592,12 @@ public class InventoryTracker extends StoredObject {
+@@ -259,8 +594,12 @@ public class InventoryTracker extends StoredObject {
  
      private void forceCloseCurrentContainer() {
          this.markPendingClose(this.currentContainer);
@@ -40877,10 +40889,10 @@ index 0000000000000000000000000000000000000000..862963c4c24006e6a19b3e8e6faeb8e1
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa7d23b65fd43d2307cfd0cca9432072505ced45
+index 0000000000000000000000000000000000000000..cf34f4cc133572e6b33515e886e3df51b15a55ec
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
-@@ -0,0 +1,856 @@
+@@ -0,0 +1,879 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -41273,6 +41285,22 @@ index 0000000000000000000000000000000000000000..fa7d23b65fd43d2307cfd0cca9432072
 +    }
 +
 +    @Test
++    void virtualOpeningBeforeSpawnReportsBusyAndRetiresOnlyThatSession() throws Exception {
++        try (var f = new Fixture(false)) {
++            f.virtualOpen(9, 9);
++            assertFalse(f.inventory.isContainerOpen());
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 9, VirtualContainerCloseCause.UserBusy));
++
++            f.player.setInitiallySpawned();
++            f.virtualOpen(9, 9);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 9, VirtualContainerCloseCause.UiCancelled));
++            assertFalse(f.inventory.isContainerOpen());
++            f.virtualOpen(10, 9);
++            assertEquals(9, f.inventory.getCurrentContainer().size());
++        }
++    }
++
++    @Test
 +    void dimensionChangesKeepVirtualWindowsBusyUntilTheServerConfirms() throws Exception {
 +        try (var f = new Fixture()) {
 +            f.virtualOpen(11, 9);
@@ -41543,6 +41571,13 @@ index 0000000000000000000000000000000000000000..fa7d23b65fd43d2307cfd0cca9432072
 +        private final List<byte[]> deferred = new ArrayList<>();
 +
 +        private Fixture() {
++            this(true);
++        }
++
++        private Fixture(final boolean spawned) {
++            if (spawned) {
++                this.player.setInitiallySpawned();
++            }
 +            ConnectionFixtures.bindStorage(this.user, this.storage);
 +            this.storage.put(InventoryTracker.class, this.inventory);
 +            this.storage.put(ChannelStorage.class, new ChannelStorage());
