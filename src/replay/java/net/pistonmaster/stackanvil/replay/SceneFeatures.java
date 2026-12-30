@@ -2,6 +2,8 @@ package net.pistonmaster.stackanvil.replay;
 
 import com.viaversion.viaversion.api.type.Types;
 import com.viaversion.nbt.tag.CompoundTag;
+import com.viaversion.nbt.tag.ListTag;
+import com.viaversion.nbt.tag.Tag;
 import com.viaversion.viaversion.libs.gson.Gson;
 import com.viaversion.viaversion.util.Key;
 import io.netty.buffer.*;
@@ -10,6 +12,7 @@ import net.raphimc.viabedrock.api.model.NativeSkinFragment;
 import net.raphimc.viabedrock.protocol.model.SkinData;
 import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 import net.raphimc.viabedrock.protocol.types.primitive.ImageType;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.nio.file.Files;
 import java.security.MessageDigest;
@@ -45,10 +48,19 @@ public final class SceneFeatures {
                 int id = Types.VAR_INT.readPrimitive(input);
                 if (id == 119) {
                     if (!started) continue;
-                    CompoundTag registry = (CompoundTag) BedrockTypes.NETWORK_TAG.read(input);
+                    // A rejected registration cannot supply a model expectation for a later spawn.
+                    Tag tag;
+                    try {
+                        tag = BedrockTypes.NETWORK_TAG.read(input);
+                    } catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException malformed) {
+                        continue;
+                    }
+                    if (input.isReadable() || !(tag instanceof CompoundTag registry)
+                            || !(registry.get("idlist") instanceof ListTag<?> list)
+                            || list.getElementType() != CompoundTag.class) continue;
                     for (CompoundTag actor : registry.getListTag("idlist", CompoundTag.class)) {
                         String identifier = actor.getString("id");
-                        if (identifier != null) registered.add(Key.namespaced(identifier));
+                        if (identifier != null && !identifier.isEmpty()) registered.add(Key.namespaced(identifier));
                     }
                     hasRegistry = true;
                 } else if (id == 13) {

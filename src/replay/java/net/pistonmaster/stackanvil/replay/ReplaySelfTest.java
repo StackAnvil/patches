@@ -289,6 +289,10 @@ public final class ReplaySelfTest {
         List<PacketJournal.Entry> scene = new ArrayList<>();
         scene.add(registry("probe:before_start"));
         scene.add(startGame(7));
+        byte[] malformed = registry("probe:unregistered").payload();
+        scene.add(new PacketJournal.Entry(true, 0, Arrays.copyOf(malformed, malformed.length + 1)));
+        scene.add(new PacketJournal.Entry(true, 0, Arrays.copyOf(malformed, malformed.length - 1)));
+        scene.add(new PacketJournal.Entry(true, 0, new byte[]{119, 10, 0, 0}));
         scene.add(registry("probe:declared"));
         for (String identifier : List.of("probe:declared", "probe:unregistered", "probe:before_start")) {
             ByteBuf input = Unpooled.buffer();
