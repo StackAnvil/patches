@@ -1,11 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Fri, 13 Nov 2026 00:44:11 +0100
-Subject: [PATCH] fix(inventory): honor server-selected local equipment slots
+Subject: [PATCH] fix(inventory): honor independent player equipment selections
 
 Apply a local-player MobEquipment selection to the inventory and Java held slot instead of discarding it. A paired protocol-2225 control against Bedrock 1.26.60.5 and BDS 1.26.60.6 shows the native client returning to wooden-pickaxe slot 0 after the server selects it, while the translated client keeps diamond-pickaxe slot 1 and mines with that tool.
 
-Accept matching inventory hotbar indices only. Keep inventory contents authoritative through their existing update path, and preserve remote equipment translation. Retain packet-boundary regressions locally for valid selection, rejected local updates, and remote actors.
+On Bedrock 1.26.70.3 the MobEquipment handler at 0x143ef2d20
+selects +0x9c for the local inventory. For another player it writes
++0x98 before selecting +0x9c. Keep the remote hotbar on that actor,
+starting with the AddPlayer stack, so a change to an inactive slot
+cannot replace the displayed item. Reject incomplete and trailing
+payloads before changing selection or equipment.
+
+A protocol 2259 NetherNet comparison sent different slot pairs to
+both players. Bedrock reported local slots 8, 6, 3, 4, 2 and 1 while
+the visitor switched back to a sword, pickaxe and axe stored earlier.
 
 Exercise a remote sulfur cube through the same equipment handler. The
 local slot selection logic must preserve the paired hand and body
@@ -35,11 +44,58 @@ index e5d67f3e6384d43e401d03c6f88af1d9e8235ce9..855b5c7e2350dec68b4dc5f11c3d9c2a
      public void setSelectedHotbarSlot(final byte slot, final PacketWrapper mobEquipment) {
          final BedrockItem oldItem = this.getItem(this.selectedHotbarSlot);
          final BedrockItem newItem = this.getItem(slot);
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
+index b86b3b36624a47eca12d8afc2d4e375c1f9eee39..04a0d42a9d615ba38767638b54cdbbe4cfc3e066 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
+@@ -36,6 +36,7 @@ import net.raphimc.viabedrock.protocol.data.enums.java.generated.TeamVisibility;
+ import net.raphimc.viabedrock.protocol.data.generated.java.Attributes;
+ import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
+ import net.raphimc.viabedrock.protocol.model.EntityAttribute;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ 
+ import java.util.ArrayList;
+@@ -48,6 +49,9 @@ public class PlayerEntity extends LivingEntity {
+ 
+     protected PlayerAbilities abilities;
+ 
++    private final BedrockItem[] remoteHotbar = BedrockItem.emptyArray(9);
++    private int remoteSelectedSlot;
++
+     private boolean crawling;
+     private BlockPosition sleepingPosition;
+ 
+@@ -57,6 +61,16 @@ public class PlayerEntity extends LivingEntity {
+         this.abilities = abilities;
+     }
+ 
++    public BedrockItem updateRemoteHotbar(final int slot, final BedrockItem item, final int selectedSlot) {
++        if (slot >= 0 && slot < this.remoteHotbar.length) {
++            this.remoteHotbar[slot] = item;
++        }
++        if (selectedSlot >= 0 && selectedSlot < this.remoteHotbar.length) {
++            this.remoteSelectedSlot = selectedSlot;
++        }
++        return this.remoteHotbar[this.remoteSelectedSlot];
++    }
++
+     public final void createTeam() {
+         final PacketWrapper setPlayerTeam = PacketWrapper.create(ClientboundPackets26_4.SET_PLAYER_TEAM, this.user);
+         setPlayerTeam.write(Types.STRING, "vb_" + this.javaId); // team name
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index a0e014784fec94487859d08aa8efe6f1bf68e211..a6fe894a1904ee300e5c879ba72abdc1a26ab204 100644
+index a0e014784fec94487859d08aa8efe6f1bf68e211..2602efcfb86faaebce3bd47dab9edd941c011913 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-@@ -68,6 +68,7 @@ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+@@ -48,6 +48,7 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.CustomEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.model.entity.LivingEntity;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
+ import net.raphimc.viabedrock.api.util.MathUtil;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.api.util.RegistryUtil;
+@@ -68,6 +69,7 @@ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
  import net.raphimc.viabedrock.protocol.storage.EntityPropertyTracker;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
  import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
@@ -47,7 +103,7 @@ index a0e014784fec94487859d08aa8efe6f1bf68e211..a6fe894a1904ee300e5c879ba72abdc1
  import net.raphimc.viabedrock.protocol.storage.PlayerModeStorage;
  import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
  import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
-@@ -760,7 +761,7 @@ public final class EntityPackets {
+@@ -760,7 +762,7 @@ public final class EntityPackets {
              final BedrockItem body = wrapper.read(itemRewriter.newItemType()); // body
  
              final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(entityRuntimeId);
@@ -56,8 +112,34 @@ index a0e014784fec94487859d08aa8efe6f1bf68e211..a6fe894a1904ee300e5c879ba72abdc1
                  wrapper.cancel();
                  return;
              }
-@@ -790,10 +791,21 @@ public final class EntityPackets {
-             final byte containerId = wrapper.read(Types.BYTE); // container id
+@@ -783,20 +785,49 @@ public final class EntityPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.MOB_EQUIPMENT, ClientboundPackets26_4.SET_EQUIPMENT, wrapper -> {
+             final ItemRewriter itemRewriter = wrapper.user().get(ItemRewriter.class);
+-            final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+-            final BedrockItem item = wrapper.read(itemRewriter.newItemType()); // item
+-            final byte slot = wrapper.read(Types.BYTE); // slot
+-            final byte selectedSlot = wrapper.read(Types.BYTE); // selected slot
+-            final byte containerId = wrapper.read(Types.BYTE); // container id
++            final long entityRuntimeId;
++            BedrockItem item;
++            final byte slot;
++            final byte selectedSlot;
++            final byte containerId;
++            try {
++                entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                item = wrapper.read(itemRewriter.newItemType());
++                slot = wrapper.read(Types.BYTE);
++                selectedSlot = wrapper.read(Types.BYTE);
++                containerId = wrapper.read(Types.BYTE);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                wrapper.cancel();
++                return;
++            }
  
              final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(entityRuntimeId);
 -            if (entity == null || entity instanceof ClientPlayerEntity) {
@@ -67,8 +149,7 @@ index a0e014784fec94487859d08aa8efe6f1bf68e211..a6fe894a1904ee300e5c879ba72abdc1
              }
 +            if (entity instanceof ClientPlayerEntity) {
 +                final var inventory = wrapper.user().get(InventoryTracker.class).getInventoryContainer();
-+                if (containerId == inventory.containerId() && slot == selectedSlot
-+                        && inventory.setSelectedHotbarSlot(selectedSlot)) {
++                if (containerId == inventory.containerId() && inventory.setSelectedHotbarSlot(selectedSlot)) {
 +                    wrapper.setPacketType(ClientboundPackets26_4.SET_HELD_SLOT);
 +                    wrapper.write(Types.VAR_INT, (int) selectedSlot);
 +                } else {
@@ -78,13 +159,34 @@ index a0e014784fec94487859d08aa8efe6f1bf68e211..a6fe894a1904ee300e5c879ba72abdc1
 +            }
  
              wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
-             if (containerId == ContainerID.CONTAINER_ID_INVENTORY.getValue() && slot >= 0 && slot < 9 && (slot == selectedSlot || selectedSlot < 0)) {
+-            if (containerId == ContainerID.CONTAINER_ID_INVENTORY.getValue() && slot >= 0 && slot < 9 && (slot == selectedSlot || selectedSlot < 0)) {
++            final boolean inventory = containerId == ContainerID.CONTAINER_ID_INVENTORY.getValue();
++            if (inventory && entity instanceof PlayerEntity player) {
++                // MobEquipment writes one stack and selects a hotbar slot independently.
++                item = player.updateRemoteHotbar(slot, item, selectedSlot);
++            }
++            if (inventory && (entity instanceof PlayerEntity || slot >= 0 && slot < 9 && (slot == selectedSlot || selectedSlot < 0))) {
+                 final var stack = itemRewriter.javaItem(item);
+                 final boolean cube = entity.javaType() == EntityTypes26_4.SULFUR_CUBE;
+                 wrapper.write(Types.BYTE, (byte) (EquipmentSlot.MAINHAND.ordinal() | (cube ? Byte.MIN_VALUE : 0))); // slot
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+index 7fd8b2c6e85c435d7c8cd07a13b50bc3e0e65f98..2ddc1b9ac9f790d449d55269336ec080439e55dc 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+@@ -111,6 +111,7 @@ public final class OtherPlayerPackets {
+             final int buildPlatform = wrapper.read(BedrockTypes.INT_LE); // build platform
+ 
+             final PlayerEntity entity = entityTracker.addEntity(new PlayerEntity(wrapper.user(), entityRuntimeId, entityTracker.getNextJavaEntityId(), uuid, abilities));
++            entity.updateRemoteHotbar(0, item, 0);
+             // AddPlayer supplies feet rather than MovePlayer's eye origin.
+             entity.setJavaPosition(position);
+             entity.setRotation(rotation);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalEquipmentSelectionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalEquipmentSelectionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..977c9fce704ccf35655b0e92e296d71b4ca797b5
+index 0000000000000000000000000000000000000000..1d5a903f81618533a832659bcb8fb2a5b08b33fd
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalEquipmentSelectionTest.java
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,258 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -120,15 +222,18 @@ index 0000000000000000000000000000000000000000..977c9fce704ccf35655b0e92e296d71b
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
 +import java.util.Map;
++import java.util.UUID;
 +import net.raphimc.viabedrock.ConnectionFixtures;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
 +import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
 +import net.raphimc.viabedrock.api.model.entity.Entity;
 +import net.raphimc.viabedrock.api.model.entity.LivingEntity;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.EquipmentSlot;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
@@ -141,6 +246,7 @@ index 0000000000000000000000000000000000000000..977c9fce704ccf35655b0e92e296d71b
 +import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
 +import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 +import static org.mockito.Mockito.mock;
 +import static org.mockito.Mockito.when;
 +
@@ -163,12 +269,61 @@ index 0000000000000000000000000000000000000000..977c9fce704ccf35655b0e92e296d71b
 +    }
 +
 +    @Test
++    void incompleteOrTrailingEquipmentCannotSwitchTheActiveSlot() throws Exception {
++        final var fixture = new Fixture();
++        final ByteBuf frame = Unpooled.buffer();
++        try {
++            BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(frame, 1);
++            fixture.user.get(ItemRewriter.class).newItemType().write(frame, BedrockItem.empty());
++            frame.writeByte(5).writeByte(5).writeByte(0);
++            final int size = frame.readableBytes();
++            frame.writeByte(0);
++            for (final int length : new int[]{size - 1, size + 1}) {
++                final var packet = fixture.decode(ClientboundBedrockPackets.MOB_EQUIPMENT, frame.slice(0, length));
++                assertTrue(packet.isCancelled());
++                assertEquals(1, fixture.inventory.getSelectedHotbarSlot());
++            }
++            assertFalse(fixture.decode(ClientboundBedrockPackets.MOB_EQUIPMENT, frame.slice(0, size)).isCancelled());
++            assertEquals(5, fixture.inventory.getSelectedHotbarSlot());
++        } finally {
++            frame.release();
++        }
++    }
++
++    @Test
 +    void offhandAndInvalidLocalSlotsLeaveSelectionAlone() throws Exception {
 +        final var fixture = new Fixture();
 +
 +        assertTrue(fixture.receive(1, 0, 0, 119).isCancelled());
 +        assertTrue(fixture.receive(1, 9, 9, 0).isCancelled());
-+        assertTrue(fixture.receive(1, 0, 1, 0).isCancelled());
++        assertTrue(fixture.receive(1, 0, 9, 0).isCancelled());
++        assertEquals(1, fixture.inventory.getSelectedHotbarSlot());
++    }
++
++    @Test
++    void localSelectionUsesTheSelectedSlotWithoutCopyingTheSuppliedStack() throws Exception {
++        final var fixture = new Fixture();
++        final var packet = fixture.receive(1, 0, 8, 0);
++        assertFalse(packet.isCancelled());
++        assertEquals(8, packet.get(Types.VAR_INT, 0));
++        assertEquals(8, fixture.inventory.getSelectedHotbarSlot());
++        assertTrue(fixture.inventory.getSelectedHotbarItem().isEmpty());
++    }
++
++    @Test
++    void remoteSelectionDisplaysThePreviouslyStoredStackFromAnotherSlot() throws Exception {
++        final var fixture = new Fixture();
++        final var remote = new PlayerEntity(fixture.user, 2, 20, UUID.randomUUID(), mock(PlayerAbilities.class));
++        when(fixture.user.get(EntityTracker.class).getEntityByRid(2)).thenReturn(remote);
++        final var items = fixture.user.get(ItemRewriter.class);
++        when(items.javaItem(any(BedrockItem.class))).thenAnswer(call -> new StructuredItem(call.<BedrockItem>getArgument(0).identifier(), 1));
++
++        fixture.receive(2, 0, 0, 0, 301);
++        fixture.receive(2, 1, 1, 0, 302);
++        assertEquals(301, fixture.receive(2, 2, 0, 0, 303).get(VersionedTypes.V26_4.item, 0).identifier());
++        fixture.receive(2, 0, 0, 119, 304);
++        assertEquals(303, fixture.receive(2, 0, 2, 0, 305).get(VersionedTypes.V26_4.item, 0).identifier());
++        assertEquals(302, fixture.receive(2, 2, 1, 0, 306).get(VersionedTypes.V26_4.item, 0).identifier());
 +        assertEquals(1, fixture.inventory.getSelectedHotbarSlot());
 +    }
 +
@@ -227,16 +382,20 @@ index 0000000000000000000000000000000000000000..977c9fce704ccf35655b0e92e296d71b
 +            final Map<Class<?>, Object> storage = Map.of(
 +                    EntityTracker.class, entities, InventoryTracker.class, inventoryTracker, ItemRewriter.class, items);
 +            ConnectionFixtures.bindStorage(this.user, storage);
-+            final var info = mock(ProtocolInfo.class);
++            final var info = mock(ProtocolInfo.class, RETURNS_DEEP_STUBS);
 +            when(info.getClientState()).thenReturn(State.PLAY);
 +            when(this.user.getProtocolInfo()).thenReturn(info);
 +        }
 +
 +        private PacketWrapper receive(final long actor, final int slot, final int selected, final int container) throws Exception {
++            return this.receive(actor, slot, selected, container, 312);
++        }
++
++        private PacketWrapper receive(final long actor, final int slot, final int selected, final int container, final int itemId) throws Exception {
 +            final ByteBuf input = Unpooled.buffer();
 +            try {
 +                BedrockTypes.UNSIGNED_VAR_LONG.writePrimitive(input, actor);
-+                input.writeShortLE(312).writeShortLE(1);
++                input.writeShortLE(itemId).writeShortLE(1);
 +                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(input, 0);
 +                input.writeBoolean(false);
 +                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(input, 0);
