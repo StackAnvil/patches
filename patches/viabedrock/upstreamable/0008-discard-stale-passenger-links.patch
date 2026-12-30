@@ -10,6 +10,12 @@ passenger lists.
 Preserve seat order when actors arrive out of order. A missing passenger
 must not disconnect the client during bulk removal.
 
+Reject a mount that is already below the rider in the passenger tree.
+Java 26.4.1 Entity.startRiding checks getSelfAndPassengers before
+leaving the old vehicle, even for forced mounts. Follow the proposed
+vehicle's parents before updating either passenger list so the tracker
+cannot diverge from the client. Bound the walk by the tracked actors.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index e47f3aebeb0394c7e9452c7c60a32e74df91078d..fdcfd1fb8ff86a23b4efc3c4374d2b047ad8cd65 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -269,7 +275,7 @@ index 987b2a1389f9d55776eb5245976942b954cc8eca..ad0eddd77fd2945eec3f439cbd23aabe
          protocol.registerClientbound(ClientboundBedrockPackets.MOVE_PLAYER, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
-index 0aded0924e0549219abfd4dee34723da94130e04..7e3dba63900f7e5f13f6ed9dfda27978b144c498 100644
+index 0aded0924e0549219abfd4dee34723da94130e04..ba791d735c0d19003da8ea046a42a7617994b38a 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
 @@ -43,11 +43,18 @@ import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
@@ -326,7 +332,7 @@ index 0aded0924e0549219abfd4dee34723da94130e04..7e3dba63900f7e5f13f6ed9dfda27978
          return entity;
      }
  
-@@ -125,9 +137,125 @@ public class EntityTracker extends StoredObject {
+@@ -125,9 +137,136 @@ public class EntityTracker extends StoredObject {
          this.entities.remove(entity.uniqueId());
          this.runtimeIdToUniqueId.remove(entity.runtimeId());
          this.javaIdToUniqueId.remove(entity.javaId());
@@ -421,6 +427,17 @@ index 0aded0924e0549219abfd4dee34723da94130e04..7e3dba63900f7e5f13f6ed9dfda27978
 +        if (vehicle.passengers().contains(passenger.uniqueId())) {
 +            return;
 +        }
++        // Java rejects a vehicle in the rider's passenger tree. Check before detaching the existing mount.
++        Entity ancestor = vehicle;
++        for (int depth = 0; ancestor != null; depth++) {
++            if (ancestor == passenger || depth >= this.entities.size()) {
++                return;
++            }
++            if (ancestor.mountEntityRuntimeId() == -1) {
++                break;
++            }
++            ancestor = this.getEntityByRid(ancestor.mountEntityRuntimeId());
++        }
 +        final Entity previousVehicle = this.getEntityByRid(passenger.mountEntityRuntimeId());
 +        if (previousVehicle != null && previousVehicle != vehicle) {
 +            previousVehicle.removePassenger(passenger.uniqueId());
@@ -508,10 +525,10 @@ index 0000000000000000000000000000000000000000..736ad29491f4badc04104859b148bf62
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..06ac265069cc6137a13af08a01e82d53dd52ae1f
+index 0000000000000000000000000000000000000000..7d6abee47066e31756d6dedbd596d2f3c187bfc9
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,406 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -570,6 +587,28 @@ index 0000000000000000000000000000000000000000..06ac265069cc6137a13af08a01e82d53
 +
 +        assertEquals(List.of(remaining.uniqueId()), vehicle.passengers());
 +        assertEquals(List.of(remaining), tracker.getTrackedPassengers(vehicle));
++    }
++
++    @Test
++    void mountingDescendantKeepsTheOriginalRideAndSendsNoPassengerChanges() {
++        final EntityTracker tracker = new EntityTracker(user());
++        final Entity vehicle = tracker.addEntity(10, 100, EntityTypes26_4.PIG.identifier(), EntityTypes26_4.PIG);
++        final Entity rider = tracker.addEntity(11, 101, EntityTypes26_4.PIG.identifier(), EntityTypes26_4.PIG);
++        final Entity child = tracker.addEntity(12, 102, EntityTypes26_4.PIG.identifier(), EntityTypes26_4.PIG);
++        final Entity grandchild = tracker.addEntity(13, 103, EntityTypes26_4.PIG.identifier(), EntityTypes26_4.PIG);
++        tracker.applyEntityLink(link(vehicle.uniqueId(), rider.uniqueId(), ActorLinkType.Riding));
++        tracker.applyEntityLink(link(rider.uniqueId(), child.uniqueId(), ActorLinkType.Riding));
++        tracker.applyEntityLink(link(child.uniqueId(), grandchild.uniqueId(), ActorLinkType.Riding));
++        tracker.drainPassengerUpdates();
++
++        tracker.applyEntityLink(link(grandchild.uniqueId(), rider.uniqueId(), ActorLinkType.Riding));
++
++        assertEquals(vehicle.runtimeId(), rider.mountEntityRuntimeId());
++        assertEquals(List.of(rider), tracker.getTrackedPassengers(vehicle));
++        assertEquals(List.of(child), tracker.getTrackedPassengers(rider));
++        assertEquals(List.of(grandchild), tracker.getTrackedPassengers(child));
++        assertTrue(grandchild.passengers().isEmpty());
++        assertTrue(tracker.drainPassengerUpdates().isEmpty());
 +    }
 +
 +    @Test
