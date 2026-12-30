@@ -1,0 +1,444 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:15:38 +0100
+Subject: [PATCH] feat(presence): share Bedrock server activity on Xbox by
+ opt-in
+
+Bedrock 1.26.70.3 prefers the nonempty server ID to its game mode
+presence, restores the Realm or regular mode on clear, and resets
+to Menus on leaving play. REA traces the active update through
+XblPresenceSetPresenceAsync with the Minecraft service configuration.
+
+Use the Xbox Write Title contract with the signed-in session owner.
+Leave sharing off by default. Coalesce changes while a request is
+pending, honor service backoff, and withdraw on opt-out. Only the
+fixed Xbox endpoint receives the account header.
+
+Check the wire request with a loopback receiver and simulated session
+transitions. Live visibility still needs an authorized observer.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index edeecfe667c2d4564f471b3b81dd92d3bea3e24b..69e9ceae32d06c7eb8141706cb3909f51521297d 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -136,6 +136,7 @@ import net.raphimc.viabedrock.protocol.provider.StoreOfferProvider;
+ import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider;
+ import com.viaversion.viafabricplus.bedrock.appearance.ViaFabricPlusEmoteProvider;
+ import com.viaversion.viafabricplus.bedrock.screen.BedrockStoreOfferScreen;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockRichPresence;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockRenderedRotation;
+ import com.viaversion.viafabricplus.bedrock.resourcepack.ViaFabricPlusResourcePackDownloadProvider;
+ import org.apache.logging.log4j.LogManager;
+@@ -421,6 +422,7 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         providers.use(StoreOfferProvider.class, new BedrockStoreOfferScreen.Provider(providers.get(StoreOfferProvider.class)));
+         Via.getManager().getProviders().use(CameraRotationProvider.class, new BedrockRenderedRotation());
+         ClientTickEvents.END_CLIENT_TICK.register(BedrockRenderedRotation::tick);
++        ClientTickEvents.END_CLIENT_TICK.register(new BedrockRichPresence()::tick);
+         Via.getManager().getProviders().use(ResourcePackDownloadProvider.class, new ViaFabricPlusResourcePackDownloadProvider());
+     }
+ 
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockFriendsService.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockFriendsService.java
+index 24560dcc54f64173194d136c1dbb80f88f39c309..77d17b32eaa71aa501576eedd7f4356f2585a31c 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockFriendsService.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockFriendsService.java
+@@ -53,8 +53,8 @@ public final class BedrockFriendsService {
+ 
+     private static final URI DIRECTORY = URI.create("https://sessiondirectory.xboxlive.com/");
+     private static final URI RTA = URI.create("wss://rta.xboxlive.com/connect");
+-    private static final String SCID = "4fc10100-5f7a-4470-899b-280835760c07";
+-    private static final HttpClient HTTP =
++    static final String SCID = "4fc10100-5f7a-4470-899b-280835760c07";
++    static final HttpClient HTTP =
+             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+     private static final AtomicReference<JoinedWorld> CURRENT_WORLD = new AtomicReference<>();
+ 
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresence.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresence.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dd16f00e68154800ec9e2264827c74ab879280f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresence.java
+@@ -0,0 +1,166 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.friends;
++
++import com.google.gson.JsonObject;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.party.BedrockPartyTravel;
++import com.viaversion.viafabricplus.injection.access.core.IConnection;
++import java.net.URI;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.time.Duration;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.TimeUnit;
++import java.util.function.Function;
++import net.minecraft.client.Minecraft;
++import net.minecraft.world.level.GameType;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import org.jetbrains.annotations.Nullable;
++
++/** Serialize Xbox title updates so a slow server override cannot arrive after a clear. */
++public final class BedrockRichPresence {
++    private static final long RETRY_MILLIS = 60_000;
++    private final Function<Target, CompletableFuture<Long>> publish;
++    private volatile Target desired;
++    private Target submitted;
++    private CompletableFuture<Long> pending;
++    private long nextUpdate = Long.MIN_VALUE;
++
++    record Target(BedrockAuthManager account, @Nullable String id) {
++    }
++
++    public BedrockRichPresence() {
++        this.publish = this::send;
++    }
++
++    BedrockRichPresence(final Function<Target, CompletableFuture<Long>> publish) {
++        this.publish = publish;
++    }
++
++    public void tick(final Minecraft client) {
++        final var implementation = ViaFabricPlusBedrock.impl();
++        final boolean enabled = implementation.settings().shareServerPresence().isActive();
++        if (!enabled && this.desired == null && this.pending == null) return;
++        final var account = implementation.account().get();
++        this.update(account, enabled, enabled && account != null ? current(client, account) : null,
++                TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));
++    }
++
++    private static @Nullable String current(final Minecraft client, final BedrockAuthManager account) {
++        final var listener = client.getConnection();
++        if (client.level == null || client.gameMode == null || listener == null
++                || !(listener.getConnection() instanceof IConnection connection)) return null;
++        final var user = connection.viaFabricPlus$getUserConnection();
++        if (user == null || !user.getChannel().isActive()) return null;
++        final var session = user.get(GameSessionStorage.class);
++        final var identity = user.get(AuthData.class);
++        return activity(account, identity, session, client.gameMode.getPlayerMode(), BedrockPartyTravel.inRealm());
++    }
++
++    static @Nullable String activity(final BedrockAuthManager account, final @Nullable AuthData identity,
++                                     final @Nullable GameSessionStorage session, final GameType mode, final boolean realm) {
++        if (session == null || identity == null
++                || !account.getSessionKeyPair().getPublic().equals(identity.getSessionKeyPair().getPublic())) return null;
++        final String override = session.getRichPresenceId();
++        if (override != null && !override.isEmpty()) return override;
++        return (realm ? "Realm_" : "") + switch (mode) {
++            case CREATIVE -> "Creative";
++            case ADVENTURE -> "Adventure";
++            default -> "Survival";
++        };
++    }
++
++    void update(final @Nullable BedrockAuthManager account, final boolean enabled,
++                final @Nullable String activity, final long now) {
++        if (account == null || this.desired != null && this.desired.account != account) {
++            this.desired = null;
++            this.submitted = null;
++        }
++        if (account != null && enabled && activity != null) {
++            this.desired = new Target(account, activity);
++        } else if (this.desired != null) {
++            this.desired = new Target(account, enabled ? "Menus" : null);
++        }
++
++        if (this.pending != null) {
++            if (!this.pending.isDone()) return;
++            final long retry = this.pending.join();
++            this.pending = null;
++            if (retry > 0 && this.submitted != null && this.submitted.id != null) {
++                this.nextUpdate = now + retry;
++                this.submitted = null;
++            } else if (this.submitted != null && this.submitted.id == null && this.submitted.equals(this.desired)) {
++                this.desired = null;
++                this.submitted = null;
++            }
++        }
++        if (this.desired == null || this.desired.equals(this.submitted) || now < this.nextUpdate) return;
++        this.submitted = this.desired;
++        this.nextUpdate = now + 5000;
++        this.pending = this.publish.apply(this.submitted).exceptionally(error -> RETRY_MILLIS);
++    }
++
++    private CompletableFuture<Long> send(final Target target) {
++        return CompletableFuture.supplyAsync(() -> {
++            try {
++                if (!target.equals(this.desired)) return 0L;
++                final String xuid = target.account.getXboxUserProfile().getUpToDate().getId();
++                final String authorization = target.account.getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
++                if (!target.equals(this.desired)) return 0L;
++                final var response = BedrockFriendsService.HTTP.send(request(xuid, authorization, target.id), HttpResponse.BodyHandlers.discarding());
++                if (response.statusCode() == 200 || response.statusCode() == 201) return 0L;
++                if (response.statusCode() == 429 || response.statusCode() >= 500) {
++                    final long seconds = response.headers().firstValueAsLong("Retry-After").orElse(60);
++                    return TimeUnit.SECONDS.toMillis(Math.clamp(seconds, 60, 86400));
++                }
++            } catch (InterruptedException interrupted) {
++                Thread.currentThread().interrupt();
++            } catch (Exception unavailable) {
++                return RETRY_MILLIS;
++            }
++            return 0L;
++        });
++    }
++
++    static HttpRequest request(final String xuid, final String authorization, final @Nullable String id) {
++        if (!xuid.matches("[1-9][0-9]*")) throw new IllegalArgumentException("Invalid Xbox account ID");
++        final var body = new JsonObject();
++        body.addProperty("state", id == null ? "inactive" : "active");
++        if (id != null) {
++            final var rich = new JsonObject();
++            rich.addProperty("id", id);
++            rich.addProperty("scid", BedrockFriendsService.SCID);
++            final var activity = new JsonObject();
++            activity.add("richPresence", rich);
++            body.add("activity", activity);
++        }
++        return HttpRequest.newBuilder(URI.create("https://userpresence.xboxlive.com/users/xuid(" + xuid + ")/devices/current/titles/current"))
++                .timeout(Duration.ofSeconds(15))
++                .header("Authorization", authorization)
++                .header("x-xbl-contract-version", "3")
++                .header("Content-Type", "application/json")
++                .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyTravel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyTravel.java
+index 3e63d46980a762091059b68339a1ff535505b5ff..fde317d3641c5b07260fcdf36951abf6fbc184e3 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyTravel.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyTravel.java
+@@ -70,6 +70,10 @@ public final class BedrockPartyTravel {
+ 
+     private BedrockPartyTravel() {}
+ 
++    public static boolean inRealm() {
++        return connected != null && connected.type() == BedrockPartyDestination.Type.Realm;
++    }
++
+     public static boolean following() {
+         return follow;
+     }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+index ecddee8189016427ac83845bc10fd3900e74ae05..d22da9b58d4e364a870186cf268af08d15d16d5a 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+@@ -61,6 +61,7 @@ public final class BedrockSettings {
+ 
+     private final BooleanSetting replaceDefaultPort;
+     private final BooleanSetting muteEmoteChat;
++    private final BooleanSetting shareServerPresence;
+     private final BooleanSetting alwaysUseJavaHand;
+     private final BooleanSetting nativeLighting;
+     private final BooleanSetting allowCameraShake;
+@@ -95,6 +96,7 @@ public final class BedrockSettings {
+         this.replaceDefaultPort = group.registerBoolean("replace_default_port", true);
+         this.resourcePackDownloads = group.registerEnum("resource_pack_downloads", ResourcePackDownloads.ASK);
+         this.muteEmoteChat = group.registerBoolean("mute_emote_chat", false);
++        this.shareServerPresence = group.registerBoolean("share_server_presence", false);
+         this.alwaysUseJavaHand = group.registerBoolean("always_use_java_hand", false);
+         this.nativeLighting = group.registerBoolean("native_lighting", true);
+         this.allowCameraShake = group.registerBoolean("allow_camera_shake", true);
+@@ -213,6 +215,10 @@ public final class BedrockSettings {
+         return this.alwaysUseJavaHand;
+     }
+ 
++    public BooleanSetting shareServerPresence() {
++        return this.shareServerPresence;
++    }
++
+     public BooleanSetting muteEmoteChat() {
+         return this.muteEmoteChat;
+     }
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+index a4334b1d548c08cee1a7b12ade18a321afca06f0..f05748984d9618d4f8290f646a1070071a3cfd70 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
++++ b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+@@ -126,6 +126,7 @@
+   "bedrock_resource_packs.viafabricplus.leave": "Leave",
+   "bedrock_settings.viafabricplus.always_use_java_hand": "Always use Java hand",
+   "bedrock_settings.viafabricplus.mute_emote_chat": "Mute emote chat",
++  "bedrock_settings.viafabricplus.share_server_presence": "Share server activity on Xbox",
+   "bedrock_settings.viafabricplus.native_lighting": "Bedrock lighting and sky",
+   "bedrock_account.viafabricplus.notice": "Your browser should have opened.\nClosing this screen will cancel the process!",
+   "screen.viafabricplus.bedrock_realms": "Bedrock Realms",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresenceTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresenceTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..24da5de55480ce83521cf19a7334c9d2e77aa260
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresenceTest.java
+@@ -0,0 +1,154 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.friends;
++
++import com.google.gson.JsonParser;
++import com.sun.net.httpserver.HttpServer;
++import java.net.InetSocketAddress;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.nio.charset.StandardCharsets;
++import java.security.KeyPair;
++import java.security.PublicKey;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.concurrent.CompletableFuture;
++import net.minecraft.world.level.GameType;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class BedrockRichPresenceTest {
++    @Test
++    void serverOverrideReturnsToRealmModeThenMenusAndStopsOnOptOut() {
++        final var account = mock(BedrockAuthManager.class);
++        final var sent = new ArrayList<String>();
++        final var presence = new BedrockRichPresence(target -> {
++            sent.add(target.id());
++            return CompletableFuture.completedFuture(0L);
++        });
++        final var identity = mock(AuthData.class);
++        final var session = mock(GameSessionStorage.class);
++        final var owner = new KeyPair(mock(PublicKey.class), null);
++        when(account.getSessionKeyPair()).thenReturn(owner);
++        when(identity.getSessionKeyPair()).thenReturn(new KeyPair(mock(PublicKey.class), null));
++        when(session.getRichPresenceId()).thenReturn("Map", (String) null);
++        assertNull(BedrockRichPresence.activity(account, identity, session, GameType.CREATIVE, true));
++        when(identity.getSessionKeyPair()).thenReturn(owner);
++        final String override = BedrockRichPresence.activity(account, identity, session, GameType.CREATIVE, true);
++        presence.update(account, false, override, 0);
++        presence.update(account, true, null, 1);
++        assertTrue(sent.isEmpty());
++        presence.update(account, true, override, 2);
++        presence.update(account, true, override, 5000);
++        presence.update(account, true, BedrockRichPresence.activity(account, identity, session, GameType.CREATIVE, true), 10000);
++        presence.update(account, true, null, 15000);
++        presence.update(account, true, null, 20000);
++        presence.update(account, false, null, 25000);
++        presence.update(account, false, null, 30000);
++        assertEquals(Arrays.asList("Map", "Realm_Creative", "Menus", null), sent);
++    }
++
++    @Test
++    void pendingRequestsCoalesceAndRespectServiceBackoff() {
++        final var account = mock(BedrockAuthManager.class);
++        final var sent = new ArrayList<String>();
++        final var pending = new CompletableFuture<Long>();
++        final var presence = new BedrockRichPresence(target -> {
++            sent.add(target.id());
++            return pending;
++        });
++        presence.update(account, true, "Map", 0);
++        presence.update(account, true, "Old", 5000);
++        pending.complete(60000L);
++        presence.update(account, true, "New", 6000);
++        presence.update(account, true, "New", 65999);
++        assertEquals(List.of("Map"), sent);
++        presence.update(account, true, "New", 66000);
++        assertEquals(List.of("Map", "New"), sent);
++    }
++
++    @Test
++    void failedWithdrawalDoesNotKeepUsingCredentialsAfterOptOut() {
++        final var account = mock(BedrockAuthManager.class);
++        final var sent = new ArrayList<String>();
++        final var presence = new BedrockRichPresence(target -> {
++            sent.add(target.id());
++            return CompletableFuture.completedFuture(target.id() == null ? 60000L : 0L);
++        });
++        presence.update(account, true, "Map", 0);
++        presence.update(account, false, null, 5000);
++        presence.update(account, false, null, 6000);
++        presence.update(account, false, null, 70000);
++        assertEquals(Arrays.asList("Map", null), sent);
++    }
++
++    @Test
++    void accountChangeCannotPublishThePreviousSessionToAnotherProfile() {
++        final var sent = new ArrayList<String>();
++        final var presence = new BedrockRichPresence(target -> {
++            sent.add(target.id());
++            return CompletableFuture.completedFuture(0L);
++        });
++        presence.update(mock(BedrockAuthManager.class), true, "Map", 0);
++        presence.update(mock(BedrockAuthManager.class), true, null, 5000);
++        assertEquals(List.of("Map"), sent);
++    }
++
++    @Test
++    void xboxRequestUsesFixedDestinationAndEscapesTheServerId() throws Exception {
++        final var request = BedrockRichPresence.request("12345", "fixture", "Map\"/1");
++        assertEquals(URI.create("https://userpresence.xboxlive.com/users/xuid(12345)/devices/current/titles/current"), request.uri());
++        assertThrows(IllegalArgumentException.class, () -> BedrockRichPresence.request("0)/other", "fixture", "Map"));
++        final var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        final var received = new CompletableFuture<String>();
++        server.createContext(request.uri().getPath(), exchange -> {
++            try (exchange) {
++                if ("POST".equals(exchange.getRequestMethod())
++                        && "3".equals(exchange.getRequestHeaders().getFirst("x-xbl-contract-version"))
++                        && "fixture".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
++                    received.complete(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
++                }
++                exchange.sendResponseHeaders(201, -1);
++            }
++        });
++        server.start();
++        try (var client = HttpClient.newHttpClient()) {
++            final var local = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + request.uri().getPath());
++            client.send(HttpRequest.newBuilder(request, (key, value) -> true).uri(local).build(), HttpResponse.BodyHandlers.discarding());
++            final var body = JsonParser.parseString(received.getNow("")).getAsJsonObject();
++            assertEquals("active", body.get("state").getAsString());
++            final var rich = body.getAsJsonObject("activity").getAsJsonObject("richPresence");
++            assertEquals("Map\"/1", rich.get("id").getAsString());
++            assertEquals("4fc10100-5f7a-4470-899b-280835760c07", rich.get("scid").getAsString());
++        } finally {
++            server.stop(0);
++        }
++    }
++}
