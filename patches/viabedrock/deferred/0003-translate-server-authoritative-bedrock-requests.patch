@@ -394,10 +394,17 @@ trigger wear. Leave the actual block change to the server.
 
 Protocol 2259 ContainerRegistryCleanupPacketPayload allows at most
 1000 removed names. Reject larger batches before changing the registry.
-Bedrock 1.26.70.3 forwards the batch at 0x143ef49b1. Java embeds the
-contents in the holder item instead of reading them from the registry.
-Refresh each visible holder after the batch so nested contents disappear
-and a reused dynamic ID starts empty.
+Bedrock 1.26.70.3 forwards the batch at 0x143ef49b1.
+A 1.26.70.3 GUI scale 2 recording kept the contents of a physical
+bundle after registry cleanup for its ID. Reopening inventory still
+showed seven emeralds. A holderless slot update changed seven to
+three across another reopen. An empty delta cleared the contents
+and the next full slot restored them.
+
+Drop only entries unreachable from a physical holder. Follow nested
+bundles with the same traversal used by slot updates. A cleanup of
+unreferenced containers no longer needs a Java content resend.
+Reject truncated, trailing and oversized cleanup lists as a unit.
 
 Bedrock 1.26.70.3 brackets a cursor press with packet 358 even when a
 furnace rejects apples as fuel. Swaps send their request inside the
@@ -12651,7 +12658,7 @@ index 01f581d48da9f14f85033248b218f2769d75f386..52a929ad3eeb28a6cdfea40f1abf796e
                  default -> {
                      ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received unsupported inventory transaction type: " + inventoryTransaction.transactionType());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a97218b3ad4f 100644
+index aeba5946020e218887ac8a0de86f32c924ec3e04..5417b12f2ac74131d1b369d0f02b593aa5c3cf31 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -17,16 +17,22 @@
@@ -12708,7 +12715,7 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
  import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
  import net.raphimc.viabedrock.api.model.entity.Entity;
  import net.raphimc.viabedrock.api.util.PacketFactory;
-@@ -57,415 +62,916 @@ import net.raphimc.viabedrock.api.util.TextUtil;
+@@ -57,415 +62,909 @@ import net.raphimc.viabedrock.api.util.TextUtil;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -12736,10 +12743,8 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
  
  import java.util.ArrayList;
 +import java.util.LinkedHashMap;
-+import java.util.LinkedHashSet;
  import java.util.List;
 +import java.util.Map;
-+import java.util.Set;
 +import java.util.concurrent.ThreadLocalRandom;
  import java.util.logging.Level;
 +import java.util.random.RandomGenerator;
@@ -13192,7 +13197,8 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
 +        }
 +        applyArmorChanges(wrapper, armor, updates);
 +    }
-+
+ 
+-        protocol.registerServerbound(ServerboundPackets26_3.CONTAINER_CLICK, null, wrapper -> {
 +    private static boolean damagesArmor(final SharedTypes_Legacy_ActorDamageCause cause) {
 +        return switch (cause) {
 +            case Override, Suffocation, Fall, FireTick, Drowning, Void, SelfDestruct, Magic, Wither, Starve,
@@ -13200,8 +13206,7 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
 +            default -> true;
 +        };
 +    }
- 
--        protocol.registerServerbound(ServerboundPackets26_3.CONTAINER_CLICK, null, wrapper -> {
++
 +    private static BedrockItem damagedArmor(final BedrockItem current, final int damage) {
 +        final BedrockItem copy = current.copy();
 +        if (copy.tag() == null) {
@@ -13553,26 +13558,21 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
 +                    wrapper.cancel();
 +                    final InventoryTracker inventoryTracker =
 +                            wrapper.user().get(InventoryTracker.class);
-+                    final FullContainerName[] removedContainers =
-+                            wrapper.read(
-+                                    BedrockTypes.FULL_CONTAINER_NAME_ARRAY); // removed containers
-+                    if (removedContainers.length > 1000) {
-+                        throw new IllegalArgumentException("Invalid removed container count " + removedContainers.length);
++                    final FullContainerName[] removedContainers;
++                    try {
++                        removedContainers = wrapper.read(BedrockTypes.FULL_CONTAINER_NAME_ARRAY);
++                        if (removedContainers.length > 1000 || wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                            return;
++                        }
++                    } catch (final InformativeException malformed) {
++                        return;
 +                    }
-+                    final Set<Container> holders = new LinkedHashSet<>();
++                    // A held bundle still receives slot deltas without a storage item after cleanup.
 +                    for (final FullContainerName containerName : removedContainers) {
 +                        final BundleContainer bundle = inventoryTracker.getDynamicContainer(containerName);
-+                        if (bundle != null) {
-+                            final Container holder = bundle.javaHoldingContainer();
-+                            if (holder != null) {
-+                                holders.add(holder);
-+                            }
++                        if (bundle != null && bundle.javaHoldingContainer() == null) {
 +                            inventoryTracker.removeDynamicContainer(containerName);
 +                        }
-+                    }
-+                    // Java stores nested contents on the visible item. Rebuild it after the entire batch.
-+                    for (final Container holder : holders) {
-+                        PacketFactory.sendJavaContainerSetContent(wrapper.user(), holder);
 +                    }
 +                });
 +        protocol.registerClientbound(
@@ -13724,9 +13724,8 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
 +                            ? inventory.getCurrentContainer() : inventory.getInventoryContainer();
 +                    if (inventory.getPendingCloseContainer() != null
 +                            || slot < 0 || slot > Short.MAX_VALUE || selectedItem < -1) {
-                         return;
-                     }
--                    final Container container = inventoryTracker.getContainerServerbound(containerId);
++                        return;
++                    }
 +                    final InventoryRequestTracker requests = wrapper.user().get(InventoryRequestTracker.class);
 +                    if (requests.hasPending()) {
 +                        if (!requests.queueBundleSelection(screen, (short) slot, selectedItem)) {
@@ -13749,8 +13748,9 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
 +                    final int button = wrapper.read(Types.VAR_INT);
 +                    final InventoryTracker tracker = wrapper.user().get(InventoryTracker.class);
 +                    if (tracker.getPendingCloseContainer() != null) {
-+                        return;
-+                    }
+                         return;
+                     }
+-                    final Container container = inventoryTracker.getContainerServerbound(containerId);
 +                    final Container container = tracker.getContainerServerbound((byte) containerId);
                      if (container == null) {
 +                        return;
@@ -13964,7 +13964,7 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
          protocol.registerServerbound(
                  ServerboundPackets26_3.EDIT_BOOK,
                  null,
-@@ -502,29 +1008,51 @@ public final class InventoryPackets {
+@@ -502,29 +1001,51 @@ public final class InventoryPackets {
                          PacketFactory.sendJavaContainerSetContent(wrapper.user(), inventory);
                      }
                  });
@@ -14037,7 +14037,7 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..28713bc16d1389501cf8914a8f43a972
      }
  
      private static boolean trySendBookEdits(final UserConnection user, final int slot, final BedrockItem book,
-@@ -599,7 +1127,33 @@ public final class InventoryPackets {
+@@ -599,7 +1120,33 @@ public final class InventoryPackets {
          return true;
      }
  
@@ -45473,10 +45473,10 @@ index 0000000000000000000000000000000000000000..fd9a5663e06c6d713c86095a61a5c688
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/BundleHolderPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/BundleHolderPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1471a5ec4a70745b5ab0084e7aafee428664ca7
+index 0000000000000000000000000000000000000000..435e6b2a1b167d2775bb7d3592df66694bf677ba
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/BundleHolderPacketTest.java
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,610 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -45682,39 +45682,76 @@ index 0000000000000000000000000000000000000000..f1471a5ec4a70745b5ab0084e7aafee4
 +    }
 +
 +    @Test
-+    void registryCleanupRefreshesTheVisibleRootOnceAfterRemovingNestedBundles() throws Exception {
++    void cleanupKeepsHeldBundlesLiveAndRemovesOnlyUnreferencedEntries() throws Exception {
 +        final Fixture f = new Fixture();
 +        final BundleContainer outer = f.register(0);
 +        f.inventory.getInventoryContainer().setItem(9, bundle(0));
 +        outer.setItem(0, bundle(1));
-+        outer.setItem(1, bundle(2));
-+        f.register(1).setItem(0, item(306, 2, 40));
-+        f.register(2).setItem(0, item(306, 3, 41));
++        final BundleContainer inner = f.register(1);
++        inner.setItem(0, item(306, 7, 40));
 +        f.register(3);
 +
 +        try (var packets = mockStatic(PacketFactory.class)) {
-+            packets.when(() -> PacketFactory.sendJavaContainerSetContent(f.user, f.inventory.getInventoryContainer())).thenAnswer(call -> {
-+                assertNull(f.inventory.getDynamicContainer(name(1)));
-+                assertNull(f.inventory.getDynamicContainer(name(2)));
-+                return null;
-+            });
-+            f.cleanup(name(1), name(2), name(1), name(3), name(99));
-+            f.cleanup(name(1));
-+            packets.verify(() -> PacketFactory.sendJavaContainerSetContent(f.user, f.inventory.getInventoryContainer()));
-+            packets.verifyNoMoreInteractions();
++            f.cleanup(name(0), name(1), name(1), name(3), name(99));
++            packets.verifyNoInteractions();
 +        }
 +        assertSame(outer, f.inventory.getDynamicContainer(name(0)));
++        assertSame(inner, f.inventory.getDynamicContainer(name(1)));
 +        assertNull(f.inventory.getDynamicContainer(name(3)));
++        assertEquals(7, inner.getItem(0).amount());
++        assertFalse(f.slot(name(1), null, 0, item(306, 3, 41)).isCancelled());
++        assertEquals(3, inner.getItem(0).amount());
++
++        f.inventory.getInventoryContainer().setItem(9, BedrockItem.empty());
++        f.cleanup(name(0), name(1));
++        assertNull(f.inventory.getDynamicContainer(name(0)));
++        assertNull(f.inventory.getDynamicContainer(name(1)));
 +        assertTrue(f.register(1).getItem(0).isEmpty());
 +    }
 +
 +    @Test
-+    void oversizedRegistryCleanupLeavesThePreviousContentsIntact() {
++    void incompleteOrTrailingCleanupCannotRemoveAnOrphanBeforeItsHolderArrives() throws Exception {
++        final Fixture f = new Fixture();
++        final BundleContainer pending = f.register(1);
++        pending.setItem(0, item(306, 7, 40));
++        final ByteBuf frame = Unpooled.buffer();
++        try {
++            BedrockTypes.FULL_CONTAINER_NAME_ARRAY.write(frame, new FullContainerName[]{name(1), name(2)});
++            final int size = frame.readableBytes();
++            frame.writeByte(0);
++            for (final int length : new int[]{size - 1, size + 1}) {
++                final PacketWrapper packet = new PacketWrapperImpl(ClientboundBedrockPackets.CONTAINER_REGISTRY_CLEANUP, frame.slice(0, length), f.user);
++                f.protocol.clientbound(packet);
++                assertTrue(packet.isCancelled());
++                assertSame(pending, f.inventory.getDynamicContainer(name(1)));
++            }
++        } finally {
++            frame.release();
++        }
++        f.cleanup(name(1));
++        assertNull(f.inventory.getDynamicContainer(name(1)));
++    }
++
++    @Test
++    void registrySlotRequiresDynamicNameAndCompatibleStorage() throws Exception {
++        final Fixture f = new Fixture();
++        final BundleContainer live = f.register(1);
++        final BedrockItem change = item(306, 2, 40);
++        assertTrue(f.slot(null, bundle(1), 0, change).isCancelled());
++        assertTrue(f.slot(new FullContainerName(ContainerEnumName.DynamicContainer, null), bundle(1), 0, change).isCancelled());
++        assertTrue(f.slot(FullContainerName.EMPTY, bundle(1), 0, change).isCancelled());
++        assertTrue(f.slot(name(1), item(306, 1, 41), 0, change).isCancelled());
++        assertEquals(0, live.serverRevision());
++        assertTrue(live.getItem(0).isEmpty());
++    }
++
++    @Test
++    void oversizedRegistryCleanupLeavesThePreviousContentsIntact() throws Exception {
 +        final Fixture f = new Fixture();
 +        final BundleContainer existing = f.register(1);
 +        final FullContainerName[] removed = new FullContainerName[1001];
 +        Arrays.fill(removed, name(1));
-+        assertThrows(IllegalArgumentException.class, () -> f.cleanup(removed));
++        f.cleanup(removed);
 +        assertSame(existing, f.inventory.getDynamicContainer(name(1)));
 +    }
 +
