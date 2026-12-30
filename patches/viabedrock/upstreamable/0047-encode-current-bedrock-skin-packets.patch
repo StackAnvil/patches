@@ -19,6 +19,12 @@ skin name. Read both names and reject truncation or extra bytes before
 calling the skin provider. Otherwise a malformed default update can
 replace a player's appearance and dismiss a pending skin change.
 
+Protocol 2259 SkinImage limits each dimension to 4096 and the pixel
+payload to 67108864 bytes. Four 1.26.70.3 captures used zero dimensions
+and no bytes for all 26 absent images. Reject other size mismatches
+before allocating pixels so a corrupt image cannot turn into a default
+skin acknowledgment. Read RGBA directly from the validated buffer.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeSkinAssembler.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeSkinAssembler.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..2f2fe883eca233bc64b8f8b6f7e439011df3b658
@@ -1169,18 +1175,62 @@ index 6fa7aec918fb5422805854f1b2636e245c9060d4..9be12ef287ee5631b538433692e487ca
  
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/ImageType.java b/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/ImageType.java
-index 2431d957e5e75c24ac7b806268b5ef53286db525..a92474825c34e878608a84038278a5875e0cfabb 100644
+index 2431d957e5e75c24ac7b806268b5ef53286db525..57fe814c76059cdf0f01892d4d7301e5da2bb795 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/ImageType.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/ImageType.java
-@@ -35,7 +35,7 @@ public class ImageType extends Type<BufferedImage> {
-         final int height = buffer.readIntLE();
-         final byte[] data = BedrockTypes.BYTE_ARRAY.read(buffer);
+@@ -25,6 +25,8 @@ import java.awt.image.BufferedImage;
  
+ public class ImageType extends Type<BufferedImage> {
+ 
++    private static final int MAX_DIMENSION = 4096;
++
+     public ImageType() {
+         super(BufferedImage.class);
+     }
+@@ -33,17 +35,19 @@ public class ImageType extends Type<BufferedImage> {
+     public BufferedImage read(final ByteBuf buffer) {
+         final int width = buffer.readIntLE();
+         final int height = buffer.readIntLE();
+-        final byte[] data = BedrockTypes.BYTE_ARRAY.read(buffer);
+-
 -        if (width <= 0 || height <= 0 || data.length == 0 || data.length != width * height * 4) {
-+        if (width <= 0 || height <= 0 || data.length == 0 || data.length != (long) width * height * 4) {
++        final int length = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(buffer);
++        if (width == 0 && height == 0 && length == 0) {
              return null;
          }
++        validateDimensions(width, height);
++        if (length != width * height * 4 || !buffer.isReadable(length)) {
++            throw new IllegalArgumentException("Invalid skin image byte count");
++        }
  
+         final BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+         for (int y = 0; y < height; y++) {
+             for (int x = 0; x < width; x++) {
+-                final int index = (y * width + x) * 4;
+-                final int argb = ((data[index + 3] & 0xFF) << 24) | ((data[index] & 0xFF) << 16) | ((data[index + 1] & 0xFF) << 8) | data[index + 2] & 0xFF;
++                final int argb = Integer.rotateRight(buffer.readInt(), 8);
+                 image.setRGB(x, y, argb);
+             }
+         }
+@@ -59,11 +63,18 @@ public class ImageType extends Type<BufferedImage> {
+             return;
+         }
+ 
++        validateDimensions(value.getWidth(), value.getHeight());
+         buffer.writeIntLE(value.getWidth());
+         buffer.writeIntLE(value.getHeight());
+         BedrockTypes.BYTE_ARRAY.write(buffer, getImageData(value));
+     }
+ 
++    private static void validateDimensions(final int width, final int height) {
++        if (width <= 0 || width > MAX_DIMENSION || height <= 0 || height > MAX_DIMENSION) {
++            throw new IllegalArgumentException("Invalid skin image dimensions");
++        }
++    }
++
+     public static byte[] getImageData(final BufferedImage image) {
+         final byte[] data = new byte[image.getWidth() * image.getHeight() * 4];
+         for (int y = 0; y < image.getHeight(); y++) {
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeSkinChangeTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeSkinChangeTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..f3216e2ae3e9ac422cb424ced51a9b6ff12aaba3
@@ -2230,10 +2280,10 @@ index 0000000000000000000000000000000000000000..56a639580eeaf2e672dd178eff21a2ea
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/primitive/ImageTypeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/primitive/ImageTypeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8594de820716d68862445f96dcf7d7540d786c0d
+index 0000000000000000000000000000000000000000..012ca4fac1abc3343b038d8802cb3cb27d226995
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/types/primitive/ImageTypeTest.java
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,61 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2263,12 +2313,28 @@ index 0000000000000000000000000000000000000000..8594de820716d68862445f96dcf7d754
 +class ImageTypeTest {
 +
 +    @Test
++    void distinguishesEmptyImagesFromMissingPixelsAndOutOfRangeDimensions() {
++        final ByteBuf buffer = Unpooled.buffer();
++        try {
++            BedrockTypes.IMAGE.write(buffer, null);
++            assertNull(BedrockTypes.IMAGE.read(buffer));
++            buffer.clear().writeIntLE(64).writeIntLE(64).writeByte(0);
++            assertThrows(IllegalArgumentException.class, () -> BedrockTypes.IMAGE.read(buffer));
++            buffer.clear().writeIntLE(4097).writeIntLE(1);
++            BedrockTypes.BYTE_ARRAY.write(buffer, new byte[4097 * 4]);
++            assertThrows(IllegalArgumentException.class, () -> BedrockTypes.IMAGE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
 +    void rejectsOverflowedDimensionsAndTruncatedPixelDataBeforeImageAllocation() {
 +        final ByteBuf buffer = Unpooled.buffer();
 +        try {
 +            buffer.writeIntLE(0x40000001).writeIntLE(1);
 +            BedrockTypes.BYTE_ARRAY.write(buffer, new byte[4]);
-+            assertNull(BedrockTypes.IMAGE.read(buffer));
++            assertThrows(IllegalArgumentException.class, () -> BedrockTypes.IMAGE.read(buffer));
 +            buffer.clear();
 +            buffer.writeIntLE(64).writeIntLE(64);
 +            BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, Integer.MAX_VALUE);

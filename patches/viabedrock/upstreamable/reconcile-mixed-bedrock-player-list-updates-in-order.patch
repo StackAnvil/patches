@@ -17,6 +17,11 @@ coordinates and hides by this ID at 0x1479fa180. Leaving the old
 association active exposes stale coordinates after a replacement.
 Preserve the marker for a same-actor name or skin refresh.
 
+Read the full protocol 2259 player list, including every serialized
+skin and the final color, before applying any removal or addition.
+Discard a malformed batch as a unit so a bad image, truncated field
+or trailing data cannot leave a player missing from the roster.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardObjective.java b/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardObjective.java
 index 774522b9abd2e992ff550290a755d0011d23cc5b..caff86328d0e2552ac2c62447ae6ef399e35942e 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardObjective.java
@@ -117,28 +122,32 @@ index 774522b9abd2e992ff550290a755d0011d23cc5b..caff86328d0e2552ac2c62447ae6ef39
          resetScore.send(BedrockProtocol.class);
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index 55672cb9504af339d0f9a74cd23e41bb285199b9..41e68d7010d39d27f70d56b2cb27ca0e3eeaa458 100644
+index 55672cb9504af339d0f9a74cd23e41bb285199b9..f7ed408681aa1d7d5a8555d0403fe08b6da18d99 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-@@ -422,80 +422,102 @@ public final class HudPackets {
+@@ -422,80 +422,68 @@ public final class HudPackets {
  
              wrapper.cancel();
  
 -            final int size = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // size
--
--            final Map<UUID, GameProfile> profiles = new LinkedHashMap<>();
--            final Map<UUID, Long> removedActors = new LinkedHashMap<>();
--            final Set<UUID> uuidsToRemove = new LinkedHashSet<>();
--            final List<String> removeNames = new ArrayList<>();
-+            final int size = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
-+            if (size < 0 || size > 1000) {
++            final List<PlayerListChange> changes;
++            try {
++                changes = readPlayerList(wrapper);
++            } catch (final InformativeException malformed) {
 +                wrapper.clearInputBuffer();
 +                return;
 +            }
++            if (changes == null) {
++                return;
++            }
  
-+            // Validate the entire batch before changing the roster or forwarding any skins.
-+            final List<PlayerListChange> changes = new ArrayList<>(size);
-             for (int i = 0; i < size; i++) {
++            // Bedrock applies changes in wire order. Java replaces profiles in two separate packets.
+             final Map<UUID, GameProfile> profiles = new LinkedHashMap<>();
+             final Map<UUID, Long> removedActors = new LinkedHashMap<>();
+-            final Set<UUID> uuidsToRemove = new LinkedHashSet<>();
+-            final List<String> removeNames = new ArrayList<>();
+-
+-            for (int i = 0; i < size; i++) {
 -                final PlayerListPacketType action = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT) == 1 ? PlayerListPacketType.Add : PlayerListPacketType.Remove; // action
 -                wrapper.read(Types.UNSIGNED_BYTE); // ordinal #blameMojang
 -
@@ -172,49 +181,11 @@ index 55672cb9504af339d0f9a74cd23e41bb285199b9..41e68d7010d39d27f70d56b2cb27ca0e
 -                        if (entry != null) {
 -                            uuidsToRemove.add(uuid);
 -                        }
-+                final int variant = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
-+                final PlayerListPacketType action = PlayerListPacketType.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
-+                // Cereal orders Remove before Add, the opposite of the Action enum.
-+                if (action == null || variant != (action == PlayerListPacketType.Add ? 1 : 0)) {
-+                    wrapper.clearInputBuffer();
-+                    return;
-+                }
-+                final UUID uuid = wrapper.read(BedrockTypes.UUID);
-+                if (action == PlayerListPacketType.Remove) {
-+                    changes.add(new PlayerListChange(uuid, 0, null, null));
-+                    continue;
-+                }
-+                final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // actorUniqueId
-+                final String name = wrapper.read(BedrockTypes.STRING); // name
-+                final String xuid = wrapper.read(BedrockTypes.STRING); // xuid
-+                final String playFabId = wrapper.read(BedrockTypes.STRING); // skin PlayFab id
-+                final String platformOnlineId = wrapper.read(BedrockTypes.STRING); // platform online id
-+                final int deviceOs = wrapper.read(BedrockTypes.INT_LE); // device os
-+                final SkinData skin = wrapper.read(BedrockTypes.SKIN); // skin
-+                final boolean isTeacher = wrapper.read(Types.BOOLEAN); // is teacher
-+                final boolean isHost = wrapper.read(Types.BOOLEAN); // is host
-+                final boolean isSubClient = wrapper.read(Types.BOOLEAN); // is sub client
-+                wrapper.read(BedrockTypes.INT_LE); // color (argb)
-+
-+                final GameProfile profile = new GameProfile(name, uuid, new GameProfile.Property[]{
-+                    new GameProfile.Property("xuid", xuid),
-+                    new GameProfile.Property("playfab_id", playFabId),
-+                    new GameProfile.Property("platform_online_id", platformOnlineId),
-+                    new GameProfile.Property("device_os", String.valueOf(deviceOs)),
-+                    new GameProfile.Property("is_teacher", String.valueOf(isTeacher)),
-+                    new GameProfile.Property("is_host", String.valueOf(isHost)),
-+                    new GameProfile.Property("is_subclient", String.valueOf(isSubClient))
-+                });
-+                changes.add(new PlayerListChange(uuid, entityUniqueId, profile, skin));
-+            }
- 
+-
 -                        final Pair<ScoreboardObjective, ScoreboardEntry> scoreboardEntry = scoreboardTracker.getEntryForPlayer(entityUniqueId);
 -                        if (scoreboardEntry != null) {
 -                            scoreboardEntry.key().updateEntry(wrapper.user(), scoreboardEntry.value());
 -                        }
-+            // Bedrock applies changes in wire order. Java replaces profiles in two separate packets.
-+            final Map<UUID, GameProfile> profiles = new LinkedHashMap<>();
-+            final Map<UUID, Long> removedActors = new LinkedHashMap<>();
 +            final Set<UUID> removals = new LinkedHashSet<>();
 +            final Set<String> removedNames = new LinkedHashSet<>();
 +            final Set<Long> changedActors = new LinkedHashSet<>();
@@ -286,7 +257,59 @@ index 55672cb9504af339d0f9a74cd23e41bb285199b9..41e68d7010d39d27f70d56b2cb27ca0e
                  }
              }
  
-@@ -937,4 +959,7 @@ public final class HudPackets {
+@@ -934,7 +922,59 @@ public final class HudPackets {
+     private HudPackets() {
+     }
+ 
++    private static List<PlayerListChange> readPlayerList(final PacketWrapper wrapper) throws InformativeException {
++        final int size = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
++        if (size < 0 || size > 1000) {
++            wrapper.clearInputBuffer();
++            return null;
++        }
++
++        // Validate the entire batch before changing the roster or forwarding any skins.
++        final List<PlayerListChange> changes = new ArrayList<>(size);
++        for (int i = 0; i < size; i++) {
++            final int variant = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
++            final PlayerListPacketType action = PlayerListPacketType.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
++            // Cereal orders Remove before Add, the opposite of the Action enum.
++            if (action == null || variant != (action == PlayerListPacketType.Add ? 1 : 0)) {
++                wrapper.clearInputBuffer();
++                return null;
++            }
++            final UUID uuid = wrapper.read(BedrockTypes.UUID);
++            if (action == PlayerListPacketType.Remove) {
++                changes.add(new PlayerListChange(uuid, 0, null, null));
++                continue;
++            }
++            final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // actorUniqueId
++            final String name = wrapper.read(BedrockTypes.STRING); // name
++            final String xuid = wrapper.read(BedrockTypes.STRING); // xuid
++            final String playFabId = wrapper.read(BedrockTypes.STRING); // skin PlayFab id
++            final String platformOnlineId = wrapper.read(BedrockTypes.STRING); // platform online id
++            final int deviceOs = wrapper.read(BedrockTypes.INT_LE); // device os
++            final SkinData skin = wrapper.read(BedrockTypes.SKIN); // skin
++            final boolean isTeacher = wrapper.read(Types.BOOLEAN); // is teacher
++            final boolean isHost = wrapper.read(Types.BOOLEAN); // is host
++            final boolean isSubClient = wrapper.read(Types.BOOLEAN); // is sub client
++            wrapper.read(BedrockTypes.INT_LE); // color (argb)
++
++            final GameProfile profile = new GameProfile(name, uuid, new GameProfile.Property[]{
++                new GameProfile.Property("xuid", xuid),
++                new GameProfile.Property("playfab_id", playFabId),
++                new GameProfile.Property("platform_online_id", platformOnlineId),
++                new GameProfile.Property("device_os", String.valueOf(deviceOs)),
++                new GameProfile.Property("is_teacher", String.valueOf(isTeacher)),
++                new GameProfile.Property("is_host", String.valueOf(isHost)),
++                new GameProfile.Property("is_subclient", String.valueOf(isSubClient))
++            });
++            changes.add(new PlayerListChange(uuid, entityUniqueId, profile, skin));
++        }
++
++        return wrapper.read(Types.REMAINING_BYTES).length == 0 ? changes : null;
++    }
++
      private record ScoreChange(long id, String objective, ScoreboardEntry entry) {
      }
  
@@ -406,7 +429,7 @@ index 76a70aac2d4c135095c83ef926c2a7a5c22a85b0..7c1d700d432ec0234b0b93dca87767f0
 -
  }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
-index 16979ee5c10e499a10b00ba53dcedf83cd383688..bea030595660d93399b8bc95ab98a6a04cd03cb1 100644
+index 16979ee5c10e499a10b00ba53dcedf83cd383688..e3203cb537feab3b76aebb034168821ce3b0e698 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
 @@ -40,6 +40,9 @@ import net.raphimc.viabedrock.ViaManagerOverride;
@@ -464,7 +487,7 @@ index 16979ee5c10e499a10b00ba53dcedf83cd383688..bea030595660d93399b8bc95ab98a6a0
      @Test
      void samePacketRefreshKeepsTheLoadedPlayersMode() throws Exception {
          checkProfileRefresh(20, false);
-@@ -171,24 +145,149 @@ final class PlayerGameTypePacketTest {
+@@ -171,24 +145,176 @@ final class PlayerGameTypePacketTest {
          assertEquals(GameMode.CREATIVE, fixture.players.getJavaGameMode(remote, GameType.Survival));
      }
  
@@ -578,6 +601,33 @@ index 16979ee5c10e499a10b00ba53dcedf83cd383688..bea030595660d93399b8bc95ab98a6a0
 +        }
 +    }
 +
++    @Test
++    void malformedRosterTailDoesNotRemoveAnExistingPlayer() throws Exception {
++        final Fixture fixture = new Fixture();
++        final UUID current = UUID.randomUUID();
++        fixture.players.addPlayer(current, 30, "before");
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.UNSIGNED_VAR_INT.write(input, 2);
++            writeRemoval(input, current);
++            final int skinStart = writeProfile(input, UUID.randomUUID(), 31, "after");
++            final int size = input.readableBytes();
++            input.writeByte(0);
++            for (final int length : new int[]{size + 1, size - 1}) {
++                fixture.translate(ClientboundBedrockPackets.PLAYER_LIST, input.slice(0, length));
++                assertEquals("before", fixture.players.getPlayer(current).value());
++                assertTrue(fixture.sent.isEmpty());
++            }
++            // The empty skin ID and resource patch each occupy one byte.
++            input.setIntLE(skinStart + 2, 64).setIntLE(skinStart + 6, 64);
++            fixture.translate(ClientboundBedrockPackets.PLAYER_LIST, input.slice(0, size));
++            assertEquals("before", fixture.players.getPlayer(current).value());
++            assertTrue(fixture.sent.isEmpty());
++        } finally {
++            input.release();
++        }
++    }
++
      private static void writeRemoval(final ByteBuf input, final UUID uuid) {
          input.writeByte(0).writeByte(1);
          BedrockTypes.UUID.write(input, uuid);
@@ -626,11 +676,11 @@ index 16979ee5c10e499a10b00ba53dcedf83cd383688..bea030595660d93399b8bc95ab98a6a0
      }
  
      @Test
-@@ -258,6 +357,21 @@ final class PlayerGameTypePacketTest {
+@@ -258,6 +384,23 @@ final class PlayerGameTypePacketTest {
          return new PlayerPrediction(frame, new Position3f(0, 0, 0), new Position3f(0, 0, 0), PlayerPosture.STANDING, false, false, false, false, 1F, false, false);
      }
  
-+    private static void writeProfile(final ByteBuf input, final UUID uuid, final long actor, final String name) {
++    private static int writeProfile(final ByteBuf input, final UUID uuid, final long actor, final String name) {
 +        BedrockTypes.UNSIGNED_VAR_INT.write(input, 1); // Add variant
 +        input.writeByte(0); // ordinal
 +        BedrockTypes.UUID.write(input, uuid);
@@ -640,15 +690,17 @@ index 16979ee5c10e499a10b00ba53dcedf83cd383688..bea030595660d93399b8bc95ab98a6a0
 +            BedrockTypes.STRING.write(input, "");
 +        }
 +        input.writeIntLE(0);
++        final int skinStart = input.writerIndex();
 +        BedrockTypes.SKIN.write(input, new SkinData("", "", null, List.of(), null, "", "", "",
 +                false, false, false, false, "", "", "wide", "#FF000000", List.of(), List.of(), false, "", ""));
 +        input.writeBoolean(false).writeBoolean(false).writeBoolean(false).writeIntLE(0);
++        return skinStart;
 +    }
 +
      private static final class Fixture {
          private final Map<Class<?>, Object> storage = new HashMap<>();
          private final List<byte[]> sent = new ArrayList<>();
-@@ -316,6 +430,7 @@ final class PlayerGameTypePacketTest {
+@@ -316,6 +459,7 @@ final class PlayerGameTypePacketTest {
              session.setLevelGameType(GameType.Survival);
              this.storage.put(GameSessionStorage.class, session);
              this.storage.put(PlayerListStorage.class, this.players);
@@ -656,7 +708,7 @@ index 16979ee5c10e499a10b00ba53dcedf83cd383688..bea030595660d93399b8bc95ab98a6a0
              final var tracker = new EntityTracker(this.user);
              this.storage.put(EntityTracker.class, tracker);
              this.local = tracker.addEntity(new ClientPlayerEntity(this.user, 100, UUID.randomUUID(),
-@@ -368,6 +483,22 @@ final class PlayerGameTypePacketTest {
+@@ -368,6 +512,22 @@ final class PlayerGameTypePacketTest {
              return packet;
          }
  
@@ -679,7 +731,7 @@ index 16979ee5c10e499a10b00ba53dcedf83cd383688..bea030595660d93399b8bc95ab98a6a0
          private Map<UUID, GameMode> addedProfileModes() throws Exception {
              final Map<UUID, GameMode> result = new HashMap<>();
              for (final byte[] bytes : this.sent) {
-@@ -384,7 +515,7 @@ final class PlayerGameTypePacketTest {
+@@ -384,7 +544,7 @@ final class PlayerGameTypePacketTest {
                          final UUID uuid = Types.UUID.read(input);
                          Types.STRING.read(input);
                          Types.PROFILE_PROPERTY_ARRAY.read(input);
@@ -688,7 +740,7 @@ index 16979ee5c10e499a10b00ba53dcedf83cd383688..bea030595660d93399b8bc95ab98a6a0
                          Types.BOOLEAN.read(input);
                          Types.OPTIONAL_TAG.read(input);
                      }
-@@ -401,6 +532,7 @@ final class PlayerGameTypePacketTest {
+@@ -401,6 +561,7 @@ final class PlayerGameTypePacketTest {
          private TestProtocol() {
              ClientPlayerPackets.register(this);
              HudPackets.register(this);
