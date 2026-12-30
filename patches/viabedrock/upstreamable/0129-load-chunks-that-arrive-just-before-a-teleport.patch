@@ -32,19 +32,28 @@ chunk that the server has no reason to resend. Read the server-built
 chunk coordinates before changing view state so a truncated list
 cannot partially apply the update.
 
+Protocol 2259 ends NetworkChunkPublisherUpdate with the server-built
+chunk coordinates. Read the entire list before changing either view
+parameter. Reject a negative count, incomplete coordinate pair or
+trailing bytes without moving the cache or forwarding data into
+Java's radius packet.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index ae2c64e6c3a6b42d33c4b2ae097cc59b546fa84d..60d2bc3b1fe323ca3f5f804f950ad1327cf1da4b 100644
+index ae2c64e6c3a6b42d33c4b2ae097cc59b546fa84d..8bca62bd037166fd93f89567dcf447435323fbc8 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-@@ -34,6 +34,7 @@ import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+@@ -32,8 +32,10 @@ import com.viaversion.viaversion.api.protocol.packet.State;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
  import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.exception.InformativeException;
  import com.viaversion.viaversion.util.Key;
  import com.viaversion.viaversion.libs.fastutil.ints.IntObjectPair;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
  import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
  import io.netty.buffer.ByteBuf;
-@@ -227,6 +228,8 @@ public final class WorldPackets {
+@@ -227,6 +229,8 @@ public final class WorldPackets {
              wrapper.cancel();
              final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
              final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
@@ -53,7 +62,7 @@ index ae2c64e6c3a6b42d33c4b2ae097cc59b546fa84d..60d2bc3b1fe323ca3f5f804f950ad132
  
              final int chunkX = wrapper.read(BedrockTypes.VAR_INT); // chunk x
              final int chunkZ = wrapper.read(BedrockTypes.VAR_INT); // chunk z
-@@ -234,6 +237,12 @@ public final class WorldPackets {
+@@ -234,6 +238,12 @@ public final class WorldPackets {
              if (dimension != chunkTracker.getDimension()) {
                  return;
              }
@@ -66,19 +75,33 @@ index ae2c64e6c3a6b42d33c4b2ae097cc59b546fa84d..60d2bc3b1fe323ca3f5f804f950ad132
              final int sectionCount = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // sub chunk count
              final boolean requestSubChunks = wrapper.read(Types.BOOLEAN); // has client request limit
  
-@@ -550,23 +559,25 @@ public final class WorldPackets {
+@@ -549,24 +559,38 @@ public final class WorldPackets {
+             }
          });
          protocol.registerClientbound(ClientboundBedrockPackets.NETWORK_CHUNK_PUBLISHER_UPDATE, ClientboundPackets26_4.SET_CHUNK_CACHE_RADIUS, wrapper -> {
-             final BlockPosition position = wrapper.read(BedrockTypes.BLOCK_POSITION); // center position
+-            final BlockPosition position = wrapper.read(BedrockTypes.BLOCK_POSITION); // center position
 -            final int radius = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT) >> 4; // radius
-+            final int radius = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT) >>> 4; // radius
-+            final int count = wrapper.read(BedrockTypes.INT_LE); // server built chunks count
-+            if (count < 0) {
-+                throw new IllegalArgumentException("Negative server-built chunk count: " + count);
-+            }
-+            for (int i = 0; i < count; i++) {
-+                wrapper.read(BedrockTypes.VAR_INT); // chunk x
-+                wrapper.read(BedrockTypes.VAR_INT); // chunk z
++            final BlockPosition position;
++            final int radius;
++            try {
++                position = wrapper.read(BedrockTypes.BLOCK_POSITION);
++                radius = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT) >>> 4;
++                final int count = wrapper.read(BedrockTypes.INT_LE);
++                if (count < 0) {
++                    wrapper.cancel();
++                    return;
++                }
++                for (int i = 0; i < count; i++) {
++                    wrapper.read(BedrockTypes.VAR_INT); // chunk x
++                    wrapper.read(BedrockTypes.VAR_INT); // chunk z
++                }
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                wrapper.cancel();
++                return;
 +            }
 +
              wrapper.write(Types.VAR_INT, radius); // radius
@@ -189,10 +212,10 @@ index 0000000000000000000000000000000000000000..0c0d647741130f00e9d29682f5e55ac6
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d1da3babcc3ca1c77bd01e6634a35090a0fec26d
+index 0000000000000000000000000000000000000000..94a946b1c7ec6a5bb578b83d3bd58d999924dea7
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,158 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -214,14 +237,24 @@ index 0000000000000000000000000000000000000000..d1da3babcc3ca1c77bd01e6634a35090
 +
 +import com.google.common.collect.HashBiMap;
 +import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
 +import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.ViaBedrock;
 +import net.raphimc.viabedrock.api.model.BlockState;
 +import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.Dimension;
 +import net.raphimc.viabedrock.protocol.data.generated.java.RegistryKeys;
++import net.raphimc.viabedrock.protocol.packet.WorldPackets;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +
 +import java.util.List;
 +import java.util.Map;
@@ -232,11 +265,45 @@ index 0000000000000000000000000000000000000000..d1da3babcc3ca1c77bd01e6634a35090
 +import static org.junit.jupiter.api.Assertions.assertNotNull;
 +import static org.junit.jupiter.api.Assertions.assertSame;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
++import static org.mockito.Mockito.eq;
 +import static org.mockito.Mockito.mock;
 +import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.verifyNoInteractions;
 +import static org.mockito.Mockito.when;
 +
 +class ChunksAheadOfCenterTest {
++
++    @Test
++    void malformedServerBuiltChunksCannotMoveThePublisher() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        WorldPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.NETWORK_CHUNK_PUBLISHER_UPDATE),
++                eq(ClientboundPackets26_4.SET_CHUNK_CACHE_RADIUS), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(ChunkTracker.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        when(user.get(ChunkTracker.class)).thenReturn(tracker);
++        final var input = Unpooled.buffer();
++        try {
++            for (int count : new int[]{-1, 2, 0}) {
++                input.clear();
++                BedrockTypes.BLOCK_POSITION.write(input, new BlockPosition(-144, 64, 48));
++                BedrockTypes.UNSIGNED_VAR_INT.write(input, 48);
++                input.writeIntLE(count);
++                BedrockTypes.VAR_INT.write(input, -10);
++                BedrockTypes.VAR_INT.write(input, 4);
++                final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.NETWORK_CHUNK_PUBLISHER_UPDATE, input, user);
++                handler.getValue().handle(packet);
++                assertTrue(packet.isCancelled());
++            }
++            verifyNoInteractions(tracker);
++        } finally {
++            input.release();
++        }
++    }
 +
 +    @Test
 +    void shrinkingAndMovingThePublisherKeepsChunksInsideBothViews() throws Exception {
