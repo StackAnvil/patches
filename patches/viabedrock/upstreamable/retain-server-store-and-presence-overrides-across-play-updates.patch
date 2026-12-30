@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:38:46 +0100
+Subject: [PATCH] Retain server store and presence overrides across play
+ updates
+
+Share the protocol 2259 optional fields between StartGame and packets
+346 and 347. Keep each store id and display name together. Clear the
+presence override on missing configuration, missing id or an empty id.
+Apply complete updates only and reset both overrides on a new join.
+
+Bedrock 1.26.70.3 applies these changes at 0x143f05330 and
+0x143f065a0. The richPresenceId schema limits the string to 50.
+Keep this untrusted metadata local to the connection. It grants no
+permission to publish presence, open a URL or release a receipt.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 5765a9f86a11b7096015067a081fb31bf166ddbc..ef058c4fbbc1bcb90ab7b9f3a03655803bd8388c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -104,6 +104,7 @@ public class BedrockProtocol
+         LoginPackets.register(this);
+         ConfigurationPackets.register(this);
+         PlayPackets.register(this);
++        ServerConfigurationPackets.register(this);
+         MultiStatePackets.register(this);
+         ResourcePackPackets.register(this);
+         PrimitiveShapePackets.register(this);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+index 2766e7754d94612edf8aba86d07e902a86536a65..69ccc9bfed2765c8df7879d928f552494b25160e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+@@ -207,11 +207,11 @@ public enum ClientboundBedrockPackets implements ClientboundPacketType {
+     DATA_DRIVEN_UI_CLOSE_SCREEN(MinecraftPacketIds.ClientboundDataDrivenUICloseScreenPacket.getValue()),
+     DATA_DRIVEN_UI_RELOAD(MinecraftPacketIds.ClientboundDataDrivenUIReloadPacket.getValue()),
+     SEND_PARTY_DESTINATION_COOKIE(MinecraftPacketIds.SendPartyDestinationCookie.getValue()),
++    SERVER_STORE_INFO(MinecraftPacketIds.ServerStoreInfoPacket.getValue()),
++    SERVER_PRESENCE_INFO(MinecraftPacketIds.ServerPresenceInfoPacket.getValue()),
+     MATCHMAKING_STATE(MinecraftPacketIds.ClientboundMatchmakingState.getValue());
+     // PRIMITIVE_SHAPES(MinecraftPacketIds.PrimitiveShapesPacket.getValue()),
+     // CAMERA_SPLINE(MinecraftPacketIds.CameraSpline.getValue()),
+-    // SERVER_STORE_INFO(MinecraftPacketIds.ServerStoreInfo.getValue()),
+-    // SERVER_PRESENCE_INFO(MinecraftPacketIds.ServerPresenceInfo.getValue());
+ 
+     private static final ClientboundBedrockPackets[] REGISTRY = new ClientboundBedrockPackets[512];
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 0248b127a3e11ab4c12cf14646c000b539e8c828..663ba003934fe022b52b981ac5ec48b645823ea0 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -327,7 +327,7 @@ public final class JoinPackets {
+                 wrapper.read(Types.BOOLEAN); // client side generation
+                 final boolean hashedRuntimeBlockIds = wrapper.read(Types.BOOLEAN); // use hashed block runtime ids
+                 final boolean soundServerAuthoritative = wrapper.read(Types.BOOLEAN); // server authoritative sounds
+-                gameSession.setManagedChat(readServerConfiguration(wrapper));
++                readServerConfiguration(wrapper, gameSession);
+                 wrapper.read(BedrockTypes.STRING); // server id
+                 wrapper.read(BedrockTypes.STRING); // scenario id
+                 wrapper.read(BedrockTypes.STRING); // world id
+@@ -730,7 +730,10 @@ public final class JoinPackets {
+         return dayCycleStopTime >= 0 ? dayCycleStopTime : levelTime;
+     }
+ 
+-    static boolean readServerConfiguration(final PacketWrapper wrapper) {
++    static void readServerConfiguration(final PacketWrapper wrapper, final GameSessionStorage session) {
++        GameSessionStorage.StoreEntry store = null;
++        String presence = null;
++        boolean managedChat = false;
+         if (wrapper.read(Types.BOOLEAN)) { // has server join information
+             if (wrapper.read(Types.BOOLEAN)) { // has gathering join information
+                 wrapper.read(BedrockTypes.UUID); // experience id
+@@ -752,18 +755,15 @@ public final class JoinPackets {
+                     wrapper.read(BedrockTypes.STRING); // server id
+                 }
+             }
+-            if (wrapper.read(Types.BOOLEAN)) { // has store entry point info
+-                wrapper.read(BedrockTypes.STRING); // store id
+-                wrapper.read(BedrockTypes.STRING); // store name
+-            }
+-            if (wrapper.read(Types.BOOLEAN) && wrapper.read(Types.BOOLEAN)) { // presence config and optional override
+-                wrapper.read(BedrockTypes.STRING); // rich presence id
+-            }
++            store = ServerConfigurationPackets.readStore(wrapper);
++            presence = ServerConfigurationPackets.readPresence(wrapper);
+             if (wrapper.read(Types.BOOLEAN)) { // has managed chat
+-                return wrapper.read(Types.BOOLEAN); // managed chat enabled
++                managedChat = wrapper.read(Types.BOOLEAN);
+             }
+         }
+-        return false;
++        session.setStoreEntry(store);
++        session.setRichPresenceId(presence);
++        session.setManagedChat(managedChat);
+     }
+ 
+     static DimensionDefinition readOverworldDefinition(final PacketWrapper wrapper) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ServerConfigurationPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ServerConfigurationPackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..68f603c7bf4abceec8f0163555bd8af0eb6c1969
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ServerConfigurationPackets.java
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import java.nio.charset.StandardCharsets;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++public final class ServerConfigurationPackets {
++
++    private ServerConfigurationPackets() {
++    }
++
++    public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.SERVER_STORE_INFO, null, wrapper -> {
++            wrapper.cancel();
++            final GameSessionStorage.StoreEntry store = readStore(wrapper);
++            if (wrapper.read(Types.REMAINING_BYTES).length == 0) {
++                wrapper.user().get(GameSessionStorage.class).setStoreEntry(store);
++            }
++        });
++        protocol.registerClientbound(ClientboundBedrockPackets.SERVER_PRESENCE_INFO, null, wrapper -> {
++            wrapper.cancel();
++            final String presence = readPresence(wrapper);
++            if (wrapper.read(Types.REMAINING_BYTES).length == 0) {
++                wrapper.user().get(GameSessionStorage.class).setRichPresenceId(presence);
++            }
++        });
++    }
++
++    static GameSessionStorage.StoreEntry readStore(final PacketWrapper wrapper) {
++        if (!wrapper.read(Types.BOOLEAN)) {
++            return null;
++        }
++        return new GameSessionStorage.StoreEntry(wrapper.read(BedrockTypes.STRING), wrapper.read(BedrockTypes.STRING));
++    }
++
++    static String readPresence(final PacketWrapper wrapper) {
++        if (!wrapper.read(Types.BOOLEAN) || !wrapper.read(Types.BOOLEAN)) {
++            return null;
++        }
++        final byte[] id = wrapper.read(BedrockTypes.BYTE_ARRAY);
++        if (id.length > 50) {
++            throw new IllegalArgumentException("Rich presence ID exceeds 50 bytes");
++        }
++        return id.length == 0 ? null : new String(id, StandardCharsets.UTF_8);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 8254d509fd890a472f8459877df31458faa7de8e..68d69097b38065df414b6d48f750f553143a1948 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -65,6 +65,8 @@ public class GameSessionStorage extends StoredObject {
+     private ChatRestrictionLevel chatRestrictionLevel;
+     private boolean selfSigned;
+     private boolean managedChat;
++    private volatile StoreEntry storeEntry;
++    private volatile String richPresenceId;
+     private boolean emoteChatMuted;
+     private boolean commandsEnabled;
+     private boolean offhandParity;
+@@ -89,6 +91,22 @@ public class GameSessionStorage extends StoredObject {
+         this.selfSigned = selfSigned;
+     }
+ 
++    public StoreEntry getStoreEntry() {
++        return this.storeEntry;
++    }
++
++    public void setStoreEntry(final StoreEntry storeEntry) {
++        this.storeEntry = storeEntry;
++    }
++
++    public String getRichPresenceId() {
++        return this.richPresenceId;
++    }
++
++    public void setRichPresenceId(final String richPresenceId) {
++        this.richPresenceId = richPresenceId;
++    }
++
+     public void setManagedChat(final boolean managedChat) {
+         this.managedChat = managedChat;
+     }
+@@ -381,4 +399,7 @@ public class GameSessionStorage extends StoredObject {
+     public record ServerStats(float serverTime, float networkTime) {
+     }
+ 
++    public record StoreEntry(String id, String name) {
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerConfigurationPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerConfigurationPacketsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..26e69831ff48851913a8052a5964479e9a9bf9a7
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerConfigurationPacketsTest.java
+@@ -0,0 +1,123 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class ServerConfigurationPacketsTest {
++
++    private final UserConnection user = mock(UserConnection.class);
++    private final GameSessionStorage session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++
++    @Test
++    void updatesAndClearsJoinOverridesIndependently() throws Exception {
++        final ByteBuf join = Unpooled.buffer();
++        try {
++            join.writeBoolean(true).writeBoolean(false).writeBoolean(true);
++            BedrockTypes.STRING.write(join, "a");
++            BedrockTypes.STRING.write(join, "First");
++            join.writeBoolean(true).writeBoolean(true);
++            BedrockTypes.STRING.write(join, "hub");
++            join.writeBoolean(true).writeBoolean(true).writeByte(77);
++            JoinPackets.readServerConfiguration(new PacketWrapperImpl(ClientboundBedrockPackets.START_GAME, join, this.user), this.session);
++            assertEquals(77, join.readByte());
++            assertEquals(new GameSessionStorage.StoreEntry("a", "First"), this.session.getStoreEntry());
++            assertEquals("hub", this.session.getRichPresenceId());
++        } finally {
++            join.release();
++        }
++        this.apply(346, 1, 1, 'b', 1, 'B');
++        assertEquals(new GameSessionStorage.StoreEntry("b", "B"), this.session.getStoreEntry());
++        assertEquals("hub", this.session.getRichPresenceId());
++        this.apply(347, 1, 1, 1, 'x');
++        this.apply(346, 0);
++        assertNull(this.session.getStoreEntry());
++        assertEquals("x", this.session.getRichPresenceId());
++        this.apply(347, 1, 0);
++        assertNull(this.session.getRichPresenceId());
++        this.apply(347, 1, 1, 1, 'y');
++        this.apply(347, 1, 1, 0);
++        assertNull(this.session.getRichPresenceId());
++        this.apply(347, 1, 1, 1, 'z');
++        this.apply(347, 0);
++        assertNull(this.session.getRichPresenceId());
++    }
++
++    @Test
++    void rejectsIncompleteOrTrailingUpdatesWithoutReplacingPreviousValues() throws Exception {
++        this.apply(346, 1, 1, 'a', 1, 'A');
++        this.apply(347, 1, 1, 1, 'b');
++        this.apply(346, 0, 1);
++        this.apply(347, 0, 1);
++        assertThrows(Exception.class, () -> this.apply(346, 1, 1, 'c', 1));
++        final int[] oversized = new int[54];
++        oversized[0] = oversized[1] = 1;
++        oversized[2] = 51;
++        assertThrows(IllegalArgumentException.class, () -> this.apply(347, oversized));
++        assertEquals(new GameSessionStorage.StoreEntry("a", "A"), this.session.getStoreEntry());
++        assertEquals("b", this.session.getRichPresenceId());
++    }
++
++    @Test
++    void joiningWithoutConfigurationDropsBothPreviousOverrides() throws Exception {
++        this.apply(346, 1, 1, 'a', 1, 'A');
++        this.apply(347, 1, 1, 1, 'x');
++        final ByteBuf join = Unpooled.buffer().writeBoolean(false);
++        try {
++            JoinPackets.readServerConfiguration(new PacketWrapperImpl(ClientboundBedrockPackets.START_GAME, join, this.user), this.session);
++            assertNull(this.session.getStoreEntry());
++            assertNull(this.session.getRichPresenceId());
++        } finally {
++            join.release();
++        }
++    }
++
++    private void apply(final int id, final int... fields) throws Exception {
++        final var type = ClientboundBedrockPackets.getPacket(id);
++        final var protocol = mock(BedrockProtocol.class);
++        ServerConfigurationPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(type), isNull(), handler.capture());
++        when(this.user.get(GameSessionStorage.class)).thenReturn(this.session);
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            for (int field : fields) {
++                bytes.writeByte(field);
++            }
++            final var packet = new PacketWrapperImpl(type, bytes, this.user);
++            handler.getValue().handle(packet);
++            assertTrue(packet.isCancelled());
++        } finally {
++            bytes.release();
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/StartGameServerConfigurationTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/StartGameServerConfigurationTest.java
+index 4b7a52cc6d75277ee0fb7b0535385f240008e180..3f4aeb48cbd590b6a3611f87e4f9da62358687c7 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/StartGameServerConfigurationTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/StartGameServerConfigurationTest.java
+@@ -21,10 +21,12 @@ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+ import io.netty.buffer.ByteBuf;
+ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import org.junit.jupiter.params.ParameterizedTest;
+ import org.junit.jupiter.params.provider.ValueSource;
+ 
+-import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.verify;
+ 
+ class StartGameServerConfigurationTest {
+ 
+@@ -41,7 +43,9 @@ class StartGameServerConfigurationTest {
+             buffer.writeBoolean(enabled);
+ 
+             final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.START_GAME, buffer, null);
+-            assertEquals(enabled, JoinPackets.readServerConfiguration(wrapper));
++            final var session = mock(GameSessionStorage.class);
++            JoinPackets.readServerConfiguration(wrapper, session);
++            verify(session).setManagedChat(enabled);
+         } finally {
+             buffer.release();
+         }
