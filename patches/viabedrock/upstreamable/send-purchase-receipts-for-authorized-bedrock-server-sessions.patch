@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:47:14 +0100
+Subject: [PATCH] Send purchase receipts for authorized Bedrock server sessions
+
+Bedrock 1.26.70.3 checks a configured address and store ID at
+0x1479c6530 and sends the optional entitlement result at 0x1479c6fd9.
+Offer a cached provider lookup on first spawn, after initialization.
+Require an independently authorized endpoint and account. Recheck
+the grant and session before emitting protocol 2259 packet 92.
+A store update alone cannot trigger a submission.
+
+Exercise the packet bytes with synthetic entries and reject revoked
+grants, changed accounts, invalid batches and pending disconnects.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 5d1ad670884839c17f8c02dc18fa676bcf87ba62..d36616170ae9210a645d7ec5fa4e6dbf8e455e03 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -27,6 +27,7 @@ import com.viaversion.nbt.tag.ListTag;
+ import com.viaversion.nbt.tag.Tag;
+ import com.viaversion.viaversion.api.connection.ProtocolInfo;
+ import com.viaversion.viaversion.api.connection.StorableObject;
++import com.viaversion.viaversion.api.Via;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.GameProfile;
+ import com.viaversion.viaversion.api.minecraft.RegistryEntry;
+@@ -64,6 +65,7 @@ import net.raphimc.viabedrock.protocol.model.DimensionDefinition;
+ import net.raphimc.viabedrock.protocol.model.*;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.provider.PurchaseReceiptProvider;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import net.raphimc.viabedrock.protocol.types.primitive.TagType;
+@@ -183,6 +185,7 @@ public final class JoinPackets {
+                     final PacketWrapper setLocalPlayerAsInitialized = PacketWrapper.create(ServerboundBedrockPackets.SET_LOCAL_PLAYER_AS_INITIALIZED, wrapper.user());
+                     setLocalPlayerAsInitialized.write(BedrockTypes.UNSIGNED_VAR_LONG, clientPlayer.runtimeId()); // entity runtime id
+                     setLocalPlayerAsInitialized.sendToServer(BedrockProtocol.class);
++                    PurchaseReceipts.send(wrapper.user(), Via.getManager().getProviders().get(PurchaseReceiptProvider.class));
+                 } else {
+                     wrapper.setPacketType(ClientboundPackets26_4.DISCONNECT);
+                     writePlayStatusKickMessage(wrapper, status);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PurchaseReceipts.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PurchaseReceipts.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0088dc02ac6e2a1e9e1e39f975f172c156cffbe
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PurchaseReceipts.java
+@@ -0,0 +1,87 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import java.util.List;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.provider.PurchaseReceiptProvider;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.HandshakeStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++final class PurchaseReceipts {
++
++    private PurchaseReceipts() {
++    }
++
++    static void send(final UserConnection user, final PurchaseReceiptProvider provider) {
++        if (provider == null || !connected(user)) {
++            return;
++        }
++        final AuthData account = user.get(AuthData.class);
++        final HandshakeStorage address = user.get(HandshakeStorage.class);
++        final GameSessionStorage session = user.get(GameSessionStorage.class);
++        if (account == null || address == null || session == null) {
++            return;
++        }
++        final GameSessionStorage.StoreEntry store = session.getStoreEntry();
++        if (store == null || store.id().isBlank()) {
++            return;
++        }
++        final String[] receipts;
++        try {
++            final PurchaseReceiptProvider.Route route = provider.authorizedRoute(user);
++            if (route == null || !store.id().equals(route.storeId()) || !address.hostname().equalsIgnoreCase(route.hostname())
++                    || address.port() != route.port() || address.hostname().isBlank()) {
++                return;
++            }
++            final List<String> entries = provider.receipts(user, route);
++            if (entries == null || entries.isEmpty() || entries.size() > 10000) {
++                return;
++            }
++            receipts = entries.toArray(String[]::new);
++            for (final String entry : receipts) {
++                if (entry == null || entry.isBlank()) {
++                    return;
++                }
++            }
++            if (!route.equals(provider.authorizedRoute(user))) {
++                return;
++            }
++        } catch (final RuntimeException ignored) {
++            // Provider failures can include sensitive account data.
++            return;
++        }
++        if (!connected(user) || user.get(AuthData.class) != account || user.get(HandshakeStorage.class) != address
++                || user.get(GameSessionStorage.class) != session || session.getStoreEntry() != store) {
++            return;
++        }
++        final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.PURCHASE_RECEIPT, user);
++        packet.write(BedrockTypes.STRING_ARRAY, receipts);
++        packet.sendToServer(BedrockProtocol.class);
++    }
++
++    private static boolean connected(final UserConnection user) {
++        return !user.isPendingDisconnect() && user.getChannel().isActive();
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/PurchaseReceiptProvider.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/PurchaseReceiptProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..971a5598f43f6dccec308909b7d9baaa02624a41
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/PurchaseReceiptProvider.java
+@@ -0,0 +1,38 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.provider;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.platform.providers.Provider;
++import java.util.List;
++
++public interface PurchaseReceiptProvider extends Provider {
++
++    /**
++     * Return a trusted configuration only for an authenticated account and verified server connection.
++     * Never derive this authority from a server packet. Called on the connection thread.
++     */
++    Route authorizedRoute(UserConnection user);
++
++    /** Return cached receipts for this account and route, or an empty list if no grant is available. */
++    List<String> receipts(UserConnection user, Route route);
++
++    record Route(String hostname, int port, String storeId) {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PurchaseReceiptsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PurchaseReceiptsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ccb52e3cdfbe3b4f496af5117ddfa500635e899
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PurchaseReceiptsTest.java
+@@ -0,0 +1,122 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import io.netty.channel.Channel;
++import java.util.Collections;
++import java.util.List;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.provider.PurchaseReceiptProvider;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.HandshakeStorage;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.mockito.Mockito.*;
++
++final class PurchaseReceiptsTest {
++
++    private final UserConnection user = mock(UserConnection.class);
++    private final PurchaseReceiptProvider provider = mock(PurchaseReceiptProvider.class);
++    private final PurchaseReceiptProvider.Route route = new PurchaseReceiptProvider.Route("fixture.invalid", 19132, "shop");
++    private final GameSessionStorage session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++
++    @BeforeEach
++    void connect() {
++        final Channel channel = mock(Channel.class);
++        when(channel.isActive()).thenReturn(true);
++        when(this.user.getChannel()).thenReturn(channel);
++        final var account = mock(AuthData.class);
++        when(this.user.get(AuthData.class)).thenReturn(account);
++        when(this.user.get(HandshakeStorage.class)).thenReturn(new HandshakeStorage(2259, "Fixture.invalid", 19132));
++        when(this.user.get(GameSessionStorage.class)).thenReturn(this.session);
++        this.session.setStoreEntry(new GameSessionStorage.StoreEntry("shop", "Fixture"));
++        when(this.provider.authorizedRoute(this.user)).thenReturn(this.route);
++    }
++
++    @Test
++    void sendsOnlyTheAuthorizedVectorOnTheMatchingConnection() throws Exception {
++        final var packet = spy(new PacketWrapperImpl(ServerboundBedrockPackets.PURCHASE_RECEIPT, null, this.user));
++        doNothing().when(packet).sendToServer(BedrockProtocol.class);
++        when(this.provider.receipts(this.user, this.route)).thenReturn(List.of("a", "bc"));
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.PURCHASE_RECEIPT, this.user)).thenReturn(packet);
++            PurchaseReceipts.send(this.user, this.provider);
++            verify(packet).sendToServer(BedrockProtocol.class);
++            final var data = Unpooled.buffer();
++            try {
++                packet.writeToBuffer(data);
++                final byte[] bytes = new byte[data.readableBytes()];
++                data.readBytes(bytes);
++                assertArrayEquals(new byte[]{92, 2, 1, 97, 2, 98, 99}, bytes);
++            } finally {
++                data.release();
++            }
++        }
++    }
++
++    @Test
++    void rejectsUntrustedRoutesBeforeReadingAnyReceipts() throws Exception {
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            when(this.provider.authorizedRoute(this.user)).thenReturn(null,
++                    new PurchaseReceiptProvider.Route("other.invalid", 19132, "shop"),
++                    new PurchaseReceiptProvider.Route("fixture.invalid", 19133, "shop"),
++                    new PurchaseReceiptProvider.Route("fixture.invalid", 19132, "other"));
++            for (int i = 0; i < 4; i++) {
++                PurchaseReceipts.send(this.user, this.provider);
++            }
++            this.session.setStoreEntry(null);
++            PurchaseReceipts.send(this.user, this.provider);
++            verify(this.provider, never()).receipts(any(), any());
++            packets.verifyNoInteractions();
++        }
++    }
++
++    @Test
++    void dropsMissingInvalidRevokedOrStaleGrants() throws Exception {
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            when(this.provider.receipts(this.user, this.route)).thenReturn(List.of()).thenReturn(List.of(" "))
++                    .thenReturn(Collections.nCopies(10001, "a")).thenThrow(new IllegalStateException()).thenReturn(List.of("a"));
++            for (int i = 0; i < 4; i++) {
++                PurchaseReceipts.send(this.user, this.provider);
++            }
++            when(this.provider.authorizedRoute(this.user)).thenReturn(this.route, null, this.route);
++            PurchaseReceipts.send(this.user, this.provider);
++            final var replacement = mock(AuthData.class);
++            doAnswer(call -> {
++                when(this.user.get(AuthData.class)).thenReturn(replacement);
++                return List.of("a");
++            }).when(this.provider).receipts(this.user, this.route);
++            PurchaseReceipts.send(this.user, this.provider);
++            doAnswer(call -> {
++                when(this.user.isPendingDisconnect()).thenReturn(true);
++                return List.of("a");
++            }).when(this.provider).receipts(this.user, this.route);
++            PurchaseReceipts.send(this.user, this.provider);
++            packets.verifyNoInteractions();
++        }
++    }
++
++}
