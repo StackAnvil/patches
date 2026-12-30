@@ -29,4 +29,41 @@ final class TimedEffectTest {
         assertEquals(0, boost.adjustedDuration(15));
         assertEquals(-1, new TimedEffect(1, 0, -1, 4, -1, 0, -1, 0).adjustedDuration(15));
     }
+
+    @Test
+    void replayKeepsTheConfirmedRocketDurationWhenItReappliesTheUse() {
+        final var timeline = new EffectTimeline();
+        timeline.beginFrame();
+        timeline.completeFrame();
+        timeline.beginFrame();
+        timeline.predictGlideBoost(1, 1);
+        timeline.completeFrame();
+        timeline.accept(new TimedEffect(1, 0, 25, 174, 0, 175, 1, 174));
+
+        timeline.applyPhysicalCommands(1, id -> id == 1);
+        timeline.predictGlideBoost(1, 1);
+        timeline.finishPhysicalReplay(id -> id == 1);
+
+        assertTrue(timeline.hasGlideBoost(1, 24));
+        assertFalse(timeline.hasGlideBoost(1, 25));
+    }
+
+    @Test
+    void aCorrectionForAnotherEffectDoesNotExtendAShortRocketOrSuppressTheNextUse() {
+        final var timeline = new EffectTimeline();
+        timeline.beginFrame();
+        timeline.completeFrame();
+        timeline.beginFrame();
+        timeline.predictGlideBoost(1, 1);
+        timeline.completeFrame();
+        timeline.accept(new TimedEffect(1, 0, 3, 174, 0, 175, 1, 174));
+        timeline.accept(new TimedEffect(1, 2, 8, 174, 0, 175, 1, 174));
+        timeline.replayCorrections();
+
+        assertTrue(timeline.hasGlideBoost(1, 2));
+        assertFalse(timeline.hasGlideBoost(1, 3));
+        timeline.beginFrame();
+        timeline.predictGlideBoost(1, 2);
+        assertTrue(timeline.hasGlideBoost(1, 3));
+    }
 }

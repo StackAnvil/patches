@@ -255,6 +255,10 @@ public class EffectTimeline {
         final MovementEffectType type = MovementEffectType.GLIDE_BOOST;
         final Map<MovementEffectType, EffectState> actorEffects = this.effects.computeIfAbsent(entityId, ignored -> new EnumMap<>(MovementEffectType.class));
         final EffectState state = actorEffects.get(type);
+        // A replay applies the server command before repeating the rocket use for that input.
+        if (state != null && confirmedGlide(state.effect, state.predictedFrame, previousInput)) {
+            return;
+        }
         final TimedEffect admission = new TimedEffect(entityId, type.value, 20,
                 state == null ? 0 : state.effect().serverTick(), previousInput, 0, -1, 0);
         actorEffects.put(type, this.state(admission, previousInput, previousInput));
@@ -263,6 +267,10 @@ public class EffectTimeline {
             input.inputs.add(admission);
             this.framedActors.add(entityId);
         }
+    }
+
+    private static boolean confirmedGlide(final TimedEffect effect, final long predictedFrame, final long input) {
+        return input >= 0 && predictedFrame < 0 && effect.clientFrame() == input;
     }
 
     private EffectState state(final TimedEffect effect, final long predictedFrame) {
@@ -359,7 +367,13 @@ public class EffectTimeline {
                 for (TimedEffect input : frame.inputs) {
                     if (input.entityId() == entityId) {
                         // A local admission keeps its own timestamp, which can precede the frame that admitted it.
-                        values.put(MovementEffectType.getByValue(input.type()), new ReplayValue(input, input.clientFrame(), input.remainingAt(frame.id), true));
+                        final MovementEffectType type = MovementEffectType.getByValue(input.type());
+                        final ReplayValue current = values.get(type);
+                        if (type == MovementEffectType.GLIDE_BOOST && current != null
+                                && confirmedGlide(current.effect, current.predictedFrame, input.clientFrame())) {
+                            continue;
+                        }
+                        values.put(type, new ReplayValue(input, input.clientFrame(), input.remainingAt(frame.id), true));
                     }
                 }
                 // An open frame still has to run physical movement, which consumes the duration
