@@ -14,6 +14,11 @@ Bedrock 1.26.70.3 checks persona and custom skin restrictions separately in the 
 
 Enforce transfer bounds and snapshot ordering in bedrock-skins before dispatching client packets.
 
+Protocol 2259 PlayerSkinPacketPayload ends after the localized old
+skin name. Read both names and reject truncation or extra bytes before
+calling the skin provider. Otherwise a malformed default update can
+replace a player's appearance and dismiss a pending skin change.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeSkinAssembler.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeSkinAssembler.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..2f2fe883eca233bc64b8f8b6f7e439011df3b658
@@ -501,10 +506,18 @@ index 6a20f283100f0c996999b0f94b52d7742843bc0e..006f879c902961d7475fc52ba34708e3
                      && wrapper.user().has(ChunkTracker.class)) {
                  wrapper.user().get(ChunkTracker.class).sendNativeBlockSnapshot();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-index 31671f31fa6d8df6f76de64a96965af3124c7666..ece11a750b68694c944925af39c8f4d7467c5696 100644
+index 31671f31fa6d8df6f76de64a96965af3124c7666..6b251fc8f5975919ed61ec02614c239c977c92d9 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-@@ -54,6 +54,7 @@ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+@@ -25,6 +25,7 @@ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+@@ -54,6 +55,7 @@ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
  import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
  import net.raphimc.viabedrock.protocol.storage.PlayerListStorage;
  import net.raphimc.viabedrock.protocol.storage.PlayerWaypointTracker;
@@ -512,8 +525,27 @@ index 31671f31fa6d8df6f76de64a96965af3124c7666..ece11a750b68694c944925af39c8f4d7
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  
  import java.util.UUID;
-@@ -210,6 +211,12 @@ public final class OtherPlayerPackets {
-             wrapper.read(BedrockTypes.STRING); // old skin name
+@@ -204,12 +206,27 @@ public final class OtherPlayerPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.PLAYER_SKIN, null, wrapper -> {
+             wrapper.cancel();
+-            final UUID uuid = wrapper.read(BedrockTypes.UUID); // uuid
+-            final SkinData skin = wrapper.read(BedrockTypes.SKIN); // skin
+-            wrapper.read(BedrockTypes.STRING); // new skin name
+-            wrapper.read(BedrockTypes.STRING); // old skin name
++            final UUID uuid;
++            final SkinData skin;
++            try {
++                uuid = wrapper.read(BedrockTypes.UUID);
++                skin = wrapper.read(BedrockTypes.SKIN);
++                wrapper.read(BedrockTypes.STRING); // localized new skin name
++                wrapper.read(BedrockTypes.STRING); // localized old skin name
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                return;
++            }
  
              Via.getManager().getProviders().get(SkinProvider.class).setSkin(wrapper.user(), uuid, skin);
 +            if (skin.skinData() == null && skin.skinId().isEmpty()) {
@@ -1445,6 +1477,107 @@ index b08113757c5c34a2af94b464e6006fadbf0c6d97..20c1c8515ca977cd7842928863c66e6e
          input.writeBoolean(false).writeBoolean(false).writeBoolean(false).writeIntLE(0);
      }
  
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerSkinPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerSkinPacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..72be1fb833178df95f85353ffb220d42b0ec3cf7
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerSkinPacketTest.java
+@@ -0,0 +1,95 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.Via;
++import com.viaversion.viaversion.api.ViaManager;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
++import com.viaversion.viaversion.api.platform.providers.ViaProviders;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.SkinData;
++import net.raphimc.viabedrock.protocol.provider.SkinProvider;
++import net.raphimc.viabedrock.protocol.storage.SkinChangeStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.*;
++
++final class PlayerSkinPacketTest {
++
++    @Test
++    void malformedDefaultSkinCannotReplaceTheSkinOrRejectPendingChanges() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var protocol = mock(BedrockProtocol.class);
++        OtherPlayerPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.PLAYER_SKIN), isNull(), handler.capture());
++
++        final var user = mock(UserConnection.class);
++        final var info = mock(ProtocolInfo.class);
++        when(info.protocolVersion()).thenReturn(ProtocolVersion.v26_4_1);
++        when(info.serverProtocolVersion()).thenReturn(ProtocolVersion.v26_4_1);
++        when(user.getProtocolInfo()).thenReturn(info);
++        final var changes = mock(SkinChangeStorage.class);
++        when(user.get(SkinChangeStorage.class)).thenReturn(changes);
++        final var skins = mock(SkinProvider.class);
++        final var providers = new ViaProviders();
++        providers.register(SkinProvider.class, skins);
++        final var manager = mock(ViaManager.class);
++        when(manager.getProviders()).thenReturn(providers);
++
++        final var uuid = UUID.randomUUID();
++        final var skin = new SkinData("", "", null, List.of(), null, "", "", "", false, false, false, false,
++                "", "", "wide", "#00000000", List.of(), List.of(), false, "", "");
++        final var input = Unpooled.buffer();
++        try (var via = mockStatic(Via.class)) {
++            via.when(Via::getManager).thenReturn(manager);
++            BedrockTypes.UUID.write(input, uuid);
++            BedrockTypes.SKIN.write(input, skin);
++            BedrockTypes.STRING.write(input, "Default");
++            BedrockTypes.STRING.write(input, "Previous");
++            final int size = input.readableBytes();
++            input.writeByte(0);
++            for (final int length : new int[]{size + 1, size - 1, size}) {
++                final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.PLAYER_SKIN, input.slice(0, length), user);
++                handler.getValue().handle(packet);
++                assertTrue(packet.isCancelled());
++                if (length != size) {
++                    verifyNoInteractions(skins, changes);
++                }
++            }
++            verify(skins).setSkin(eq(user), eq(uuid), any(SkinData.class));
++            verify(changes).receivedDefault(uuid);
++        } finally {
++            input.release();
++        }
++    }
++
++}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/provider/SkinProviderTest.java b/src/test/java/net/raphimc/viabedrock/protocol/provider/SkinProviderTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..3918fa739b01a6b1fdc209249f4a30f35126ac62
