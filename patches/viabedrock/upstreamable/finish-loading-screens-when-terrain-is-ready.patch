@@ -7,26 +7,33 @@ On Bedrock 1.26.70.3 with BDS 1.26.71.1, the client returned the dimension actio
 
 Track the screen separately from the pending dimension action. Wait for Java PLAYER_LOADED after the acknowledgment, ignore stale and duplicate readiness, and keep respawn transitions without a screen id silent.
 
+Bedrock 1.26.70.3 collects loading events in 0x147b4ea10. In four
+Nether trips, StartLoadingScreen preceded PlayerAuthInput on a client
+tick, after early modal form requests. Flush the pending start on a
+tick after the destination position is confirmed, or with the end
+event if terrain was ready first.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 8a13f9f5310967df77e936625f8a27422a8df352..1df78c507ae4d93950d35aaddfe9baa0521351f7 100644
+index 8a13f9f5310967df77e936625f8a27422a8df352..6e7e54e903e7776e05fb5775c1f89639670df7a6 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-@@ -86,6 +86,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -86,6 +86,8 @@ public class ClientPlayerEntity extends PlayerEntity {
      private volatile boolean waitingForTickingAreas;
      private LastDeathLocation lastDeathLocation = LastDeathLocation.NONE;
      private DimensionChangeInfo dimensionChangeInfo;
++    private boolean dimensionScreenStarted;
 +    private DimensionChangeInfo loadingDimension;
      private volatile String currentStructureFeature = "";
      private Integer lastHurtByActorType;
      private boolean showingCredits;
-@@ -621,6 +622,31 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -621,6 +623,51 @@ public class ClientPlayerEntity extends PlayerEntity {
          this.currentStructureFeature = identifier;
      }
  
 +    public void beginDimensionChange(final Long loadingScreenId) {
-+        // A second destination replaces the id on the open screen. Respawns without an id never report a screen.
-+        if (loadingScreenId != null && (this.loadingDimension == null || this.loadingDimension.loadingScreenId() == null)) {
-+            PacketFactory.sendBedrockLoadingScreen(this.user, ServerboundLoadingScreenPacketType.StartLoadingScreen, loadingScreenId);
++        // A second destination replaces the ID on an open screen. Respawns without an ID do not report a screen.
++        if (loadingScreenId == null) {
++            this.dimensionScreenStarted = false;
 +        }
 +        this.loadingDimension = new DimensionChangeInfo(loadingScreenId);
 +        this.setDimensionChangeInfo(this.loadingDimension);
@@ -36,11 +43,31 @@ index 8a13f9f5310967df77e936625f8a27422a8df352..1df78c507ae4d93950d35aaddfe9baa0
 +        return this.loadingDimension != null;
 +    }
 +
++    public boolean isDimensionScreenPending() {
++        return this.loadingDimension != null && this.loadingDimension.loadingScreenId() != null && !this.dimensionScreenStarted;
++    }
++
++    public void tickDimensionScreen() {
++        // Ignore ticks still in flight from the old world.
++        if (this.pendingTeleportId == 0) {
++            this.startDimensionScreen();
++        }
++    }
++
++    private void startDimensionScreen() {
++        if (this.isDimensionScreenPending()) {
++            this.dimensionScreenStarted = true;
++            PacketFactory.sendBedrockLoadingScreen(this.user, ServerboundLoadingScreenPacketType.StartLoadingScreen, this.loadingDimension.loadingScreenId());
++        }
++    }
++
 +    public void finishDimensionLoad() {
 +        // Ignore an earlier world's ready signal while the latest change still awaits its server acknowledgment.
 +        if (this.dimensionChangeInfo != null || this.loadingDimension == null) {
 +            return;
 +        }
++        this.startDimensionScreen();
++        this.dimensionScreenStarted = false;
 +        final Long id = this.loadingDimension.loadingScreenId();
 +        this.loadingDimension = null;
 +        if (id != null) {
@@ -52,7 +79,7 @@ index 8a13f9f5310967df77e936625f8a27422a8df352..1df78c507ae4d93950d35aaddfe9baa0
          return this.dimensionChangeInfo;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 2fcd02355bb85603806ea402df80605a6434e773..3cf0f308e27f9d0280e98790b50fdea2b9cae499 100644
+index 2fcd02355bb85603806ea402df80605a6434e773..07d184467c9aa3786e3fec304be1515a17b1ac3f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -412,10 +412,6 @@ public final class ClientPlayerPackets {
@@ -77,6 +104,14 @@ index 2fcd02355bb85603806ea402df80605a6434e773..3cf0f308e27f9d0280e98790b50fdea2
          protocol.registerServerbound(ServerboundPackets26_3.CLIENT_COMMAND, ServerboundBedrockPackets.RESPAWN, wrapper -> {
              final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
              final ClientCommandAction action = ClientCommandAction.values()[wrapper.read(Types.VAR_INT)]; // action
+@@ -872,6 +872,7 @@ public final class ClientPlayerPackets {
+         protocol.registerServerbound(ServerboundPackets26_3.CLIENT_TICK_END, ServerboundBedrockPackets.PLAYER_AUTH_INPUT, wrapper -> {
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+             final ClientPlayerEntity clientPlayer = entityTracker.getClientPlayer();
++            clientPlayer.tickDimensionScreen();
+             final PlayerPredictionStorage predictionStorage = wrapper.user().get(PlayerPredictionStorage.class);
+             final Position3f prevPosition = clientPlayer.prevPosition();
+             final boolean prevOnGround = clientPlayer.prevOnGround();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 index 5a9aff24c25b0accc8aaebd3267c6ec8a41caa67..90e0ca802a5717e5ae1ff05438c5f45bba50113f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
@@ -106,10 +141,10 @@ index 5a9aff24c25b0accc8aaebd3267c6ec8a41caa67..90e0ca802a5717e5ae1ff05438c5f45b
              }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionLoadingScreenTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionLoadingScreenTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..dd94736ece25723ecb482def79c45485e752bbc4
+index 0000000000000000000000000000000000000000..f3d0955d4af9beb6d4a6fce1391bf413df0feff6
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionLoadingScreenTest.java
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,80 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -144,11 +179,31 @@ index 0000000000000000000000000000000000000000..dd94736ece25723ecb482def79c45485
 +final class DimensionLoadingScreenTest {
 +
 +    @Test
++    void travelThatFinishesBeforeTheFirstTickReportsOnlyTheFinalDestination() {
++        final UserConnection user = mock(UserConnection.class);
++        final var player = new ClientPlayerEntity(user, 1, UUID.randomUUID(), new PlayerAbilities(1, (byte) 0, (byte) 0));
++        try (var packets = mockStatic(PacketFactory.class)) {
++            player.beginDimensionChange(1L);
++            player.beginDimensionChange(2L);
++            packets.verifyNoInteractions();
++            player.setDimensionChangeInfo(null);
++            player.finishDimensionLoad();
++            player.tickDimensionScreen();
++            packets.verify(() -> PacketFactory.sendBedrockLoadingScreen(user, ServerboundLoadingScreenPacketType.StartLoadingScreen, 2L));
++            packets.verify(() -> PacketFactory.sendBedrockLoadingScreen(user, ServerboundLoadingScreenPacketType.EndLoadingScreen, 2L));
++            packets.verifyNoMoreInteractions();
++        }
++    }
++
++    @Test
 +    void interruptedTravelStartsOnceAndEndsWithTheLastDestinationWhenTerrainIsReady() {
 +        final UserConnection user = mock(UserConnection.class);
 +        final var player = new ClientPlayerEntity(user, 1, UUID.randomUUID(), new PlayerAbilities(1, (byte) 0, (byte) 0));
 +        try (var packets = mockStatic(PacketFactory.class)) {
 +            player.beginDimensionChange(0L);
++            packets.verifyNoInteractions();
++            player.tickDimensionScreen();
++            player.tickDimensionScreen();
 +            player.beginDimensionChange(0xFFFFFFFFL);
 +            player.finishDimensionLoad();
 +            player.setDimensionChangeInfo(null);
