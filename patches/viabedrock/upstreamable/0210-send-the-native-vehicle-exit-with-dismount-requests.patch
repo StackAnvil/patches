@@ -45,41 +45,22 @@ old-seat movement between two reports at the correct exit. The server
 then moved the rider back into the hull. Hold the correction until Java
 acknowledges its signed teleport ID, as for other position sync waits.
 
+Keep the seat lookup and collision search on PlayerEntity so remote
+unlinks can use the same search while the passenger list is intact.
+Only the local rider supplies a predicted vehicle delta.
+
+Use the center of the candidate column to test a remote rider's
+clearance. Bedrock 1.26.70.3 let the rider exit past a wall ending in
+the adjacent column with a pig at x 1.71 through 1.99. A fence post at
+head height blocked the exit, but a stone block one column over and
+open iron trapdoors at all four edges did not. Keep the fractional
+seat offset in the returned position and preserve local prediction.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..238f5886983387772042bfa7985eda021ddb45f4 100644
+index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..c3901538b914d5e950315345747fca8a4a312543 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-@@ -27,6 +27,7 @@ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
- import com.viaversion.viaversion.api.protocol.packet.State;
- import com.viaversion.viaversion.api.type.Types;
- import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
-+import com.viaversion.viaversion.util.Key;
- import com.viaversion.viaversion.util.Pair;
- import net.raphimc.viabedrock.ViaBedrock;
- import net.raphimc.viabedrock.api.util.EnumUtil;
-@@ -52,9 +53,11 @@ import net.raphimc.viabedrock.api.model.PlayerCorrection;
- import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
- import net.pistonmaster.stackanvil.movement.FlightMovementContext;
- import net.raphimc.viabedrock.api.model.LastDeathLocation;
-+import net.pistonmaster.stackanvil.blocks.NativeBlockGeometry;
- import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
- import net.raphimc.viabedrock.protocol.storage.EntityTracker;
- import net.raphimc.viabedrock.protocol.model.Position3f;
-+import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
- import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
- import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
- import net.raphimc.viabedrock.protocol.storage.CommandsStorage;
-@@ -73,6 +76,9 @@ import java.util.logging.Level;
- public class ClientPlayerEntity extends PlayerEntity {
- 
-     private static final float SPRINT_SPEED_BOOST = 0.3F;
-+    // The native player collision box, used when the server sends no collision metadata.
-+    private static final float PLAYER_WIDTH = 0.6F;
-+    private static final float PLAYER_HEIGHT = 1.8F;
- 
-     private final AtomicInteger teleportId = new AtomicInteger(1);
-     private final GameSessionStorage gameSession;
-@@ -109,9 +115,12 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -109,9 +109,12 @@ public class ClientPlayerEntity extends PlayerEntity {
      // Riding
      private BlockSeatView blockSeatView;
      private boolean requestedDismount = false;
@@ -92,7 +73,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..238f5886983387772042bfa7985eda02
  
      // Misc data
      private GameType gameType;
-@@ -181,12 +190,35 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -181,12 +184,35 @@ public class ClientPlayerEntity extends PlayerEntity {
          this.prevPosition = this.position;
          this.prevOnGround = this.onGround;
          this.prevInputFlags = this.inputFlags;
@@ -131,7 +112,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..238f5886983387772042bfa7985eda02
      }
  
      public void sendPlayerPositionPacketToClient(final Set<Relative> relatives) {
-@@ -585,18 +617,100 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -585,18 +611,58 @@ public class ClientPlayerEntity extends PlayerEntity {
              return;
          }
  
@@ -173,6 +154,90 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..238f5886983387772042bfa7985eda02
 +        PlayerActionPacketFactory.sendBedrockDismount(this.user, this.mountRuntimeId, eye);
 +    }
 +
++    protected Position3f dismountExit(final Entity vehicle) {
++        final Position3f motion = this.predictedVehicleRuntimeId == vehicle.runtimeId() ? this.lastVehicleDelta : Position3f.ZERO;
++        return this.dismountExit(vehicle, motion);
+     }
+ 
+     public void scheduleDismountPositionCorrection() {
+         final PacketWrapper playerPosition = PacketWrapper.create(ClientboundPackets26_4.PLAYER_POSITION, this.user);
+-        this.writePlayerPositionPacketToClient(playerPosition, Relative.union(Relative.ROTATION, Relative.VELOCITY), true);
++        this.writeDismountPositionCorrection(playerPosition);
+         playerPosition.scheduleSend(BedrockProtocol.class);
+     }
+ 
++    void writeDismountPositionCorrection(final PacketWrapper playerPosition) {
++        // A final Java movement from the old seat can arrive before the client applies the unlink.
++        this.waitingForPositionSync = true;
++        this.writePlayerPositionPacketToClient(playerPosition, Relative.union(Relative.ROTATION, Relative.VELOCITY), true);
++    }
++
+     public boolean isShieldBlocking() {
+         return this.shieldBlockingHand != null;
+     }
+@@ -645,12 +711,14 @@ public class ClientPlayerEntity extends PlayerEntity {
+                 : Position3f.ZERO;
+         this.predictedVehicleRuntimeId = vehicle.runtimeId();
+         this.previousVehiclePosition = vehicle.position();
++        this.lastVehicleDelta = delta;
+         return delta;
+     }
+ 
+     public void resetPredictedVehicle() {
+         this.predictedVehicleRuntimeId = -1;
+         this.previousVehiclePosition = null;
++        this.lastVehicleDelta = Position3f.ZERO;
+     }
+ 
+     /** Local free look survives entry. Replacing a seat applies the previous view limit before setting a new one. */
+@@ -678,6 +746,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+         }
+         if (this.mountRuntimeId != runtimeId) {
+             this.groundedAtBoarding = this.isOnGround();
++            // A new riding link can replace the old mount before its unlink arrives.
++            this.requestedDismount = false;
++            this.requestedDismountExit = null;
+             this.resetPredictedVehicle();
+         }
+         super.setMountEntityRuntimeId(runtimeId);
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
+index 04a0d42a9d615ba38767638b54cdbbe4cfc3e066..2de8529e19869f046c08c05fd5a4bf8c4b011e43 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
+@@ -25,6 +25,8 @@ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import com.viaversion.viaversion.util.Key;
++import net.pistonmaster.stackanvil.blocks.NativeBlockGeometry;
+ import net.raphimc.viabedrock.api.util.StringUtil;
+ import net.raphimc.viabedrock.api.util.TextUtil;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+@@ -38,6 +40,9 @@ import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
+ import net.raphimc.viabedrock.protocol.model.EntityAttribute;
+ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -47,6 +52,10 @@ import java.util.concurrent.atomic.AtomicInteger;
+ 
+ public class PlayerEntity extends LivingEntity {
+ 
++    // The native player collision box, used when the server sends no collision metadata.
++    private static final float PLAYER_WIDTH = 0.6F;
++    private static final float PLAYER_HEIGHT = 1.8F;
++
+     protected PlayerAbilities abilities;
+ 
+     private final BedrockItem[] remoteHotbar = BedrockItem.emptyArray(9);
+@@ -133,6 +142,59 @@ public class PlayerEntity extends LivingEntity {
+         return this.sleepingPosition != null ? 0.34375F : 1.62001F;
+     }
+ 
 +    /**
 +     * The seat that the exit search starts from: the one this rider holds, as both a requested dismount and a server unlink
 +     * search while the rider is still listed. A player that joined a mob rider sits first in the native order, so on a boat
@@ -185,8 +250,8 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..238f5886983387772042bfa7985eda02
 +                index < 0 ? riders.size() : index, index < 0 ? riders.size() + 1 : riders.size());
 +    }
 +
-+    /** The spot that the native client sends with its stop-riding request (see {@link VehicleDismount}). */
-+    protected Position3f dismountExit(final Entity vehicle) {
++    /** Find the exit before removing the rider from the vehicle (see {@link VehicleDismount}). */
++    public Position3f dismountExit(final Entity vehicle, final Position3f motion) {
 +        final ChunkTracker chunkTracker = this.user.get(ChunkTracker.class);
 +        final BlockStateRewriter blockStateRewriter = this.user.get(BlockStateRewriter.class);
 +        if (chunkTracker == null || blockStateRewriter == null) {
@@ -194,8 +259,10 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..238f5886983387772042bfa7985eda02
 +        }
 +        final BoundingBoxDimensions dimensions = this.boundingBoxDimensions();
 +        final Position3f seat = this.dismountSeat(vehicle);
-+        final Position3f motion = this.predictedVehicleRuntimeId == vehicle.runtimeId() ? this.lastVehicleDelta : Position3f.ZERO;
-+        final Position3f exit = VehicleDismount.exit(seat, motion, dimensions.width().orElse(PLAYER_WIDTH), dimensions.height().orElse(PLAYER_HEIGHT), (x, y, z) -> {
++        // A remote rider tests the destination column, even when the seat overlaps the next column.
++        final Position3f origin = this instanceof ClientPlayerEntity ? seat
++                : new Position3f((float) Math.floor(seat.x()) + 0.5F, seat.y(), (float) Math.floor(seat.z()) + 0.5F);
++        final Position3f exit = VehicleDismount.exit(origin, motion, dimensions.width().orElse(PLAYER_WIDTH), dimensions.height().orElse(PLAYER_HEIGHT), (x, y, z) -> {
 +            final int bedrockState = chunkTracker.getBlockState(new BlockPosition(x, y, z));
 +            final NativeBlockGeometry geometry = blockStateRewriter.blockGeometry(bedrockState);
 +            if (geometry == null) {
@@ -217,50 +284,16 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..238f5886983387772042bfa7985eda02
 +            }
 +            return boxes;
 +        });
-+        return exit != null ? exit : VehicleDismount.fallback(Key.namespaced(vehicle.type()), seat);
-     }
- 
-     public void scheduleDismountPositionCorrection() {
-         final PacketWrapper playerPosition = PacketWrapper.create(ClientboundPackets26_4.PLAYER_POSITION, this.user);
--        this.writePlayerPositionPacketToClient(playerPosition, Relative.union(Relative.ROTATION, Relative.VELOCITY), true);
-+        this.writeDismountPositionCorrection(playerPosition);
-         playerPosition.scheduleSend(BedrockProtocol.class);
-     }
- 
-+    void writeDismountPositionCorrection(final PacketWrapper playerPosition) {
-+        // A final Java movement from the old seat can arrive before the client applies the unlink.
-+        this.waitingForPositionSync = true;
-+        this.writePlayerPositionPacketToClient(playerPosition, Relative.union(Relative.ROTATION, Relative.VELOCITY), true);
++        if (exit == null) {
++            return VehicleDismount.fallback(Key.namespaced(vehicle.type()), seat);
++        }
++        // Keep the seat's fractional coordinates when applying the chosen offset.
++        return origin == seat ? exit : new Position3f(seat.x() + (exit.x() - origin.x()), exit.y(), seat.z() + (exit.z() - origin.z()));
 +    }
 +
-     public boolean isShieldBlocking() {
-         return this.shieldBlockingHand != null;
+     public PlayerAbilities abilities() {
+         return this.abilities;
      }
-@@ -645,12 +759,14 @@ public class ClientPlayerEntity extends PlayerEntity {
-                 : Position3f.ZERO;
-         this.predictedVehicleRuntimeId = vehicle.runtimeId();
-         this.previousVehiclePosition = vehicle.position();
-+        this.lastVehicleDelta = delta;
-         return delta;
-     }
- 
-     public void resetPredictedVehicle() {
-         this.predictedVehicleRuntimeId = -1;
-         this.previousVehiclePosition = null;
-+        this.lastVehicleDelta = Position3f.ZERO;
-     }
- 
-     /** Local free look survives entry. Replacing a seat applies the previous view limit before setting a new one. */
-@@ -678,6 +794,9 @@ public class ClientPlayerEntity extends PlayerEntity {
-         }
-         if (this.mountRuntimeId != runtimeId) {
-             this.groundedAtBoarding = this.isOnGround();
-+            // A new riding link can replace the old mount before its unlink arrives.
-+            this.requestedDismount = false;
-+            this.requestedDismountExit = null;
-             this.resetPredictedVehicle();
-         }
-         super.setMountEntityRuntimeId(runtimeId);
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..50477c72bb6a588fb8e255ee7f13b7330772cfde

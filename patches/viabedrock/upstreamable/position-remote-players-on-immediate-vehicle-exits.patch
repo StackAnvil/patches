@@ -1,15 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 09:12:36 +0100
-Subject: [PATCH] fix(entities): position remote players on immediate vehicle
- exits
+Subject: [PATCH] fix(entities): position remote players on vehicle exits
 
-A Java rider can stay underground after a forced unlink or never reach the vehicle when both links arrive before a tick. Send the passenger list before the corrected position and reuse the block seat snap to clear interpolation and posture.
+A Java rider can stay underground after an unlink or never reach the
+vehicle when both links arrive before a tick. Send the passenger list
+before the corrected position and reuse the block seat snap to clear
+interpolation and posture.
 
-Bedrock 1.26.70.3 protocol 2259 controls with a stationary pig and iron golem put the remote player at the vehicle feet on an immediate, non-rider-initiated unlink. The other flag combinations produced different destinations. Require matching membership and runtime identity and leave local player exits alone.
+Bedrock 1.26.70.3 protocol 2259 controls with a stationary pig and iron
+golem put the remote player at the vehicle feet on an immediate server
+exit. A non-immediate server exit kept the previous position. Both
+rider-initiated combinations instead searched beside the stationary
+pig, choosing north on a clear floor and south with the north column
+blocked. Perform that search while the passenger still holds its seat.
+Use stationary order because remote mounts lack local prediction.
+
+Require matching membership and runtime identity. Leave local dismount
+requests to the client player.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 01f581d48da9f14f85033248b218f2769d75f386..860d6d2e2b6ee7e15f2f65bc12ebc41fe221275b 100644
+index 01f581d48da9f14f85033248b218f2769d75f386..87fa46d82a705a3b4d5b48e3fff280364825b38c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -32,6 +32,7 @@ import net.raphimc.viabedrock.api.model.container.Container;
@@ -29,12 +40,12 @@ index 01f581d48da9f14f85033248b218f2769d75f386..860d6d2e2b6ee7e15f2f65bc12ebc41f
  import net.raphimc.viabedrock.protocol.storage.BlockUseStorage;
  import net.raphimc.viabedrock.protocol.storage.BlockInteractionSoundTracker;
  import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
-@@ -278,6 +281,21 @@ public final class InteractionPackets {
+@@ -278,6 +281,25 @@ public final class InteractionPackets {
          }
      }
  
-+    private static PlayerEntity immediateRemoteExit(final EntityTracker tracker, final EntityLink link) {
-+        if (link.type() != ActorLinkType.None || !link.immediate() || link.riderInitiated()) {
++    private static PlayerEntity remoteExit(final EntityTracker tracker, final EntityLink link) {
++        if (link.type() != ActorLinkType.None || (!link.immediate() && !link.riderInitiated())) {
 +            return null;
 +        }
 +        final Entity vehicle = tracker.getEntityByUid(link.fromEntityUniqueId());
@@ -44,14 +55,18 @@ index 01f581d48da9f14f85033248b218f2769d75f386..860d6d2e2b6ee7e15f2f65bc12ebc41f
 +                || !vehicle.passengers().contains(player.uniqueId())) {
 +            return null;
 +        }
-+        player.setJavaPosition(vehicle.javaPosition());
++        final Position3f exit = link.riderInitiated() ? player.dismountExit(vehicle, Position3f.ZERO) : vehicle.javaPosition();
++        if (exit == null || !exit.isFinite()) {
++            return null;
++        }
++        player.setJavaPosition(exit);
 +        return player;
 +    }
 +
      public static void register(final BedrockProtocol protocol) {
          protocol.registerServerbound(ServerboundPackets26_3.USE_ITEM, ServerboundBedrockPackets.INVENTORY_TRANSACTION, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-@@ -417,11 +435,21 @@ public final class InteractionPackets {
+@@ -417,11 +439,21 @@ public final class InteractionPackets {
                  }
              }
          });
@@ -61,7 +76,7 @@ index 01f581d48da9f14f85033248b218f2769d75f386..860d6d2e2b6ee7e15f2f65bc12ebc41f
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
 -            entityTracker.applyEntityLink(wrapper.read(BedrockTypes.ENTITY_LINK));
 +            final EntityLink link = wrapper.read(BedrockTypes.ENTITY_LINK);
-+            final PlayerEntity rider = immediateRemoteExit(entityTracker, link);
++            final PlayerEntity rider = remoteExit(entityTracker, link);
 +            entityTracker.applyEntityLink(link);
              sendPassengerUpdates(wrapper, entityTracker);
 +            if (rider == null) {
@@ -147,18 +162,40 @@ index 425f78fe9f0de98d434e966a58eca706c63cecb9..f7309e489be5718bdfb1aae2f51c8945
          if (!(entity instanceof PlayerEntity)) {
              return;
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
-index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..10bf467e83f191f3f28cedb33ce64f10a480cdd3 100644
+index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..719f96f7316aa99867fd40529a942e078ec21571 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
-@@ -43,6 +43,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PassengerOfB
+@@ -30,6 +30,9 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
+ import io.netty.buffer.ByteBuf;
+ import io.netty.buffer.ByteBufUtil;
+ import io.netty.buffer.Unpooled;
++import net.pistonmaster.stackanvil.blocks.CustomBlockOffset;
++import net.pistonmaster.stackanvil.blocks.CustomBlockVisual;
++import net.pistonmaster.stackanvil.blocks.NativeBlockGeometry;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.model.entity.LivingEntity;
+@@ -43,8 +46,11 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PassengerOfB
  import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
  import net.raphimc.viabedrock.protocol.model.EntityLink;
  import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
 +import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
  import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
  import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
-@@ -247,6 +248,41 @@ final class PassengerOfBlockPacketsTest {
+ import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -52,6 +58,7 @@ import org.junit.jupiter.api.Test;
+ 
+ import java.util.List;
+ import java.util.UUID;
++import java.util.function.Predicate;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
+ import static org.mockito.ArgumentMatchers.any;
+@@ -247,6 +254,86 @@ final class PassengerOfBlockPacketsTest {
          assertEquals(101, other.mountEntityRuntimeId());
      }
  
@@ -197,10 +234,55 @@ index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..10bf467e83f191f3f28cedb33ce64f10
 +        }
 +    }
 +
++    @Test
++    void riderInitiatedExitUsesTheOppositeSideWhenTheFirstExitIsBlocked() throws Exception {
++        assertRiderExit(pos -> pos.z() == 5, false, new Position3f(1.75F, 110F, 7.5F));
++    }
++
++    @Test
++    void riderCanExitDiagonallyPastTheEndOfTwoWalls() throws Exception {
++        assertRiderExit(pos -> (pos.z() == 5 || pos.z() == 7) && (pos.x() == 1 || pos.x() == 2),
++                true, new Position3f(0.75F, 110F, 5.5F));
++    }
++
++    private static void assertRiderExit(final Predicate<BlockPosition> wall, final boolean immediate, final Position3f expected) throws Exception {
++        final var context = new Context();
++        final var tracker = new EntityTracker(context.user);
++        when(context.user.get(EntityTracker.class)).thenReturn(tracker);
++        final var vehicle = tracker.addEntity(11, 101, "minecraft:pig", EntityTypes26_4.PIG);
++        vehicle.setJavaPosition(new Position3f(1.75F, 110F, 6.5F));
++        final var player = tracker.addEntity(new PlayerEntity(context.user, 102, tracker.getNextJavaEntityId(), UUID.randomUUID(),
++                new PlayerAbilities(UNIQUE_ID, (byte) 0, (byte) 0)), false);
++        player.setJavaPosition(new Position3f(0.5F, 110F, 4.5F));
++        player.setRotation(new Position3f(0F, 90F, 90F));
++        vehicle.setRotation(Position3f.ZERO);
++        final var chunks = mock(ChunkTracker.class);
++        final var blocks = mock(BlockStateRewriter.class);
++        when(context.user.get(ChunkTracker.class)).thenReturn(chunks);
++        when(context.user.get(BlockStateRewriter.class)).thenReturn(blocks);
++        when(chunks.getBlockState(any(BlockPosition.class))).thenAnswer(invocation -> {
++            final BlockPosition pos = invocation.getArgument(0);
++            return pos.y() < 110 || wall.test(pos) ? 1 : 0;
++        });
++        when(blocks.blockGeometry(0)).thenReturn(new NativeBlockGeometry(List.of(), CustomBlockOffset.NONE));
++        when(blocks.blockGeometry(1)).thenReturn(new NativeBlockGeometry(List.of(new CustomBlockVisual.Box(0, 0, 0, 1, 1, 1)), CustomBlockOffset.NONE));
++        try (var packets = mockStatic(PacketFactory.class);
++             var actions = mockStatic(PlayerActionPacketFactory.class)) {
++            assertNull(context.link(11, ActorLinkType.Riding));
++            final ByteBuf input = Unpooled.buffer();
++            BedrockTypes.ENTITY_LINK.write(input, new EntityLink(11, UNIQUE_ID, ActorLinkType.None, immediate, true, 0F));
++            final ByteBuf output = context.translate(ClientboundBedrockPackets.SET_ENTITY_LINK, input);
++            assertNotNull(output);
++            output.release();
++            assertEquals(expected, player.javaPosition());
++            assertEquals(-1, player.mountEntityRuntimeId());
++        }
++    }
++
      @Test
      void incompleteOrExtendedSeatDoesNotDetachTheRider() throws Exception {
          final var context = new Context();
-@@ -310,14 +346,24 @@ final class PassengerOfBlockPacketsTest {
+@@ -310,14 +397,24 @@ final class PassengerOfBlockPacketsTest {
              when(this.user.get(EntityTracker.class)).thenReturn(this.tracker);
          }
  
@@ -229,7 +311,7 @@ index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..10bf467e83f191f3f28cedb33ce64f10
                  this.protocol.translate(packet);
                  assertEquals(0, input.readableBytes());
                  if (packet.isCancelled()) {
-@@ -335,6 +381,7 @@ final class PassengerOfBlockPacketsTest {
+@@ -335,6 +432,7 @@ final class PassengerOfBlockPacketsTest {
      private static final class TestProtocol extends BedrockProtocol {
          private TestProtocol() {
              PassengerOfBlockPackets.register(this);
