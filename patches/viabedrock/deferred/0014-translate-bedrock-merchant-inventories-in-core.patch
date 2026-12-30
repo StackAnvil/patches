@@ -127,6 +127,17 @@ ordinal 9. Require a complete compound and packet boundary before
 accessing an open merchant. A truncated update, surplus byte or
 wrong root must not replace prices or dismiss an existing screen.
 
+Bedrock 1.26.70.3 applies UpdateTrade to the actor before opening
+the menu (0x1479f0450, 0x141bebf80). The economy handler at
+0x144316b30 writes the nonnegative tier to existing integer actor
+slot 101. The legacy handler at 0x1442006c0 keeps it on the trade
+component instead.
+
+Apply the economy tier through normal metadata translation so the
+next inventory tick cannot restore an older rank. Read experience
+before sending the first offers, and keep subsequent actor updates
+from overriding a legacy menu's tier.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
 index dc81c7ab7787e90d6ea638e37e072deeb4aa3be5..7028bd02df18e76bd4672271b585edbfea133a77 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
@@ -689,10 +700,10 @@ index 5886e280e21c28156f94dbb21bc6c6e6f90024e6..37df68f48b6c04b973e3b7338702b31b
          this.reportFirstRecipe();
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/entity/MerchantContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/entity/MerchantContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d1b28a855bff868e66688803b63284d8db3be356
+index 0000000000000000000000000000000000000000..868ba3ca4b1547a0e16bfaa5e2275bc5fa414fe0
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/entity/MerchantContainer.java
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,411 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -731,6 +742,7 @@ index 0000000000000000000000000000000000000000..d1b28a855bff868e66688803b63284d8
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.FullContainerName;
 +import net.raphimc.viabedrock.protocol.model.TradeOffer;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
 +import net.raphimc.viabedrock.protocol.packet.TradePackets;
@@ -847,20 +859,40 @@ index 0000000000000000000000000000000000000000..d1b28a855bff868e66688803b63284d8
 +        return false;
 +    }
 +
-+    public void updateActorState(final Entity actor) {
-+        boolean changed = false;
++    public void applyTradeUpdate(final Entity actor) {
++        if (!this.economy) {
++            return;
++        }
++        // UpdateTrade writes the economy tier to the actor before the screen reads it.
 +        final EntityData tierData = actor.entityData().get(ActorDataIds.TRADE_TIER);
-+        if (tierData != null && tierData.value() instanceof Number number && this.tier != number.intValue()) {
-+            this.tier = Math.max(0, number.intValue());
-+            this.refreshOutput();
-+            changed = true;
++        if (tierData != null && tierData.dataType() == EntityDataTypesBedrock.INT && tierData.value() instanceof Integer value && value != this.tier) {
++            actor.updateEntityData(new EntityData[]{new EntityData(tierData.id(), EntityDataTypesBedrock.INT, this.tier)});
 +        }
++        this.readExperience(actor);
++    }
++
++    private void readExperience(final Entity actor) {
 +        final EntityData data = actor.entityData().get(ActorDataIds.TRADE_EXPERIENCE);
-+        if (data != null && data.value() instanceof Number number && this.experience != number.intValue()) {
++        if (data != null && data.value() instanceof Number number) {
 +            this.experience = Math.max(0, number.intValue());
-+            changed = true;
 +        }
-+        if (changed) {
++    }
++
++    public void updateActorState(final Entity actor) {
++        if (!this.economy) {
++            return;
++        }
++        final int previousTier = this.tier;
++        final int previousExperience = this.experience;
++        final EntityData tierData = actor.entityData().get(ActorDataIds.TRADE_TIER);
++        if (tierData != null && tierData.value() instanceof Number number) {
++            this.tier = Math.max(0, number.intValue());
++        }
++        this.readExperience(actor);
++        if (previousTier != this.tier) {
++            this.refreshOutput();
++        }
++        if (previousTier != this.tier || previousExperience != this.experience) {
 +            TradePackets.sendOffers(this.user, this);
 +        }
 +    }
@@ -1304,7 +1336,7 @@ index d1c06eea49ce84752ef5c02e7f52960fa984bd01..fb266e846cd0332a8cd997ee3db2ce5e
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/TradePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/TradePackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7331e982651986d9fb6929cd0dde195bf2654b59
+index 0000000000000000000000000000000000000000..0e2f673c9f4ae2ed3453bd866e27be916d451fb7
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/TradePackets.java
 @@ -0,0 +1,187 @@
@@ -1416,7 +1448,7 @@ index 0000000000000000000000000000000000000000..7331e982651986d9fb6929cd0dde195b
 +                wrapper.send(BedrockProtocol.class);
 +            }
 +            wrapper.cancel();
-+            merchant.updateActorState(actor);
++            merchant.applyTradeUpdate(actor);
 +            sendOffers(wrapper.user(), merchant);
 +            PacketFactory.sendJavaContainerSetContent(wrapper.user(), merchant);
 +        });
@@ -2037,10 +2069,10 @@ index 0000000000000000000000000000000000000000..6be8d8ea537b19cb2bb38cb0293354f0
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/container/entity/MerchantContainerTest.java b/src/test/java/net/raphimc/viabedrock/api/model/container/entity/MerchantContainerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d289cdf8fa0372edd10c61d02f5ae6cc36a0030a
+index 0000000000000000000000000000000000000000..8211a3502aa0d56922ab0302cc59f2eede50d63b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/container/entity/MerchantContainerTest.java
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,141 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2060,15 +2092,49 @@ index 0000000000000000000000000000000000000000..d289cdf8fa0372edd10c61d02f5ae6cc
 + */
 +package net.raphimc.viabedrock.api.model.container.entity;
 +
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.TradeOffer;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +
 +import java.util.List;
++import java.util.Map;
 +
 +import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
 +
 +class MerchantContainerTest {
++
++    @Test
++    void economyRefreshReplacesAnOldActorTierAndReadsCurrentExperience() {
++        final Entity trader = mock(Entity.class);
++        when(trader.entityData()).thenReturn(Map.of(
++                ActorDataIds.TRADE_TIER, new EntityData(101, EntityDataTypesBedrock.INT, 0),
++                ActorDataIds.TRADE_EXPERIENCE, new EntityData(103, EntityDataTypesBedrock.INT, 84)));
++        final MerchantContainer merchant = merchant(offer(0));
++        merchant.replaceOffers(2, List.of(offer(0)));
++        merchant.applyTradeUpdate(trader);
++        final var data = ArgumentCaptor.forClass(EntityData[].class);
++        verify(trader).updateEntityData(data.capture());
++        assertEquals(101, data.getValue()[0].id());
++        assertEquals(2, (int) data.getValue()[0].value());
++        assertEquals(2, merchant.tier());
++        assertEquals(84, merchant.experience());
++    }
++
++    @Test
++    void legacyOffersKeepTheirOwnTierWhenActorMetadataDisagrees() {
++        final Entity trader = mock(Entity.class);
++        when(trader.entityData()).thenReturn(Map.of(ActorDataIds.TRADE_TIER,
++                new EntityData(101, EntityDataTypesBedrock.INT, 0)));
++        final MerchantContainer merchant = new MerchantContainer(null, (byte) 2, null, -42, false, false, 2, List.of(offer(0)));
++        merchant.updateActorState(trader);
++        assertEquals(2, merchant.tier());
++    }
 +
 +    @Test
 +    void legacyNotificationsExhaustOnlyTheNamedTradersIndexedOfferAndClearItsPreview() {
