@@ -124,6 +124,10 @@ Use the server responses to reconcile each request with its snapshot.
 For client-managed inventories, send one normal inventory transaction per transfer, with the player slot first.
 Return the old ingredient before loading its replacement. If a transfer fails, restore only the unsent transfer.
 
+When an unlocked recipe has no available ingredient, the snapshot supplies a preview of the ingredient and identifies the catalog result.
+Show previews only in empty slots. Selecting the recipe again clears both previews.
+Keep previews out of inventory transactions.
+
 ## Search and names
 
 Retain raw input independently of normalized search text.
