@@ -38,18 +38,10 @@ optional data flag at packet+0x5c. Component names come from entt type
 hashes, which are FNV-1a hashes of the type name
 (PassengerOfBlockComponent = 0x3ea9ff2e).
 
-Limits: the native client stores the rotation limit (+0x1c) and emote
-type (+0x20; standing, riding, laying) in the 0x24-byte
-PassengerOfBlockComponent, but no client code reads them for rotation
-clamping or pose. The storage getter 0x140c49d30 has nine callers
-(0x140bbe650, 0x142c47350, 0x14361a530, 0x146bcfe30, 0x146bd0eb0,
-0x146bd6810, 0x147b84bd0, 0x147b85540, 0x14b3533b0), and the component
-hash appears in eleven more functions. They seat the actor, copy the
-whole component for serialization (0x140bb77e0, 0x140bbe650,
-0x143aa0af0, 0x143ab1810) or use only the block position (0x14b3533b0).
-The seat rotation lock that does clamp riders uses actor data 57/58/60
-on actors riding other actors, not block seats. So the limit and emote
-stay unused.
+In protocol 2259 the optional flag is at packet +0x78. Validate the
+entire seat before detaching a rider. A truncated pack UUID or trailing
+bytes must not move the actor. A 1.26.70.3 comparison of four spawns
+also shows that Riding bends the player's legs while Standing does not.
 
 In 1.26.70.3 the block seat handler at 0x143ef3b80 delegates to
 0x144014bd0. It checks PassengerComponent (0x98e40c0e) through
@@ -211,10 +203,10 @@ index 99d0a3e49f0994a98a2f30f57ecfc063ca05a886..cd440d49c0a91c45ffba140001afd9d6
              wrapper.cancel();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0873fa86bab05d3457d5ef82f7184a5c916d2306
+index 0000000000000000000000000000000000000000..e176d0f94242271a78ccd826c120404bb5a0bd1f
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,135 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -236,6 +228,7 @@ index 0000000000000000000000000000000000000000..0873fa86bab05d3457d5ef82f7184a5c
 +
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.exception.InformativeException;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import net.raphimc.viabedrock.api.model.entity.Entity;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
@@ -265,8 +258,20 @@ index 0000000000000000000000000000000000000000..0873fa86bab05d3457d5ef82f7184a5c
 +    public static void register(final BedrockProtocol protocol) {
 +        protocol.registerClientbound(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
 +            final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-+            final long passengerUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // passenger
-+            final PassengerOfBlocks seat = readSeat(wrapper); // passenger of block data
++            final long passengerUniqueId;
++            final PassengerOfBlocks seat;
++            try {
++                passengerUniqueId = wrapper.read(BedrockTypes.VAR_LONG);
++                seat = readSeat(wrapper);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                wrapper.clearInputBuffer();
++                wrapper.cancel();
++                return;
++            }
 +
 +            final Entity entity = entityTracker.getEntityByUid(passengerUniqueId);
 +            if (seat == null || entity == null) {
@@ -316,15 +321,7 @@ index 0000000000000000000000000000000000000000..0873fa86bab05d3457d5ef82f7184a5c
 +    }
 +
 +    static PassengerOfBlocks readSeat(final PacketWrapper wrapper) {
-+        final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS);
-+        if (seat == null) {
-+            return null;
-+        }
-+        final Position3f offset = seat.offset();
-+        if (!Float.isFinite(offset.x()) || !Float.isFinite(offset.y()) || !Float.isFinite(offset.z()) || !Float.isFinite(seat.rotation())) {
-+            return null;
-+        }
-+        return seat;
++        return wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS);
 +    }
 +
 +    /** Applies the actor state that the native client sets when the actor starts riding the block. */
@@ -385,10 +382,10 @@ index 612af34c830d10cde1412077a9d5dbdf004f4a25..3d4b6f851b62887ab105537d59f76259
              return;
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5374fd229136218700f15f55b5825b0b86439af2
+index 0000000000000000000000000000000000000000..497afab2e3b3baf34767e2e8e380a1d6eedde0fb
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,282 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -408,11 +405,13 @@ index 0000000000000000000000000000000000000000..5374fd229136218700f15f55b5825b0b
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
 +import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
@@ -572,6 +571,26 @@ index 0000000000000000000000000000000000000000..5374fd229136218700f15f55b5825b0b
 +    }
 +
 +    @Test
++    void incompleteOrExtendedSeatDoesNotDetachTheRider() throws Exception {
++        final var context = new Context();
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.VAR_LONG.write(input, UNIQUE_ID);
++            BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS.write(input, SEAT);
++            final int size = input.readableBytes();
++            input.writeByte(0);
++            for (final int length : new int[]{size - 24, size - 1, size + 1}) {
++                final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK, input.slice(0, length), context.user);
++                context.protocol.translate(packet);
++                assertTrue(packet.isCancelled());
++            }
++            verifyNoInteractions(context.tracker);
++        } finally {
++            input.release();
++        }
++    }
++
++    @Test
 +    void negotiatedSeatSnapFollowsThePositionOfTheSameActor() throws Exception {
 +        final var context = new Context();
 +        final var actor = new Entity(context.user, UNIQUE_ID, 3, "minecraft:pig", 41, UUID.randomUUID(), EntityTypes26_4.PIG);
@@ -584,6 +603,7 @@ index 0000000000000000000000000000000000000000..5374fd229136218700f15f55b5825b0b
 +        final var packet = spy(new PacketWrapperImpl(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK, null, context.user));
 +        packet.write(BedrockTypes.VAR_LONG, UNIQUE_ID);
 +        packet.write(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS, SEAT);
++        packet.write(Types.REMAINING_BYTES, new byte[0]);
 +        packet.resetReader();
 +        doAnswer(call -> {
 +            assertEquals(ClientboundPackets26_4.ENTITY_POSITION_SYNC, packet.getPacketType());
@@ -606,6 +626,10 @@ index 0000000000000000000000000000000000000000..5374fd229136218700f15f55b5825b0b
 +        private final TestProtocol protocol = new TestProtocol();
 +
 +        private Context() {
++            final var info = mock(ProtocolInfo.class);
++            when(info.protocolVersion()).thenReturn(ProtocolVersion.v26_4_1);
++            when(info.serverProtocolVersion()).thenReturn(ProtocolVersion.v26_4_1);
++            when(this.user.getProtocolInfo()).thenReturn(info);
 +            when(this.user.get(EntityTracker.class)).thenReturn(this.tracker);
 +        }
 +
