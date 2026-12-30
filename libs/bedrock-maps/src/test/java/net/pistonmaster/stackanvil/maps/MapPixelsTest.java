@@ -83,14 +83,19 @@ final class MapPixelsTest {
 
     @Test
     void shadesDeadCoralFansAcrossAChangeInElevation() {
+        final String[] fans = {"dead_brain_coral_fan", "dead_bubble_coral_fan", "dead_fire_coral_fan",
+                "dead_horn_coral_fan", "dead_tube_coral_fan"};
         final int[] pixels = new int[128 * 128];
         MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
-            if (x != 0 || z < -1 || z > 1) return Float.NaN;
-            colors[0] = MapPixels.color("dead_horn_coral_fan");
-            return z < 0 ? 116 : 121;
+            if (x < 0 || x >= fans.length || z < -1 || z > 2) return Float.NaN;
+            colors[0] = MapPixels.color(fans[x]);
+            return z < 0 ? 116 : z == 2 ? 119 : 121;
         });
-        assertEquals(0xFF4C4C4C, pixels[64 * 128 + 64]);
-        assertEquals(0xFF414141, pixels[65 * 128 + 64]);
+        for (int x = 0; x < fans.length; x++) {
+            assertEquals(0xFF4C4C4C, pixels[64 * 128 + 64 + x], fans[x]);
+            assertEquals(0xFF414141, pixels[65 * 128 + 64 + x], fans[x]);
+            assertEquals(0xFF353535, pixels[66 * 128 + 64 + x], fans[x]);
+        }
     }
 
     @Test
