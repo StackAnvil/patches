@@ -138,6 +138,11 @@ next inventory tick cannot restore an older rank. Read experience
 before sending the first offers, and keep subsequent actor updates
 from overriding a legacy menu's tier.
 
+Bedrock 1.26.70.3 closes a client-managed grindstone by returning
+the lower input before the upper input. Each normal transaction
+names the inventory destination before the UI slot. The isolated
+protocol 2259 close capture shows neither stack requests nor XP.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
 index 26e013dea0ac6dbd446a4f2150156949ad984264..8b307a98dcf474f93f1256fdc3d1d108621586ba 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
@@ -326,10 +331,10 @@ index 26e013dea0ac6dbd446a4f2150156949ad984264..8b307a98dcf474f93f1256fdc3d1d108
          private final int mode;
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/InputContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/InputContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c8de07394236767ab4e72be9da23a24ca0071831
+index 0000000000000000000000000000000000000000..1c4d98754c77dbf7dd5814395e29682b3670d196
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/InputContainer.java
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,135 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -423,6 +428,12 @@ index 0000000000000000000000000000000000000000..c8de07394236767ab4e72be9da23a24c
 +        this.closeQueued = false;
 +        final InventoryTracker inventory = this.user.get(InventoryTracker.class);
 +        final int[] inputs = this.inputSlots();
++        if (LegacyStorageClick.applies(this.user, this)) {
++            LegacyStorageClick.returnInputs(this.user, this, inputs);
++            inventory.markPendingClose(this);
++            this.sendClose();
++            return true;
++        }
 +        if (this instanceof CraftingTableContainer || this.type == ContainerType.LOOM || this.type == ContainerType.SMITHING_TABLE) {
 +            final var batch = this.prepareGridReturns(this, inputs);
 +            if (batch == null) {
@@ -459,6 +470,63 @@ index 0000000000000000000000000000000000000000..c8de07394236767ab4e72be9da23a24c
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java b/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java
+index 8c40443fb1a1209f75a1563d4fb9237a004dadaa..fff84a45fa55a4168f345a33cd619a6f5d1effa1 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java
+@@ -30,9 +30,12 @@ import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransacti
+ import net.raphimc.viabedrock.protocol.model.inventory.InventoryActionData;
+ import net.raphimc.viabedrock.protocol.model.inventory.InventorySource;
+ import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+ 
++import net.pistonmaster.stackanvil.inventory.InventoryPlacement;
++
+ import java.util.ArrayList;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+@@ -65,6 +68,39 @@ final class LegacyStorageClick {
+         };
+     }
+ 
++    static void returnInputs(final UserConnection user, final Container menu, final int[] inputs) {
++        final var player = user.get(InventoryTracker.class).getInventoryContainer();
++        final var target = new InventorySource(InventorySourceType.Container_Inventory,
++                player.containerId(), InventorySourceFlags.No_Flag);
++        final var ui = new InventorySource(InventorySourceType.Container_Inventory,
++                ContainerID.CONTAINER_ID_PLAYER_ONLY_UI.getValue(), InventorySourceFlags.No_Flag);
++        // Native closes the lower input first. Each return names the destination before the UI slot.
++        for (int i = inputs.length - 1; i >= 0; i--) {
++            final int slot = inputs[i];
++            final BedrockItem item = menu.getItem(slot);
++            if (item.isEmpty()) {
++                continue;
++            }
++            final var returned = InventoryPlacement.returnLegacyInput(item, player.getItems(), user.get(ItemRewriter.class)::maxStackSize);
++            final var actions = new ArrayList<InventoryActionData>();
++            for (final var transfer : returned.transfers()) {
++                final int destination = transfer.destination();
++                actions.add(new InventoryActionData(target, destination, player.getItem(destination), returned.inventory()[destination]));
++            }
++            if (returned.dropped() > 0) {
++                final BedrockItem dropped = item.copy();
++                dropped.setAmount(returned.dropped());
++                actions.add(new InventoryActionData(new InventorySource(InventorySourceType.World_Interaction,
++                        ContainerID.CONTAINER_ID_NONE.getValue(), InventorySourceFlags.No_Flag), 0, BedrockItem.empty(), dropped));
++            }
++            actions.add(new InventoryActionData(ui, slot, item, BedrockItem.empty()));
++            PacketFactory.sendBedrockInventoryTransaction(user, new BedrockInventoryTransaction(0, List.of(), actions,
++                    ComplexInventoryTransaction_Type.NormalTransaction, new InventoryTransactionData.NormalTransactionData()));
++            player.setItems(returned.inventory());
++            menu.setItem(slot, BedrockItem.empty());
++        }
++    }
++
+     void snapshot(final Container container) {
+         // A player screen can share the permanent inventory under a temporary window ID.
+         final Container physical = container instanceof InventoryContainer ? this.inventory.getInventoryContainer() : container;
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java
 index 7f88cbf8da35840c12764c3834a64c9737ce958b..3dd6d06480ef6e5754cc838dcf68ab6c449cbd8f 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java
@@ -574,7 +642,7 @@ index 874146fed08c39058cb0e43a38db97f9f004047c..b296a74c26a744995d072a44335bb252
      public FullContainerName getFullContainerName(final int slot) {
          return switch (slot) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java
-index b5a2b3e854987d37424873d889bda49a291dfb77..838dceb8f89dc4c7dd89f65186bb97c5948b9202 100644
+index 3eeae7965d524348a17f68f468f472f96762e02b..6e4ed2f68e93f4f4589e84f10c9a6922760e2983 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java
 @@ -21,7 +21,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -585,10 +653,10 @@ index b5a2b3e854987d37424873d889bda49a291dfb77..838dceb8f89dc4c7dd89f65186bb97c5
 +import net.raphimc.viabedrock.api.model.container.InputContainer;
  import net.raphimc.viabedrock.api.model.container.ResultDestination;
  import net.raphimc.viabedrock.api.util.PacketFactory;
- import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
-@@ -41,7 +41,10 @@ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
- import java.util.ArrayList;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ComplexInventoryTransaction_Type;
+@@ -51,7 +51,10 @@ import java.util.ArrayList;
  import java.util.List;
+ import java.util.concurrent.ThreadLocalRandom;
  
 -public class GrindstoneContainer extends Container {
 +public class GrindstoneContainer extends InputContainer {
@@ -598,7 +666,7 @@ index b5a2b3e854987d37424873d889bda49a291dfb77..838dceb8f89dc4c7dd89f65186bb97c5
  
      public GrindstoneContainer(
              final UserConnection user, final byte containerId, final TextComponent title, final BlockPosition position) {
-@@ -55,6 +58,11 @@ public class GrindstoneContainer extends Container {
+@@ -65,6 +68,11 @@ public class GrindstoneContainer extends Container {
                  CustomBlockTags.GRINDSTONE);
      }
  
@@ -2787,10 +2855,10 @@ index 0291ebb65db1c6fb9afee966f0bb523b0dfda872..b87d9af6335ae986d6235eb4270311ef
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InputContainerCloseTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InputContainerCloseTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..53065710dec7072070d0e9def18264c478f5daa4
+index 0000000000000000000000000000000000000000..e0a2d1eb4546d47d22cf94aa764d3bd9c102d7b3
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InputContainerCloseTest.java
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,507 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2833,6 +2901,7 @@ index 0000000000000000000000000000000000000000..53065710dec7072070d0e9def18264c4
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.FullContainerName;
 +import net.raphimc.viabedrock.protocol.model.TradeOffer;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseContainerInfo;
@@ -3198,6 +3267,37 @@ index 0000000000000000000000000000000000000000..53065710dec7072070d0e9def18264c4
 +        }
 +    }
 +
++    @Test
++    void closingLegacyGrindstoneReturnsLowerThenUpperInputWithoutStackIds() {
++        final Map<Class<?>, Object> storage = new HashMap<>();
++        final UserConnection user = mock(UserConnection.class);
++        ConnectionFixtures.mockMissingStorage(user, storage);
++        try (MockedStatic<PacketFactory> packets = mockStatic(PacketFactory.class)) {
++            final InventoryTracker inventory = new InventoryTracker(user);
++            storage.put(InventoryTracker.class, inventory);
++            storage.put(InventoryRequestTracker.class, new InventoryRequestTracker(user));
++            storage.put(GameSessionStorage.class, mock(GameSessionStorage.class));
++            user.get(InventoryRequestTracker.class).setPredictingClick(true);
++            when(user.get(ItemRewriter.class).maxStackSize(any())).thenReturn(1);
++            final var screen = new GrindstoneContainer(user, (byte) 5, null, null);
++            inventory.setCurrentContainer(screen);
++            screen.setItem(16, new BedrockItem(5, (short) 0, (byte) 1));
++            screen.setItem(17, new BedrockItem(6, (short) 0, (byte) 1));
++            screen.beginClose();
++
++            final var sent = ArgumentCaptor.forClass(BedrockInventoryTransaction.class);
++            packets.verify(() -> PacketFactory.sendBedrockInventoryTransaction(eq(user), sent.capture()), times(2));
++            assertEquals(List.of(0, 17, 1, 16), sent.getAllValues().stream()
++                    .flatMap(transaction -> transaction.actions().stream()).map(action -> action.slot()).toList());
++            assertEquals(6, inventory.getInventoryContainer().getItem(0).identifier());
++            assertEquals(5, inventory.getInventoryContainer().getItem(1).identifier());
++            assertTrue(screen.getItem(16).isEmpty());
++            assertTrue(screen.getItem(17).isEmpty());
++            packets.verify(() -> PacketFactory.sendBedrockContainerClose(user, (byte) 5, ContainerType.NONE));
++            packets.verify(() -> PacketFactory.sendBedrockInventoryRequest(any(), any()), never());
++        }
++    }
++
 +    @ParameterizedTest
 +    @EnumSource(Workstation.class)
 +    void closingWorkstationReturnsItsInputBeforeClosing(final Workstation workstation) {
@@ -3211,6 +3311,7 @@ index 0000000000000000000000000000000000000000..53065710dec7072070d0e9def18264c4
 +            storage.put(InventoryRequestTracker.class, requests);
 +            requests.setPredictingClick(true);
 +            when(((ItemRewriter) user.get(ItemRewriter.class)).maxStackSize(any())).thenReturn(64);
++            when(user.get(GameSessionStorage.class).isInventoryServerAuthoritative()).thenReturn(true);
 +            final Container screen = workstation.factory.apply(user);
 +            inventory.setCurrentContainer(screen);
 +            final BedrockItem sword = new BedrockItem(5, (short) 0, (byte) 1);

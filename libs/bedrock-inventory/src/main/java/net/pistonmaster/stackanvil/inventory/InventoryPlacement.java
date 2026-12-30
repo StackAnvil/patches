@@ -135,7 +135,18 @@ public final class InventoryPlacement {
 
     public static <T extends InventoryStack<T>> ReturnedInput<T> returnInput(final T item, final T[] inventory,
                                            final ToIntFunction<T> maxStack, final boolean dropOverflow) {
-        if (!hasStackId(item)) {
+        return returnInput(item, inventory, maxStack, dropOverflow, true);
+    }
+
+    /** Client-managed menus balance physical stacks directly, without stack request IDs. */
+    public static <T extends InventoryStack<T>> ReturnedInput<T> returnLegacyInput(final T item, final T[] inventory,
+                                                                                   final ToIntFunction<T> maxStack) {
+        return returnInput(item, inventory, maxStack, true, false);
+    }
+
+    private static <T extends InventoryStack<T>> ReturnedInput<T> returnInput(final T item, final T[] inventory,
+            final ToIntFunction<T> maxStack, final boolean dropOverflow, final boolean requireStackIds) {
+        if (requireStackIds && !hasStackId(item)) {
             return null;
         }
         final T[] next = copy(inventory);
@@ -144,7 +155,7 @@ public final class InventoryPlacement {
         for (final boolean merge : new boolean[]{true, false}) {
             for (int slot = 0; slot < next.length && remaining > 0; slot++) {
                 final T target = next[slot];
-                if (merge ? target.isEmpty() || target.isDifferent(item) || !hasStackId(target) : !target.isEmpty()) {
+                if (merge ? target.isEmpty() || target.isDifferent(item) || requireStackIds && !hasStackId(target) : !target.isEmpty()) {
                     continue;
                 }
                 final int amount = Math.min(remaining, maxStack.applyAsInt(item) - target.amount());

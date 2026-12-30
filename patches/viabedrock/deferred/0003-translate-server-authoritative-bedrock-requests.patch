@@ -523,6 +523,17 @@ In a seven-apple split on 1.26.70.3 the second Place references the
 first request on both sides. The final remainder targets the cursor
 using the second request ID. Discard these IDs after each batch.
 
+Bedrock 1.26.70.3 sends client-managed grindstone inputs through UI
+slots 16 and 17. Taking a result balances the physical slots against
+virtual sources -12, -11 and -10. Two local protocol 2259 captures
+with the authority flag cleared show one orb request before the result.
+The relay recorded and suppressed that request.
+
+Use the costs from BuildEnchantmentDefinitions (0x1488349a0) for both
+inputs. SumGrindstoneEnchantmentCosts (0x147e053f0) skips curses.
+TakeGrindstoneResult (0x147e05730) rounds half up and adds a bounded
+draw. Leave experience to the server for server-managed requests.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -3045,10 +3056,10 @@ index 0000000000000000000000000000000000000000..fafa72c6e2b0f0a8dc078e0948995c7d
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java b/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d52e0442e7018f881d37e4ae8ca82981e29dd3a7
+index 0000000000000000000000000000000000000000..8c40443fb1a1209f75a1563d4fb9237a004dadaa
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,126 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -3069,6 +3080,7 @@ index 0000000000000000000000000000000000000000..d52e0442e7018f881d37e4ae8ca82981
 +package net.raphimc.viabedrock.api.model.container;
 +
 +import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.api.model.container.block.GrindstoneContainer;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ComplexInventoryTransaction_Type;
@@ -3107,6 +3119,7 @@ index 0000000000000000000000000000000000000000..d52e0442e7018f881d37e4ae8ca82981
 +        }
 +        // Logical windows, crafting results and dynamic bundle contents have no physical container address.
 +        return switch (menu.type()) {
++            case GRINDSTONE -> menu instanceof GrindstoneContainer;
 +            case INVENTORY -> menu instanceof InventoryContainer;
 +            case CONTAINER -> menu instanceof ChestContainer chest && !chest.logical();
 +            case HOPPER, DISPENSER, DROPPER, MINECART_HOPPER, MINECART_CHEST, CHEST_BOAT -> true;
@@ -3128,6 +3141,15 @@ index 0000000000000000000000000000000000000000..d52e0442e7018f881d37e4ae8ca82981
 +            final BedrockItem[] current = container.getItems();
 +            for (int slot = 0; slot < previous.length; slot++) {
 +                if (previous[slot].equals(current[slot])) {
++                    continue;
++                }
++                if (container instanceof GrindstoneContainer) {
++                    // The preview has no physical stack until the player takes it.
++                    if (slot != 2) {
++                        final var source = new InventorySource(InventorySourceType.Container_Inventory,
++                                ContainerID.CONTAINER_ID_PLAYER_ONLY_UI.getValue(), InventorySourceFlags.No_Flag);
++                        actions.add(new InventoryActionData(source, container.bedrockSlot(slot), previous[slot], current[slot]));
++                    }
 +                    continue;
 +                }
 +                if (container == this.inventory.getHudContainer() && slot != 0) {
@@ -6111,10 +6133,10 @@ index ef56d8eff9d3ddcfebfbea853eb8460f7941601c..fb9ec7c35bb6ccb71c7671d9ab113daf
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5a2b3e854987d37424873d889bda49a291dfb77
+index 0000000000000000000000000000000000000000..3eeae7965d524348a17f68f468f472f96762e02b
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,230 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -6141,22 +6163,32 @@ index 0000000000000000000000000000000000000000..b5a2b3e854987d37424873d889bda49a
 +import net.raphimc.viabedrock.api.model.container.Container;
 +import net.raphimc.viabedrock.api.model.container.ResultDestination;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ComplexInventoryTransaction_Type;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerID;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceFlags;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceType;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
 +import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.FullContainerName;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryActionData;
++import net.raphimc.viabedrock.protocol.model.inventory.InventorySource;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
 +import net.raphimc.viabedrock.protocol.storage.InventoryRequestStorage;
 +import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
 +
 +import java.util.ArrayList;
 +import java.util.List;
++import java.util.concurrent.ThreadLocalRandom;
 +
 +public class GrindstoneContainer extends Container {
 +
@@ -6236,7 +6268,9 @@ index 0000000000000000000000000000000000000000..b5a2b3e854987d37424873d889bda49a
 +            return super.handleClick(revision, javaSlot, button, action);
 +        }
 +
-+        if (this.items[2].isEmpty() || !this.canConsume(16) || !this.canConsume(17)) {
++        final var game = this.user.get(GameSessionStorage.class);
++        final boolean legacy = game != null && !game.isInventoryServerAuthoritative();
++        if (this.items[2].isEmpty() || !this.canConsume(16, legacy) || !this.canConsume(17, legacy)) {
 +            return false;
 +        }
 +
@@ -6254,6 +6288,15 @@ index 0000000000000000000000000000000000000000..b5a2b3e854987d37424873d889bda49a
 +        }
 +
 +        final var requests = this.user.get(InventoryRequestTracker.class);
++        if (legacy) {
++            if (inventory.getCurrentContainer() != this) {
++                return false;
++            }
++            this.takeLegacyResult(destination, result);
++            this.setItems(new BedrockItem[]{BedrockItem.empty(), BedrockItem.empty(), BedrockItem.empty()});
++            destination.predict(result, requests);
++            return true;
++        }
 +        final int id = requests.nextRequestId();
 +        final var actions = new ArrayList<ItemStackRequestAction>();
 +        final int inputId = first.isEmpty() ? second.netId() : first.netId();
@@ -6275,18 +6318,61 @@ index 0000000000000000000000000000000000000000..b5a2b3e854987d37424873d889bda49a
 +        return true;
 +    }
 +
-+    private boolean canConsume(final int slot) {
++    private void takeLegacyResult(final ResultDestination destination, final BedrockItem result) {
++        final var actions = new ArrayList<InventoryActionData>();
++        final var ui = new InventorySource(InventorySourceType.Container_Inventory,
++                ContainerID.CONTAINER_ID_PLAYER_ONLY_UI.getValue(), InventorySourceFlags.No_Flag);
++        for (int i = 0; i < 2; i++) {
++            if (!this.items[i].isEmpty()) {
++                actions.add(new InventoryActionData(ui, this.bedrockSlot(i), this.items[i], BedrockItem.empty()));
++            }
++        }
++        if (destination.action() == ContainerInput.THROW) {
++            final var world = new InventorySource(InventorySourceType.World_Interaction,
++                    ContainerID.CONTAINER_ID_NONE.getValue(), InventorySourceFlags.No_Flag);
++            actions.add(new InventoryActionData(world, 0, BedrockItem.empty(), result));
++        } else {
++            final var target = new InventorySource(InventorySourceType.Container_Inventory,
++                    destination.target().containerId(), InventorySourceFlags.No_Flag);
++            final BedrockItem current = destination.target().getItem(destination.slot());
++            final BedrockItem placed = current.isEmpty() ? result.copy() : current.copy();
++            placed.setAmount(current.amount() + result.amount());
++            actions.add(new InventoryActionData(target, destination.slot(), current, placed));
++        }
++
++        // Native legacy transactions balance the physical changes against virtual slots in reverse order.
++        actions.add(new InventoryActionData(virtualSlot(-12), 0, result, BedrockItem.empty()));
++        for (int i = 1; i >= 0; i--) {
++            if (!this.items[i].isEmpty()) {
++                actions.add(new InventoryActionData(virtualSlot(-10 - i), 0, BedrockItem.empty(), this.items[i]));
++            }
++        }
++        final int cost = GrindstoneRules.enchantmentCost(this.items[0]) + GrindstoneRules.enchantmentCost(this.items[1]);
++        if (cost > 0) {
++            final int half = (cost + 1) / 2;
++            PacketFactory.sendBedrockExperienceOrb(this.user, half + ThreadLocalRandom.current().nextInt(half));
++        }
++        PacketFactory.sendBedrockInventoryTransaction(this.user, new BedrockInventoryTransaction(0, List.of(), actions,
++                ComplexInventoryTransaction_Type.NormalTransaction, new InventoryTransactionData.NormalTransactionData()));
++    }
++
++    private static InventorySource virtualSlot(final int id) {
++        return new InventorySource(InventorySourceType.Non_Implemented_Feature_TODO, id, InventorySourceFlags.No_Flag);
++    }
++
++    private boolean canConsume(final int slot, final boolean legacy) {
 +        final BedrockItem item = this.getItem(slot);
-+        return item.isEmpty() || item.amount() == 1 && item.netId() != null && item.netId() != 0 && this.canDiscardItem(slot, 1);
++        return item.isEmpty() || item.amount() == 1 && (legacy || item.netId() != null && item.netId() != 0)
++                && this.canDiscardItem(slot, 1);
 +    }
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneRules.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneRules.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fdd3ebe25bb5341319f18e933e3de6fe4fd36e7c
+index 0000000000000000000000000000000000000000..01151aa47e4772d5dc3d24482c4eb83f288c8d3e
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneRules.java
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,115 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -6317,6 +6403,41 @@ index 0000000000000000000000000000000000000000..fdd3ebe25bb5341319f18e933e3de6fe
 +final class GrindstoneRules {
 +
 +    private GrindstoneRules() {
++    }
++
++    // Bedrock 1.26.70.3 stores a base cost and an increment per additional level.
++    static int enchantmentCost(final BedrockItem item) {
++        int total = 0;
++        for (final var entry : AnvilRules.enchantments(item.tag()).entrySet()) {
++            final int level = entry.getValue();
++            if (level < 1 || level > Short.MAX_VALUE) {
++                continue;
++            }
++            final int extra = level - 1;
++            total += switch (Enchant_Type.getByValue(entry.getKey(), Enchant_Type.InvalidEnchantment)) {
++                case Protection, Sharpness -> 1 + 11 * extra;
++                case FireProtection -> 10 + 8 * extra;
++                case FeatherFalling -> 5 + 6 * extra;
++                case BlastProtection, Smite, BaneOfArthropods, Unbreaking, Density, Lunge -> 5 + 8 * extra;
++                case ProjectileProtection -> 3 + 6 * extra;
++                case Thorns, FireAspect -> 10 + 20 * extra;
++                case AquaAffinity -> 1;
++                case Respiration, DepthStrider, FrostWalker, SoulSpeed, SwiftSneak -> 10 + 10 * extra;
++                case Knockback -> 5 + 20 * extra;
++                case LuckOfTheSea, Fortune, Looting, Lure, WindBurst, Breach -> 15 + 9 * extra;
++                case Efficiency, Power, Piercing -> 1 + 10 * extra;
++                case SilkTouch -> 15;
++                case Punch, QuickCharge -> 12 + 20 * extra;
++                case Flame, Infinity, Multishot -> 20;
++                case Mending -> 25 + 25 * extra;
++                case Impaling -> 1 + 8 * extra;
++                case Riptide -> 17 + 7 * extra;
++                case Loyalty -> 12 + 7 * extra;
++                case Channeling -> 25;
++                case CurseOfBinding, CurseOfVanishing, NumEnchantments, InvalidEnchantment -> 0;
++            };
++        }
++        return total;
 +    }
 +
 +    static boolean accepts(final BedrockItem item, final ItemRewriter items) {
@@ -7974,7 +8095,7 @@ index 9f5aa2834a6da8208ff1ae396bbf7a7db866a84d..b09d7422cde983a71cf37e297483a8a8
  
      public record Progress(int cooking, int burning, int burnDuration, int storedExperience) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
-index d85ed5df1c493e28a4b9db908bc93930c1b3b8b7..bd23c84d1eb2081b88fe9c44e92222f18c85769e 100644
+index d85ed5df1c493e28a4b9db908bc93930c1b3b8b7..0a52a71a25deb01ae922970013ce4ae3d8962c7d 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 @@ -22,6 +22,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -8046,7 +8167,7 @@ index d85ed5df1c493e28a4b9db908bc93930c1b3b8b7..bd23c84d1eb2081b88fe9c44e92222f1
          blockDestruction.write(Types.VAR_INT, id); // id
          blockDestruction.write(Types.BLOCK_POSITION1_14, position); // position
          blockDestruction.write(Types.BYTE, (byte) stage); // destroy stage
-@@ -95,49 +120,153 @@ public final class PacketFactory {
+@@ -95,49 +120,160 @@ public final class PacketFactory {
      }
  
      public static void sendJavaSystemChat(final UserConnection user, final Tag message) {
@@ -8150,15 +8271,20 @@ index d85ed5df1c493e28a4b9db908bc93930c1b3b8b7..bd23c84d1eb2081b88fe9c44e92222f1
 +        }
 +    }
 +
++    public static void sendBedrockExperienceOrb(final UserConnection user, final int amount) {
++        final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.SPAWN_EXPERIENCE_ORB, user);
++        packet.write(BedrockTypes.POSITION_3F, user.get(EntityTracker.class).getClientPlayer().position());
++        packet.write(BedrockTypes.VAR_INT, amount);
++        packet.sendToServer(BedrockProtocol.class);
++    }
++
 +    public static void sendBedrockInventoryTransaction(
 +            final UserConnection user, final BedrockInventoryTransaction transaction) {
 +        final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, user);
 +        packet.write(user.get(InventoryTransactionRewriter.class).getInventoryTransactionType(), transaction);
 +        packet.sendToServer(BedrockProtocol.class);
-     }
- 
--    public static void sendJavaGameEvent(final UserConnection user, final GameEventType event, final float value) {
--        final PacketWrapper gameEvent = PacketWrapper.create(ClientboundPackets26_4.GAME_EVENT, user);
++    }
++
 +    public static void sendBedrockInventoryRequest(
 +            final UserConnection user, final ItemStackRequestInfo[] requests) {
 +        // Callers register requests before or during prediction; capture the final state before sending.
@@ -8176,8 +8302,10 @@ index d85ed5df1c493e28a4b9db908bc93930c1b3b8b7..bd23c84d1eb2081b88fe9c44e92222f1
 +        final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.ITEM_STACK_REQUEST, user);
 +        packet.write(new ArrayType<>(new ItemStackRequestType(user.get(ItemRewriter.class).stackRequestResultType()), BedrockTypes.UNSIGNED_VAR_INT), requests);
 +        packet.sendToServer(BedrockProtocol.class);
-+    }
-+
+     }
+ 
+-    public static void sendJavaGameEvent(final UserConnection user, final GameEventType event, final float value) {
+-        final PacketWrapper gameEvent = PacketWrapper.create(ClientboundPackets26_4.GAME_EVENT, user);
 +    public static void sendJavaGameEvent(
 +            final UserConnection user, final GameEventType event, final float value) {
 +        final PacketWrapper gameEvent =
@@ -8213,7 +8341,7 @@ index d85ed5df1c493e28a4b9db908bc93930c1b3b8b7..bd23c84d1eb2081b88fe9c44e92222f1
          containerClose.write(Types.VAR_INT, containerId); // container id
          containerClose.send(BedrockProtocol.class);
      }
-@@ -156,7 +285,8 @@ public final class PacketFactory {
+@@ -156,7 +292,8 @@ public final class PacketFactory {
      }
  
      public static void sendJavaRotateHead(final UserConnection user, final Entity entity) {
@@ -8223,7 +8351,7 @@ index d85ed5df1c493e28a4b9db908bc93930c1b3b8b7..bd23c84d1eb2081b88fe9c44e92222f1
          rotateHead.write(Types.VAR_INT, entity.javaId()); // entity id
          rotateHead.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().z())); // head yaw
          rotateHead.send(BedrockProtocol.class);
-@@ -170,34 +300,69 @@ public final class PacketFactory {
+@@ -170,34 +307,69 @@ public final class PacketFactory {
      }
  
      public static void sendJavaBlockChangedAck(final UserConnection user, final int sequence) {
@@ -8302,7 +8430,7 @@ index d85ed5df1c493e28a4b9db908bc93930c1b3b8b7..bd23c84d1eb2081b88fe9c44e92222f1
          loadingScreen.write(BedrockTypes.VAR_INT, type.getValue()); // type
          loadingScreen.write(Types.BOOLEAN, loadingScreenId != null); // has loading screen id
          if (loadingScreenId != null) {
-@@ -216,20 +381,54 @@ public final class PacketFactory {
+@@ -216,20 +388,54 @@ public final class PacketFactory {
  
      public static void writeJavaDisconnect(final PacketWrapper wrapper, final String reason) {
          switch (wrapper.getPacketType().state()) {
@@ -8603,10 +8731,10 @@ index 69ccc9bfed2765c8df7879d928f552494b25160e..baf3b47f7f87e5433f4ed388835ccf4f
      PLAYER_HOTBAR(MinecraftPacketIds.PlayerHotbar.getValue()),
      INVENTORY_CONTENT(MinecraftPacketIds.InventoryContent.getValue()),
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
-index ce1e727afec80061d65049e12fcfd895b9d5ddbd..6eae56a3303be32c584d670e729039fc8cb91ad6 100644
+index ce1e727afec80061d65049e12fcfd895b9d5ddbd..2a3ff5256195a7303450db8f0fe8edbccf748b10 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
-@@ -42,6 +42,7 @@ public enum ServerboundBedrockPackets implements ServerboundPacketType {
+@@ -42,12 +42,14 @@ public enum ServerboundBedrockPackets implements ServerboundPacketType {
      SET_ENTITY_LINK(MinecraftPacketIds.SetActorLink.getValue()),
      ANIMATE(MinecraftPacketIds.Animate.getValue()),
      RESPAWN(MinecraftPacketIds.Respawn.getValue()),
@@ -8614,7 +8742,14 @@ index ce1e727afec80061d65049e12fcfd895b9d5ddbd..6eae56a3303be32c584d670e729039fc
      CONTAINER_CLOSE(MinecraftPacketIds.ContainerClose.getValue()),
      PLAYER_HOTBAR(MinecraftPacketIds.PlayerHotbar.getValue()),
      BLOCK_ENTITY_DATA(MinecraftPacketIds.BlockActorData.getValue()),
-@@ -104,8 +105,9 @@ public enum ServerboundBedrockPackets implements ServerboundPacketType {
+     SET_DIFFICULTY(MinecraftPacketIds.SetDifficulty.getValue()),
+     SET_PLAYER_GAME_TYPE(MinecraftPacketIds.SetPlayerGameType.getValue()),
+     SIMPLE_EVENT(MinecraftPacketIds.SimpleEvent.getValue()),
++    SPAWN_EXPERIENCE_ORB(MinecraftPacketIds.SpawnExperienceOrb.getValue()),
+     MAP_INFO_REQUEST(MinecraftPacketIds.MapInfoRequest.getValue()),
+     REQUEST_CHUNK_RADIUS(MinecraftPacketIds.RequestChunkRadius.getValue()),
+     BOSS_EVENT(MinecraftPacketIds.BossEvent.getValue()),
+@@ -104,8 +106,9 @@ public enum ServerboundBedrockPackets implements ServerboundPacketType {
      DATA_STORE(MinecraftPacketIds.ServerboundDataStorePacket.getValue()),
      DATA_DRIVEN_SCREEN_CLOSED(MinecraftPacketIds.ServerboundDataDrivenScreenClosedPacket.getValue()),
      PARTY_DESTINATION_COOKIE_RESPONSE(MinecraftPacketIds.PartyDestinationCookieResponse.getValue()),
@@ -47301,10 +47436,10 @@ index 0000000000000000000000000000000000000000..1139ba5d70e8d100eff7b061089ad6c5
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/GrindstoneRequestTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/GrindstoneRequestTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a087143eb64ff30e3c83be18285b8ef3fe4b19e
+index 0000000000000000000000000000000000000000..704775b9cd33e3647a0ef8873e84e0242c5861a3
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/GrindstoneRequestTest.java
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,284 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -47335,6 +47470,7 @@ index 0000000000000000000000000000000000000000..9a087143eb64ff30e3c83be18285b8ef
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.FullContainerName;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseContainerInfo;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseInfo;
@@ -47343,6 +47479,7 @@ index 0000000000000000000000000000000000000000..9a087143eb64ff30e3c83be18285b8ef
 +import org.junit.jupiter.api.AfterEach;
 +import org.junit.jupiter.api.BeforeEach;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +import org.mockito.MockedStatic;
 +
 +import java.util.List;
@@ -47380,6 +47517,45 @@ index 0000000000000000000000000000000000000000..9a087143eb64ff30e3c83be18285b8ef
 +    }
 +
 +    @Test
++    void legacyRepairBalancesBothInputsAndRequestsExperienceOnlyOnce() {
++        when(this.user.get(GameSessionStorage.class)).thenReturn(mock(GameSessionStorage.class));
++        final var first = item(1, 4, 250, Enchant_Type.Protection, Enchant_Type.CurseOfVanishing);
++        final var second = item(1, 5, 252, Enchant_Type.Unbreaking, Enchant_Type.CurseOfBinding);
++        first.setNetId(null);
++        second.setNetId(null);
++        this.inventory.getHudContainer().setItem(0, first);
++        assertTrue(this.menu.handleClick(0, (short) 0, (byte) 0, ContainerInput.PICKUP));
++        final var transaction = ArgumentCaptor.forClass(BedrockInventoryTransaction.class);
++        this.packets.verify(() -> PacketFactory.sendBedrockInventoryTransaction(eq(this.user), transaction.capture()));
++        assertEquals(List.of(0, 16), transaction.getValue().actions().stream().map(a -> a.slot()).toList());
++        assertTrue(transaction.getValue().actions().stream().allMatch(a -> a.source().containerId() == 124));
++        this.packets.clearInvocations();
++        this.menu.setItem(17, second);
++        assertTrue(this.menu.handleClick(1, (short) 2, (byte) 0, ContainerInput.PICKUP));
++        assertFalse(this.menu.handleClick(2, (short) 2, (byte) 0, ContainerInput.PICKUP));
++        this.packets.verify(() -> PacketFactory.sendBedrockExperienceOrb(eq(this.user), intThat(x -> x >= 3 && x <= 5)));
++        this.packets.verify(() -> PacketFactory.sendBedrockInventoryTransaction(eq(this.user), transaction.capture()));
++        final var actions = transaction.getValue().actions();
++        assertEquals(List.of(124, 124, 124, -12, -11, -10), actions.stream().map(a -> a.source().containerId()).toList());
++        assertEquals(List.of(16, 17, 0, 0, 0, 0), actions.stream().map(a -> a.slot()).toList());
++        assertEquals(actions.get(0).fromItem(), actions.get(5).toItem());
++        assertEquals(actions.get(1).fromItem(), actions.get(4).toItem());
++        assertEquals(actions.get(2).toItem(), actions.get(3).fromItem());
++        assertEquals(52, this.inventory.getHudContainer().getItem(0).tag().getInt("Damage"));
++        assertFalse(this.requests.hasPending());
++    }
++
++    @Test
++    void legacyRepairOfCursedItemsReturnsNoExperience() {
++        when(this.user.get(GameSessionStorage.class)).thenReturn(mock(GameSessionStorage.class));
++        this.menu.setItem(16, item(1, 4, 250, Enchant_Type.CurseOfVanishing));
++        this.menu.setItem(17, item(1, 5, 252, Enchant_Type.CurseOfBinding));
++        assertTrue(this.menu.handleClick(0, (short) 2, (byte) 0, ContainerInput.PICKUP));
++        this.packets.verify(() -> PacketFactory.sendBedrockExperienceOrb(any(), anyInt()), never());
++        assertEquals(1, this.inventory.getHudContainer().getItem(0).enchantmentLevel(Enchant_Type.CurseOfBinding));
++    }
++
++    @Test
 +    void repairPreservesTheFirstNameAndBothCursesAcrossServerConfirmation() {
 +        final var first = item(1, 4, 250, Enchant_Type.Protection, Enchant_Type.CurseOfVanishing);
 +        final var second = item(1, 5, 252, Enchant_Type.CurseOfBinding);
@@ -47410,6 +47586,7 @@ index 0000000000000000000000000000000000000000..9a087143eb64ff30e3c83be18285b8ef
 +                ack(ContainerEnumName.GrindstoneInputContainer, 16, 0, 0),
 +                ack(ContainerEnumName.GrindstoneAdditionalContainer, 17, 0, 0),
 +                ack(ContainerEnumName.CursorContainer, 0, 1, 41))), pending);
++        this.packets.verify(() -> PacketFactory.sendBedrockExperienceOrb(any(), anyInt()), never());
 +        final var held = this.inventory.getHudContainer().getItem(0);
 +        assertEquals(41, held.netId());
 +        assertEquals(52, held.tag().getInt("Damage"));
