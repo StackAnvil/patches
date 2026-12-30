@@ -16,12 +16,19 @@ The 1.26.51.1 dedicated server registry and Script API probe confirm the
 native category names, durations and zero-duration reset packet. Java 26.3
 uses group identifiers in both the cooldown packet and use_cooldown data.
 
+Bedrock 1.26.70.3 forwards the category and signed duration at
+0x1479d6d70. The update at 0x14510133d replaces both the remaining
+and total ticks. Read the entire protocol 2259 payload before applying
+a reset. Java 26.4.1 FriendlyByteBuf.readIdentifier limits names to
+32767 characters. Use a stable compact name for categories whose hex
+encoding would exceed that limit, shared by item and packet.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemCooldown.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemCooldown.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a62be307376f2e61dc9bdaa938555e95a7ac228
+index 0000000000000000000000000000000000000000..86ee34e6a5f63d965d468addf85ee12b24cb1a81
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemCooldown.java
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,68 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -49,6 +56,7 @@ index 0000000000000000000000000000000000000000..1a62be307376f2e61dc9bdaa938555e9
 +
 +import java.nio.charset.StandardCharsets;
 +import java.util.HexFormat;
++import java.util.UUID;
 +
 +public record ItemCooldown(String category, float seconds) {
 +
@@ -75,7 +83,13 @@ index 0000000000000000000000000000000000000000..1a62be307376f2e61dc9bdaa938555e9
 +
 +    public static String javaGroup(final String category) {
 +        // Bedrock category names need not be legal Java resource identifiers.
-+        return "viabedrock:cooldown/" + HexFormat.of().formatHex(Key.namespaced(category).getBytes(StandardCharsets.UTF_8));
++        final String prefix = "viabedrock:cooldown/";
++        final byte[] bytes = Key.namespaced(category).getBytes(StandardCharsets.UTF_8);
++        // Java reads group identifiers with a 32767-character limit. Keep the compact names outside the hex namespace.
++        if (bytes.length > (Short.MAX_VALUE - prefix.length()) / 2) {
++            return prefix + "long/" + UUID.nameUUIDFromBytes(bytes);
++        }
++        return prefix + HexFormat.of().formatHex(bytes);
 +    }
 +
 +    public UseCooldown javaComponent() {
@@ -99,10 +113,18 @@ index 616e46016e75eddc52dcb20e6e1a7a7e20d9d09b..8a74d338b9f55acbe0592f6f1c1e75f1
  
      private static Map<String, String> icons(final CompoundTag components) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 6e6fc36b673c8153b81db997a0f9b32869415048..2b4998aa272f176c9463a9b9c72c8fb04702fca7 100644
+index 6e6fc36b673c8153b81db997a0f9b32869415048..e21364be9cb99858ad4a500989c625dc4839c8b1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-@@ -74,6 +74,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.*;
+@@ -29,6 +29,7 @@ import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+ import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.libs.fastutil.ints.IntObjectPair;
+ import com.viaversion.viaversion.libs.mcstructs.converter.impl.v1_21_5.NbtConverter_v1_21_5;
+ import com.viaversion.viaversion.libs.mcstructs.core.Identifier;
+@@ -74,6 +75,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.*;
  import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
  import net.raphimc.viabedrock.protocol.data.enums.java.generated.EquipmentSlot;
  import net.raphimc.viabedrock.protocol.model.BedrockItem;
@@ -110,14 +132,27 @@ index 6e6fc36b673c8153b81db997a0f9b32869415048..2b4998aa272f176c9463a9b9c72c8fb0
  import net.raphimc.viabedrock.protocol.model.FullContainerName;
  import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.ItemDataRewriter;
-@@ -93,6 +94,11 @@ public final class InventoryPackets {
+@@ -93,6 +95,24 @@ public final class InventoryPackets {
      private static final String DIALOG_FAKE_BUTTON_TEXT = "This is not actually a button, but has to be one because dialogs don't support adding text only elements. Clicking it has the same effect as closing the dialog.";
  
      public static void register(final BedrockProtocol protocol) {
 +        protocol.registerClientbound(ClientboundBedrockPackets.PLAYER_START_ITEM_COOLDOWN,
 +                ClientboundPackets26_4.COOLDOWN, wrapper -> {
-+                    wrapper.write(Types.STRING, ItemCooldown.javaGroup(wrapper.read(BedrockTypes.STRING)));
-+                    wrapper.write(Types.VAR_INT, Math.max(0, wrapper.read(BedrockTypes.VAR_INT)));
++                    final String category;
++                    final int ticks;
++                    try {
++                        category = wrapper.read(BedrockTypes.STRING);
++                        ticks = wrapper.read(BedrockTypes.VAR_INT);
++                        if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                            wrapper.cancel();
++                            return;
++                        }
++                    } catch (final InformativeException malformed) {
++                        wrapper.cancel();
++                        return;
++                    }
++                    wrapper.write(Types.STRING, ItemCooldown.javaGroup(category));
++                    wrapper.write(Types.VAR_INT, Math.max(0, ticks));
 +                });
          protocol.registerClientbound(ClientboundBedrockPackets.CONTAINER_OPEN, ClientboundPackets26_4.OPEN_SCREEN, wrapper -> {
              final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
@@ -286,10 +321,10 @@ index 0000000000000000000000000000000000000000..f7efdf7a185f173170cda1ffaf204f8c
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ItemCooldownPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ItemCooldownPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7fab84b6ebb3a91837af3910f7ee6f720ce6b07a
+index 0000000000000000000000000000000000000000..6515d1f4f4b370fd6670a01bbdd3eb85c0555a7b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ItemCooldownPacketTest.java
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,128 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -309,8 +344,11 @@ index 0000000000000000000000000000000000000000..7fab84b6ebb3a91837af3910f7ee6f72
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
@@ -320,10 +358,12 @@ index 0000000000000000000000000000000000000000..7fab84b6ebb3a91837af3910f7ee6f72
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.model.ItemCooldown;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
 +import org.junit.jupiter.params.ParameterizedTest;
 +import org.junit.jupiter.params.provider.ValueSource;
 +
-+import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
 +
 +class ItemCooldownPacketTest {
 +
@@ -349,6 +389,53 @@ index 0000000000000000000000000000000000000000..7fab84b6ebb3a91837af3910f7ee6f72
 +            input.release();
 +            output.release();
 +        }
++    }
++
++    @Test
++    void ignoresTruncatedCooldownsAndResetsWithTrailingData() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var info = mock(ProtocolInfo.class);
++        when(user.getProtocolInfo()).thenReturn(info);
++        when(info.protocolVersion()).thenReturn(ProtocolVersion.v26_4_1);
++        when(info.serverProtocolVersion()).thenReturn(ProtocolVersion.v26_4_1);
++        final ByteBuf input = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING.write(input, "minecraft:ender_pearl");
++            this.assertIgnored(user, input.duplicate());
++            BedrockTypes.VAR_INT.write(input, 0);
++            this.assertIgnored(user, input.writeByte(1).duplicate());
++        } finally {
++            input.release();
++        }
++    }
++
++    @Test
++    void longCategoriesFitJavaIdentifiersAndStillMatchTheirItem() throws Exception {
++        final String category = "probe:" + "Ω".repeat(8192);
++        final var group = new ItemCooldown(category, 2F).javaComponent().cooldownGroup();
++        assertTrue(group.length() <= Short.MAX_VALUE);
++        assertNotEquals(group, ItemCooldown.javaGroup(category + "x"));
++        final ByteBuf input = Unpooled.buffer();
++        final ByteBuf output = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING.write(input, category);
++            BedrockTypes.VAR_INT.write(input, 40);
++            final PacketWrapper packet = new PacketWrapperImpl(ClientboundBedrockPackets.PLAYER_START_ITEM_COOLDOWN, input, null);
++            new TestProtocol().translate(packet);
++            packet.writeToBuffer(output);
++            assertEquals(ClientboundPackets26_4.COOLDOWN.getId(), Types.VAR_INT.read(output));
++            assertEquals(group, Types.STRING.read(output));
++            assertEquals(40, Types.VAR_INT.read(output));
++        } finally {
++            input.release();
++            output.release();
++        }
++    }
++
++    private void assertIgnored(final UserConnection user, final ByteBuf input) throws Exception {
++        final PacketWrapper packet = new PacketWrapperImpl(ClientboundBedrockPackets.PLAYER_START_ITEM_COOLDOWN, input, user);
++        new TestProtocol().translate(packet);
++        assertTrue(packet.isCancelled());
 +    }
 +
 +    private static final class TestProtocol extends BedrockProtocol {
