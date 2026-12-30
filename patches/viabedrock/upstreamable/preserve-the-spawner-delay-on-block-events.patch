@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:02:21 +0100
+Subject: [PATCH] fix(blocks): preserve the spawner delay on block events
+
+Bedrock 1.26.70.3 kept the display actor rotating at delay zero after type 1 events with values 0 and 1, even with MinSpawnDelay set to 2000. The actor table at 0x15052d550 has an empty event slot. Java 26.4.1 instead resets the delay to its minimum on this event.
+
+Keep delay updates from the block actor data. Do not send a Java event that interrupts the client animation.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 79eb9582ffa1b0ddf2c426626d1b70a01d08381d..6bcf8ec236072bab7e27c26a47efe0cd09dadc19 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -820,14 +820,12 @@ public final class WorldEffectPackets {
+                     return;
+                 }
+                 case CustomBlockTags.MOB_SPAWNER -> {
+-                    if (type == 1) { // set spawn delay
+-                        wrapper.write(Types.UNSIGNED_BYTE, (short) type); // event type
+-                        wrapper.write(Types.UNSIGNED_BYTE, (short) MathUtil.clamp(data, 0, 255)); // event data
+-                    } else {
++                    // Bedrock keeps spinning at the current delay. Java event 1 would reset it to MinSpawnDelay.
++                    if (type != 1) {
+                         ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Unhandled mob spawner block event: " + type + " " + data);
+-                        wrapper.cancel();
+-                        return;
+                     }
++                    wrapper.cancel();
++                    return;
+                 }
+                 case CustomBlockTags.END_GATEWAY -> {
+                     if (type == 1) { // set cooldown
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEventPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEventPacketTest.java
+index 52bfb8dff135f0d0afea04b5343ea4afdf11a628..e8562470caf3851e8a1e4391702ae12a91e2a421 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEventPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEventPacketTest.java
+@@ -27,6 +27,8 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
+ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+@@ -38,17 +40,31 @@ import static org.mockito.Mockito.*;
+ final class BlockEventPacketTest {
+ 
+     @Test
+-    void incompleteAndExtendedBlockEventsNeverReachTheWorld() throws Exception {
+-        Class.forName(StructuredDataKey.class.getName());
+-        final var protocol = mock(BedrockProtocol.class);
+-        WorldEffectPackets.register(protocol);
+-        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
+-        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.BLOCK_EVENT), eq(ClientboundPackets26_4.BLOCK_EVENT), handler.capture());
+-        final var user = mock(UserConnection.class);
+-        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
+-        final var chunks = mock(ChunkTracker.class);
+-        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++    void spawnerEventsDoNotSendJavaDelayResets() throws Exception {
++        final var fixture = new Fixture();
++        final var blocks = mock(BlockStateRewriter.class);
++        when(fixture.user.get(BlockStateRewriter.class)).thenReturn(blocks);
++        final var position = new BlockPosition(0, 111, 3);
++        when(fixture.chunks.getBlockState(position)).thenReturn(17);
++        when(blocks.tag(17)).thenReturn(CustomBlockTags.MOB_SPAWNER);
++        for (final int value : new int[]{0, 1}) {
++            final var input = Unpooled.buffer();
++            try {
++                BedrockTypes.BLOCK_POSITION.write(input, position);
++                BedrockTypes.VAR_INT.write(input, 1);
++                BedrockTypes.VAR_INT.write(input, value);
++                final var packet = new PacketWrapperImpl(ClientboundPackets26_4.BLOCK_EVENT, input, fixture.user);
++                fixture.handler.handle(packet);
++                assertTrue(packet.isCancelled());
++            } finally {
++                input.release();
++            }
++        }
++    }
+ 
++    @Test
++    void incompleteAndExtendedBlockEventsNeverReachTheWorld() throws Exception {
++        final var fixture = new Fixture();
+         final var input = Unpooled.buffer();
+         try {
+             BedrockTypes.BLOCK_POSITION.write(input, new BlockPosition(-95, 111, 4));
+@@ -60,14 +76,31 @@ final class BlockEventPacketTest {
+                 if (size == length) {
+                     continue;
+                 }
+-                final var packet = new PacketWrapperImpl(ClientboundPackets26_4.BLOCK_EVENT, input.slice(0, size), user);
+-                handler.getValue().handle(packet);
++                final var packet = new PacketWrapperImpl(ClientboundPackets26_4.BLOCK_EVENT, input.slice(0, size), fixture.user);
++                fixture.handler.handle(packet);
+                 assertTrue(packet.isCancelled());
+             }
+-            verifyNoInteractions(chunks);
++            verifyNoInteractions(fixture.chunks);
+         } finally {
+             input.release();
+         }
+     }
+ 
++    private static final class Fixture {
++        private final PacketHandler handler;
++        private final UserConnection user = mock(UserConnection.class);
++        private final ChunkTracker chunks = mock(ChunkTracker.class);
++
++        Fixture() throws Exception {
++            Class.forName(StructuredDataKey.class.getName());
++            final var protocol = mock(BedrockProtocol.class);
++            WorldEffectPackets.register(protocol);
++            final var capture = ArgumentCaptor.forClass(PacketHandler.class);
++            verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.BLOCK_EVENT), eq(ClientboundPackets26_4.BLOCK_EVENT), capture.capture());
++            this.handler = capture.getValue();
++            when(this.user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++            when(this.user.get(ChunkTracker.class)).thenReturn(this.chunks);
++        }
++    }
++
+ }
