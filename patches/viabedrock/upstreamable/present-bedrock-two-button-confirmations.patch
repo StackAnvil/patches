@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 04:15:34 +0100
+Subject: [PATCH] feat(forms): present Bedrock two-button confirmations
+
+Bedrock 1.26.70.3 uses the 214 by 175 two-button layout from popup_dialog.json for confirmations. Supply the question and both choices to the shared screen program. Retain the plain dialog when the program cannot expose both buttons or the client lacks a confirmed context.
+
+REA SubmitBooleanFormChoice at 0x1466227d0 compares the selected index with zero. A BDS 1.26.71.1 test matched all 15 form packets on Java, including first and second clicks, Escape, Enter selecting the second button by default and server dismissal after 416 ms.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/FormBindings.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/FormBindings.java
+index c4891ed367f6d4bcd5b1574afa59a514e30c54b4..6c6edba63a9842fe53f87479b59f9a949c72e43e 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/FormBindings.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/FormBindings.java
+@@ -51,6 +51,7 @@ final class FormBindings implements UiBindings {
+     private final JsonArray elements;
+     final JsonArray state;
+     private final boolean custom;
++    private final boolean modal;
+     private final Set<Integer> expanded;
+     private final FormScene scene;
+     private final UnaryOperator<String> translator;
+@@ -70,12 +71,22 @@ final class FormBindings implements UiBindings {
+         this.translator = translator;
+         this.loadedImages = loadedImages;
+         this.custom = "custom_form".equals(string(form, "type"));
++        this.modal = "modal".equals(string(form, "type"));
+         this.elements = form.getAsJsonArray(this.custom ? "content" : "elements");
+         this.state = state;
+         this.expanded = Set.copyOf(expanded);
+         this.scene = new FormScene(JsonParser.parseString(form.toString()).getAsJsonObject(),
+                 state == null ? null : JsonParser.parseString(state.toString()).getAsJsonArray(), translator);
+         this.scene.globals().forEach((key, value) -> this.initial.put(key, parseString(value.toString())));
++        if (this.modal) {
++            this.initial.put("$screen_content", new JsonPrimitive("popup_dialog.modal_dialog_popup"));
++            this.initial.put("$two_buttons_visible", new JsonPrimitive(true));
++            this.initial.put("#close_button_visible", new JsonPrimitive(false));
++            this.initial.put("#modal_title_text", this.initial.get("#title_text"));
++            this.initial.put("#modal_label_text", this.initial.get("#form_text"));
++            this.initial.put("#modal_left_button_text", form.get("button1"));
++            this.initial.put("#modal_rightcancel_button_text", form.get("button2"));
++        }
+     }
+ 
+     JsonArray inputs() {
+@@ -192,15 +203,15 @@ final class FormBindings implements UiBindings {
+                     }
+                 }
+             }
+-            if (action.equals("button.menu_exit") || !this.custom && action.equals("button.form_button_click") && this.elementScope(scope) == null && !values.containsKey("#collection_index")) {
++            if (this.modal && (action.equals("popup_dialog.left_button") || action.equals("popup_dialog.rightcancel_button"))) {
++                final int responseIndex = action.equals("popup_dialog.left_button") ? 0 : 1;
++                this.bindAction(node, responseIndex);
++            } else if (action.equals("button.menu_exit") || !this.custom && action.equals("button.form_button_click") && this.elementScope(scope) == null && !values.containsKey("#collection_index")) {
+                 node.addProperty("action", -1);
+             } else if (action.equals("button.form_button_click") && selectedElement >= 0
+                 && this.scene.buttonIndex(selectedElement) >= 0) {
+                 final int responseIndex = this.scene.buttonIndex(selectedElement);
+-                node.addProperty("action", responseIndex);
+-                if (node.get("visible").getAsBoolean()) {
+-                    this.actions.add(responseIndex);
+-                }
++                this.bindAction(node, responseIndex);
+             }
+         }
+         if (this.custom && selectedElement >= 0) {
+@@ -232,6 +243,13 @@ final class FormBindings implements UiBindings {
+         }
+     }
+ 
++    private void bindAction(final JsonObject node, final int responseIndex) {
++        node.addProperty("action", responseIndex);
++        if (node.get("visible").getAsBoolean()) {
++            this.actions.add(responseIndex);
++        }
++    }
++
+     /**
+      * Native action forms keep an edit box bound to the {@code custom_form} collection as a submitted value.
+      * Its {@code button.submit_custom_form} control sends the values as a JSON string array instead of a button
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUi.java
+index 5ab2c0bfd8abdf61253fc6bdce6c7d3c44ae6eb7..2938b7c936396d3c189ccd4af8259318c969374b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUi.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUi.java
+@@ -90,11 +90,26 @@ public final class ServerFormUi {
+         return this.resolveScene(form, values, expanded, url -> true);
+     }
+ 
+-    private JsonObject resolveScene(final JsonObject form, final JsonArray values, final Set<Integer> expanded,
++    private static JsonObject confirmation(final JsonObject source) {
++        final JsonObject form = source.deepCopy();
++        final JsonArray buttons = new JsonArray();
++        for (final String key : List.of("button1", "button2")) {
++            final JsonObject button = new JsonObject();
++            button.addProperty("type", "button");
++            button.addProperty("text", string(source, key));
++            buttons.add(button);
++        }
++        form.add("elements", buttons);
++        return form;
++    }
++
++    private JsonObject resolveScene(final JsonObject source, final JsonArray values, final Set<Integer> expanded,
+                                     final Predicate<String> loaded) {
++        final boolean modal = "modal".equals(string(source, "type"));
++        final JsonObject form = modal ? confirmation(source) : source;
+         final boolean custom = "custom_form".equals(string(form, "type"));
+         final String collection = custom ? "content" : "elements";
+-        if ((!custom && !"form".equals(string(form, "type"))) || !form.has(collection)
++        if ((!modal && !custom && !"form".equals(string(form, "type"))) || !form.has(collection)
+                 || !form.get(collection).isJsonArray() || form.getAsJsonArray(collection).size() > MAX_BUTTONS) {
+             return null;
+         }
+@@ -109,9 +124,11 @@ public final class ServerFormUi {
+             throw new IllegalArgumentException("Invalid expanded custom form input");
+         }
+         final FormBindings bindings = new FormBindings(form, custom ? responseValues(form, values) : null, expanded, this.program::translate, loaded);
+-        final JsonUiProgram.Resolution resolution = this.program.resolveScreen("server_form.third_party_server_screen", "server_form.main_screen_content", bindings);
++        final JsonUiProgram.Resolution resolution = modal
++                ? this.program.resolveScreen("common.base_screen", "popup_dialog.modal_dialog_popup", bindings)
++                : this.program.resolveScreen("server_form.third_party_server_screen", "server_form.main_screen_content", bindings);
+         final JsonObject root = resolution.root();
+-        if (root == null) {
++        if (root == null || modal && !bindings.actions.equals(Set.of(0, 1))) {
+             return null;
+         }
+         if (!custom && bindings.actions.isEmpty()) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
+index a58143a17c2331981149c7bb717406e99d89fe78..45785d08094d588567add84d07a6601f5364b8a5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
+@@ -194,11 +194,11 @@ final class FormPackets {
+             return;
+         }
+         final int context = ResourcePackStorage.nativeUiContext(wrapper.user(), NativeFormMessage.CHANNEL);
+-        final boolean nativeCustom = form instanceof CustomForm && context != 0;
++        final boolean nativeOnly = context != 0 && (form instanceof CustomForm || form instanceof ModalForm);
+         final JsonObject formData = JsonParser.parseString(FormSerializer.serialize(form)).getAsJsonObject();
+         final String formInputs = formData.toString();
+         // The backend scene selects native or vanilla presentation; a confirmed frontend resolves the same form itself.
+-        final var scene = (form instanceof ActionForm || nativeCustom) && resourcePackStorage.isLoadedOnJavaClient()
++        final var scene = (form instanceof ActionForm || nativeOnly) && resourcePackStorage.isLoadedOnJavaClient()
+                 && (context != 0 || resourcePackStorage.getJsonUiProgram().customizes("ui/server_form.json"))
+                 ? resourcePackStorage.getServerFormUi().resolve(formData) : null;
+         if (scene != null && context != 0 && formInputs.getBytes(StandardCharsets.UTF_8).length <= NativeFormMessage.MAX_PAYLOAD_BYTES) {
+@@ -211,7 +211,7 @@ final class FormPackets {
+             }
+             return;
+         }
+-        final var presentation = scene == null || nativeCustom ? null
++        final var presentation = scene == null || nativeOnly ? null
+                 : ServerFormUi.presentation(scene);
+ 
+         // An empty authored selection has no actions to project into a Java dialog.
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+index b0bd980ef614e0a67374a15af389b6218bbf7ccd..aeba5946020e218887ac8a0de86f32c924ec3e04 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+@@ -42,6 +42,7 @@ import io.netty.buffer.ByteBufUtil;
+ import net.lenni0451.mcstructs_bedrock.forms.Form;
+ import net.lenni0451.mcstructs_bedrock.forms.types.ActionForm;
+ import net.lenni0451.mcstructs_bedrock.forms.types.CustomForm;
++import net.lenni0451.mcstructs_bedrock.forms.types.ModalForm;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.CommandBlockOpen;
+ import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
+@@ -414,7 +415,7 @@ public final class InventoryPackets {
+                 return;
+             }
+ 
+-            if (payload != null && (form instanceof CustomForm || form instanceof ActionForm) && payload.getBoolean("fallback", false)) {
++            if (payload != null && (form instanceof CustomForm || form instanceof ActionForm || form instanceof ModalForm) && payload.getBoolean("fallback", false)) {
+                 inventoryTracker.setNativeForm(false);
+                 inventoryTracker.setCurrentFormTextLimits(List.of());
+                 wrapper.cancel();
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUiTest.java
+index 542d269c7ff7f0d32662806d04f58c81de9aea53..868af1b58f310559acb89fc2c85c1fb476832ba7 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUiTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUiTest.java
+@@ -28,6 +28,7 @@ import java.util.HashMap;
+ import java.util.Map;
+ import java.util.Set;
+ import javax.imageio.ImageIO;
++import org.junit.jupiter.api.Assumptions;
+ import org.junit.jupiter.api.Test;
+ import net.lenni0451.mcstructs_bedrock.forms.serializer.FormSerializer;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+@@ -70,6 +71,22 @@ class ServerFormUiTest {
+              "prose":{"type":"label","text":"#form_button_text"}}
+             """;
+ 
++    @Test
++    void bundledConfirmationKeepsTheQuestionAndBothBooleanChoices() {
++        Assumptions.assumeTrue(ServerFormUiTest.class.getResource("/assets/viabedrock/builtin_ui.zip") != null);
++        final var ui = new ResourcePackStorage(List.of()).getServerFormUi();
++        final JsonObject form = JsonParser.parseString("""
++                {"type":"modal","title":"Confirm","content":"Select an option","button1":"First","button2":"Second"}
++                """).getAsJsonObject();
++        final JsonObject scene = ui.resolve(form);
++        assertNotNull(scene);
++        final var root = scene.getAsJsonObject("root");
++        assertEquals("Confirm", named(root, "title").get("text").getAsString());
++        assertEquals("Select an option", named(named(root, "scrolling_content"), "text").get("text").getAsString());
++        assertEquals(0, named(root, "left").get("action").getAsInt());
++        assertEquals(1, named(root, "right").get("action").getAsInt());
++    }
++
+     private static Map<String, byte[]> definitions(final String content) {
+         return Map.of("ui/server_form.json", content.getBytes(StandardCharsets.UTF_8));
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ModalFormTransitionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ModalFormTransitionTest.java
+index 988e5a87ed92483b8853231611dd158d7e425739..f9f8e0e6ab17ba7b0e8db7361f245605908af4ed 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ModalFormTransitionTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ModalFormTransitionTest.java
+@@ -17,6 +17,7 @@
+  */
+ package net.raphimc.viabedrock.protocol.packet;
+ 
++import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+@@ -64,8 +65,38 @@ import static org.mockito.Mockito.*;
+ 
+ class ModalFormTransitionTest {
+ 
++    @ParameterizedTest
++    @CsvSource({"0,true", "1,false"})
++    void confirmationReturnsTheBooleanForTheSelectedButton(final int index, final String expected) throws Exception {
++        final var user = confirmedFormClient();
++        final var open = new PacketWrapperImpl(100, Unpooled.EMPTY_BUFFER, user);
++        open.write(BedrockTypes.UNSIGNED_VAR_INT, 12);
++        open.write(BedrockTypes.STRING, """
++                {"type":"modal","title":"Confirm","content":"Select an option","button1":"First","button2":"Second"}
++                """);
++        open.resetReader();
++        FormPackets.handleModalFormRequest(open);
++        assertEquals(NativeFormMessage.CHANNEL, open.get(Types.STRING, 0));
++        final var selection = new CompoundTag();
++        selection.putInt("button_id", index);
++        assertEquals(expected, FormPackets.modalResponse(user.get(InventoryTracker.class).getCurrentForm().right(), selection, List.of()));
++    }
++
+     @Test
+     void confirmedClientCanOpenTheBundledFormWithoutServerOverrides() throws Exception {
++        final var user = confirmedFormClient();
++        final var open = new PacketWrapperImpl(100, Unpooled.EMPTY_BUFFER, user);
++        open.write(BedrockTypes.UNSIGNED_VAR_INT, 12);
++        open.write(BedrockTypes.STRING, """
++                {"type":"form","title":"Colors","content":"Choose a color","buttons":[{"text":"Red"}]}
++                """);
++        open.resetReader();
++        FormPackets.handleModalFormRequest(open);
++        assertEquals(NativeFormMessage.CHANNEL, open.get(Types.STRING, 0));
++        assertEquals(12, open.get(NativeFormMessage.TYPE, 0).formId());
++    }
++
++    private static UserConnection confirmedFormClient() {
+         Assumptions.assumeTrue(ModalFormTransitionTest.class.getResource("/assets/viabedrock/builtin_ui.zip") != null);
+         final var user = mock(UserConnection.class);
+         final var inventory = new InventoryTracker(user);
+@@ -77,15 +108,7 @@ class ModalFormTransitionTest {
+         packs.setLoadedOnJavaClient();
+         doReturn(5).when(packs).getUiContextGeneration();
+         when(user.get(ResourcePackStorage.class)).thenReturn(packs);
+-        final var open = new PacketWrapperImpl(100, Unpooled.EMPTY_BUFFER, user);
+-        open.write(BedrockTypes.UNSIGNED_VAR_INT, 12);
+-        open.write(BedrockTypes.STRING, """
+-                {"type":"form","title":"Colors","content":"Choose a color","buttons":[{"text":"Red"}]}
+-                """);
+-        open.resetReader();
+-        FormPackets.handleModalFormRequest(open);
+-        assertEquals(NativeFormMessage.CHANNEL, open.get(Types.STRING, 0));
+-        assertEquals(12, open.get(NativeFormMessage.TYPE, 0).formId());
++        return user;
+     }
+ 
+     @ParameterizedTest
