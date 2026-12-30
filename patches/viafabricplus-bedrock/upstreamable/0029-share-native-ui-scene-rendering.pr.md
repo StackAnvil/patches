@@ -319,3 +319,5 @@ Further installed native 1.26.60.5 controls distinguish both Enter transitions t
 The actual baseline JAR fails both new interaction regressions. The final packaged JAR passes them and the prior selection/Tab regression (REA `ev_f661e67476bbcb345e92a3b04a3bf6b52a8702c062cb064b4ffae51076bd8826`). All ten shared-screen classes match the build outputs. The full build passes 2,605 core, 1,775 add-on, 46 converter and 4 proxy tests, including skipped cases, with no failures. The shared single-line host owns the correction. Multiline policy, unmeasured modifiers, native IME/narration, controller input and complete visual parity remain separate comparison boundaries.
 
 [Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0029-share-native-ui-scene-rendering.patch#L9-L1712)
+
+In a local BDS fixture, the default NPC portrait faced right on both Bedrock 1.26.70.3 and Java 26.4.1 in Survival, Adventure and Creative. Camera tests also cover an authored rotation and a front-facing picker thumbnail. The editor still needs a live comparison.
