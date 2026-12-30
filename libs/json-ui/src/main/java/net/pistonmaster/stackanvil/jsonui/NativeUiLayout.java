@@ -59,6 +59,7 @@ public final class NativeUiLayout {
     private final Map<UiScene.Node, GridWindow> windows = new IdentityHashMap<>();
     private Function<UiScene.Node, NativeUiCursorPlacement> placements;
     private final Map<UiScene.Node, CursorOffset> cursorOffsets = new IdentityHashMap<>();
+    private final Map<UiScene.Node, Motion> motions = new IdentityHashMap<>();
     private final Map<UiScene.Node, Placement> placed = new IdentityHashMap<>();
     private int work;
     // The last solved tree before cursor placement, kept for partial updates.
@@ -124,6 +125,7 @@ public final class NativeUiLayout {
             this.dimensions.clear();
             this.measured.clear();
             this.placed.clear();
+            this.motions.clear();
             this.visibleNodes.clear();
             this.windows.clear();
             this.cursorOffsets.clear();
@@ -230,16 +232,24 @@ public final class NativeUiLayout {
             if (placement == null) continue;
             final float offsetX = this.offset(node, 0, placement.parentWidth, placement.size);
             final float offsetY = this.offset(node, 1, placement.parentHeight, placement.size);
-            final float dx = position(placement.anchorX + offsetX) - position(placement.anchorX + placement.offsetX);
-            final float dy = position(placement.anchorY + offsetY) - position(placement.anchorY + placement.offsetY);
+            final float x = position(placement.anchorX + offsetX);
+            final float y = position(placement.anchorY + offsetY);
+            final float previousX = position(placement.anchorX + placement.offsetX);
+            final float previousY = position(placement.anchorY + placement.offsetY);
             this.placed.put(node, new Placement(placement.parentWidth, placement.parentHeight, placement.size,
                 placement.anchorX, placement.anchorY, offsetX, offsetY));
             final CursorOffset cursor = this.cursorOffsets.get(node);
             if (cursor != null) this.cursorOffsets.put(node, new CursorOffset(cursor.placement, offsetX, offsetY));
-            if (dx == 0 && dy == 0) continue;
+            if (x == previousX && y == previousY) continue;
             final Box box = find(root, node);
             if (box == null) return null;
-            root = replace(root, node, translated(box, dx, dy, box.clip));
+            // Shift from the original geometry. Adding frame deltas can move a settled label across a pixel boundary.
+            // A scroll, resize or control update replaces the immutable box and starts a new motion.
+            Motion motion = this.motions.get(node);
+            if (motion == null || motion.current != box) motion = new Motion(box, box, previousX, previousY);
+            final Box movedBox = translated(motion.origin, x - motion.x, y - motion.y, box.clip);
+            this.motions.put(node, new Motion(motion.origin, movedBox, motion.x, motion.y));
+            root = replace(root, node, movedBox);
         }
         this.unpositioned = root;
         return this.reposition(pointer);
@@ -300,6 +310,8 @@ public final class NativeUiLayout {
         for (final var child : ancestor.children()) if (child == node || find(child, node)) return true;
         return false;
     }
+
+    private record Motion(Box origin, Box current, float x, float y) {}
 
     private record Placement(float parentWidth, float parentHeight, Size size, float anchorX, float anchorY, float offsetX, float offsetY) {}
 
