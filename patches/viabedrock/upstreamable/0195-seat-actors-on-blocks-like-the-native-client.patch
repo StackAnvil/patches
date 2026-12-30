@@ -77,6 +77,110 @@ on a block still have the component. Forward the protocol 2259
 emote byte or -1 on removal to clients that negotiate the full
 state. Retain the riding flag for existing pose receivers.
 
+Keep the local camera separate from the actor snap. On Bedrock
+1.26.70.3 the first seat preserves free look. A replacement applies
+the previous view range before choosing the next center. Removal
+preserves the current heading. Clear the view on boarding an entity,
+respawn and dimension changes.
+
+REA 0x14985d980 wraps the heading and clamps the center to half the
+seat range, then stores the full range beside that center. Protocol
+2259 captures with stationary and moving cameras confirm the full
+range applies on replacement. With 90 and 270 degree seats and a
+45 degree range, successive input headings were 0, 22.5 and -22.5.
+A separate sequence with ranges from 0 to 360 also crossed -180.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index a0b865b21b3fc7cc7a69e8326fffd9eded9acdb4..2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -30,6 +30,7 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
+ import com.viaversion.viaversion.util.Pair;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.util.EnumUtil;
++import net.raphimc.viabedrock.api.util.MathUtil;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ActorSwingPacketFactory;
+@@ -46,6 +47,7 @@ import net.raphimc.viabedrock.protocol.data.enums.java.generated.GameMode;
+ import net.raphimc.viabedrock.protocol.data.enums.java.generated.InteractionHand;
+ import net.raphimc.viabedrock.protocol.model.EntityAttribute;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
+ import net.raphimc.viabedrock.api.model.PlayerCorrection;
+ import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
+ import net.pistonmaster.stackanvil.movement.FlightMovementContext;
+@@ -105,6 +107,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private boolean gliding;
+ 
+     // Riding
++    private BlockSeatView blockSeatView;
+     private boolean requestedDismount = false;
+     private boolean groundedAtBoarding;
+     private long predictedVehicleRuntimeId = -1;
+@@ -524,6 +527,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     public void setDimensionChangeInfo(final DimensionChangeInfo dimensionChangeInfo) {
+         this.dimensionChangeInfo = dimensionChangeInfo;
++        if (dimensionChangeInfo != null) {
++            this.blockSeatView = null;
++        }
+         this.refreshVehiclePrediction();
+     }
+ 
+@@ -647,8 +653,29 @@ public class ClientPlayerEntity extends PlayerEntity {
+         this.previousVehiclePosition = null;
+     }
+ 
++    /** Local free look survives entry. Replacing a seat applies the previous view limit before setting a new one. */
++    public boolean replaceBlockSeatView(final PassengerOfBlocks seat) {
++        if (seat == null) {
++            this.blockSeatView = null;
++            return false;
++        }
++
++        final float yaw = this.rotation.y();
++        final float nextYaw = this.blockSeatView == null ? yaw : this.blockSeatView.constrain(yaw);
++        final float center = new BlockSeatView(seat.rotation(), seat.rotationLimit() * 0.5F).constrain(nextYaw);
++        this.blockSeatView = new BlockSeatView(center, seat.rotationLimit());
++        if (nextYaw == yaw) {
++            return false;
++        }
++        this.setRotation(new Position3f(this.rotation.x(), nextYaw, nextYaw));
++        return true;
++    }
++
+     @Override
+     public void setMountEntityRuntimeId(final long runtimeId) {
++        if (runtimeId != -1) {
++            this.blockSeatView = null;
++        }
+         if (this.mountRuntimeId != runtimeId) {
+             this.groundedAtBoarding = this.isOnGround();
+             this.resetPredictedVehicle();
+@@ -690,6 +717,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     /** Holds PlayerAuthInput until Java confirms the respawn position, the first tick of its respawned player. */
+     public void awaitRespawn() {
++        this.blockSeatView = null;
+         this.respawnTeleportId = this.pendingTeleportId;
+     }
+ 
+@@ -884,4 +912,14 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     }
+ 
++    private record BlockSeatView(float center, float limit) {
++        float constrain(final float yaw) {
++            final float delta = MathUtil.wrapDegrees(yaw - this.center);
++            if (Math.abs(delta) <= this.limit) {
++                return yaw;
++            }
++            return MathUtil.wrapDegrees(this.center + Math.copySign(this.limit, delta));
++        }
++    }
++
+ }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 index f7c057d779a792257150b46b82e60f9f930c052d..30cbd966105efcd4d130e34f297f4389d19f6f4a 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
@@ -222,10 +326,10 @@ index 99d0a3e49f0994a98a2f30f57ecfc063ca05a886..9f575874baa8093dae4aa2332c52d35f
              final PacketWrapper setEquipment = PacketWrapper.create(ClientboundPackets26_4.SET_EQUIPMENT, wrapper.user());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd57b9c6f92a631b279e728f9d820cc35c6db0e1
+index 0000000000000000000000000000000000000000..425f78fe9f0de98d434e966a58eca706c63cecb9
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,168 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -298,20 +402,26 @@ index 0000000000000000000000000000000000000000..bd57b9c6f92a631b279e728f9d820cc3
 +
 +            final Entity entity = entityTracker.getEntityByUid(passengerUniqueId);
 +            sendPlayerPose(entity, seat);
-+            if (seat == null || entity == null) {
++            if (entity == null) {
++                wrapper.cancel();
++                return;
++            }
++            final boolean local = entity == entityTracker.getClientPlayer();
++            final boolean turn = local && entityTracker.getClientPlayer().replaceBlockSeatView(seat);
++            if (seat == null) {
 +                wrapper.cancel();
 +                return;
 +            }
 +            seat(entityTracker, entity, seat);
 +            InteractionPackets.sendPassengerUpdates(wrapper, entityTracker);
 +
-+            if (entity == entityTracker.getClientPlayer()) {
++            if (local) {
 +                final PlayerPredictionStorage predictions = wrapper.user().get(PlayerPredictionStorage.class);
 +                if (predictions != null) {
 +                    predictions.clearHistory();
 +                }
 +                wrapper.setPacketType(ClientboundPackets26_4.PLAYER_POSITION);
-+                entityTracker.getClientPlayer().writePlayerPositionPacketToClient(wrapper, Relative.NONE, true);
++                entityTracker.getClientPlayer().writePlayerPositionPacketToClient(wrapper, turn ? Relative.NONE : Relative.ROTATION, true);
 +                return;
 +            }
 +
@@ -371,7 +481,9 @@ index 0000000000000000000000000000000000000000..bd57b9c6f92a631b279e728f9d820cc3
 +    /** Applies the actor state that the native client sets when the actor starts riding the block. */
 +    public static void seat(final EntityTracker entityTracker, final Entity entity, final PassengerOfBlocks seat) {
 +        entityTracker.detachForBlockSeat(entity);
-+        entity.setRotation(rotation(entity.rotation(), seat));
++        if (entity != entityTracker.getClientPlayer()) {
++            entity.setRotation(rotation(entity.rotation(), seat));
++        }
 +        entity.setPosition(position(seat));
 +    }
 +
@@ -426,10 +538,10 @@ index 612af34c830d10cde1412077a9d5dbdf004f4a25..3d4b6f851b62887ab105537d59f76259
              return;
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2901e0e01e882eb2933423d8a895a4134fd90f99
+index 0000000000000000000000000000000000000000..c6f3e96ca1a2f4a1c2141fe162bc9f1ec5117b6d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,321 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -590,13 +702,12 @@ index 0000000000000000000000000000000000000000..2901e0e01e882eb2933423d8a895a413
 +    }
 +
 +    @Test
-+    void seatedLocalPlayerIsTeleportedWithAbsoluteRotationAndNoVelocity() throws Exception {
++    void localSeatKeepsFreeLookAndAppliesThePriorLimitOnlyOnReplacement() throws Exception {
 +        final var context = new Context();
 +        final var player = mock(ClientPlayerEntity.class, CALLS_REAL_METHODS);
 +        doReturn(context.user).when(player).user();
-+        doReturn(new Position3f(15F, 25F, 35F)).when(player).rotation();
++        player.setRotation(new Position3f(15F, 0F, 0F));
 +        doNothing().when(player).setPosition(any());
-+        doNothing().when(player).setRotation(any());
 +        doNothing().when(player).writePlayerPositionPacketToClient(any(), any(), anyBoolean());
 +        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(player);
 +        when(context.tracker.getClientPlayer()).thenReturn(player);
@@ -614,8 +725,17 @@ index 0000000000000000000000000000000000000000..2901e0e01e882eb2933423d8a895a413
 +        }
 +        assertFalse(predictions.acceptsCorrectionTick(27));
 +        verify(player).setPosition(new Position3f(10.5F, 64.25F, -2.5F));
-+        verify(player).setRotation(new Position3f(15F, 270F, 270F));
++        assertEquals(new Position3f(15F, 0F, 0F), player.rotation());
++        verify(player).writePlayerPositionPacketToClient(any(), same(Relative.ROTATION), eq(true));
++
++        final var opposite = new PassengerOfBlocks(SEAT.position(), SEAT.offset(), 90F, 45F, SEAT.emote());
++        context.translate(opposite).release();
++        assertEquals(new Position3f(15F, -22.5F, -22.5F), player.rotation());
 +        verify(player).writePlayerPositionPacketToClient(any(), same(Relative.NONE), eq(true));
++
++        assertNull(context.translate(null));
++        context.translate(SEAT).release();
++        assertEquals(new Position3f(15F, -22.5F, -22.5F), player.rotation());
 +    }
 +
 +    @Test
