@@ -24,20 +24,32 @@ PersonaNetworkHandlerDelegate::_applyPlayerSkin (0x1423b5520) through
 the processing queue 0x1423b1b10. The restricted join notice 0x145488830
 says the player is "displayed as a default character".
 
-The add-on now releases the installed appearance for such a skin, so the
-player draws with the ordinary default skin. How the native client draws
-a skin without image data was not traced past 0x1423b5520, so the exact
-default character is not established and is not reproduced. ViaBedrock
-no longer applies the StartGame restriction itself, because the native
-client does not.
+Keep the default texture selected by Java. The exact native default
+character is still unknown. ViaBedrock leaves the StartGame restriction
+to the server.
+
+In a protocol 2259 comparison with BDS 1.26.71.1 an image-less visitor
+still held a shield across the chest in Bedrock 1.26.70.3. Dropping
+the whole appearance also dropped the item bones and their controller.
+Keep a per-player model and animation state while borrowing the shared
+default texture. Repeated entries must preserve that state and must
+not count as extra received skins. The vanilla_1.20.0 shield animation
+in 1.26.70.3 binds the offhand to leftitem via the shield geometry.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-index 83ab2d12ac3c3a2b42e925ac4fcd867522cfeb08..3d32c5e14d3fe106ac2a9a98db303789f75ed514 100644
+index 83ab2d12ac3c3a2b42e925ac4fcd867522cfeb08..b5b60bfc8906ad8be8f4b5f3d2e6c452b8b49188 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-@@ -61,7 +61,7 @@ import net.minecraft.client.renderer.entity.EntityRendererProvider;
+@@ -55,13 +55,14 @@ import com.viaversion.viaversion.libs.gson.JsonParser;
+ 
+ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+ import net.minecraft.client.Minecraft;
++import net.minecraft.client.resources.DefaultPlayerSkin;
+ import net.minecraft.client.model.Model;
+ import net.minecraft.client.player.LocalPlayer;
+ import net.minecraft.client.renderer.entity.EntityRendererProvider;
  import net.minecraft.client.renderer.entity.player.AvatarRenderer;
  import net.minecraft.client.renderer.entity.state.AvatarRenderState;
  import net.minecraft.client.renderer.state.level.FirstPersonHandsAndItemsRenderState;
@@ -46,7 +58,7 @@ index 83ab2d12ac3c3a2b42e925ac4fcd867522cfeb08..3d32c5e14d3fe106ac2a9a98db303789
  import net.minecraft.core.ClientAsset;
  import net.minecraft.core.registries.BuiltInRegistries;
  import net.minecraft.core.component.DataComponents;
-@@ -147,7 +147,14 @@ public final class BedrockPlayerSkins {
+@@ -147,7 +148,14 @@ public final class BedrockPlayerSkins {
  
      /** Installs a received or locally selected skin only in the connection that supplied it. */
      public static void accept(final Connection connection, final UUID playerUuid, final SkinData skin) {
@@ -54,7 +66,7 @@ index 83ab2d12ac3c3a2b42e925ac4fcd867522cfeb08..3d32c5e14d3fe106ac2a9a98db303789
 +        if (skin != null && skin.skinData() == null) {
 +            // Native draws a skin without image data, such as one the level restricts, as the default skin.
 +            Minecraft.getInstance().execute(() -> {
-+                if (isCurrent(connection)) forget(playerUuid);
++                if (isCurrent(connection)) installDefault(playerUuid);
 +            });
 +            return;
 +        }
@@ -62,7 +74,28 @@ index 83ab2d12ac3c3a2b42e925ac4fcd867522cfeb08..3d32c5e14d3fe106ac2a9a98db303789
              return;
          }
          Minecraft.getInstance().execute(() -> {
-@@ -194,16 +201,20 @@ public final class BedrockPlayerSkins {
+@@ -155,6 +163,20 @@ public final class BedrockPlayerSkins {
+         });
+     }
+ 
++    static void installDefault(final UUID playerUuid) {
++        final Appearance previous = APPEARANCES.get(playerUuid);
++        if (previous != null && previous.source == null) return;
++        forget(playerUuid);
++        final PlayerSkin fallback = DefaultPlayerSkin.get(playerUuid);
++        final boolean slim = fallback.model() == PlayerModelType.SLIM;
++        // Default textures are shared, but animation and equipment state belong to one player.
++        final Identifier id = textureId(playerUuid, "default");
++        final PlayerSkin skin = PlayerSkin.insecure(new ClientAsset.ResourceTexture(id, fallback.body().texturePath()),
++                null, null, fallback.model());
++        remember(playerUuid, new Appearance(skin, skin, id, standardGeometry(slim), slim, id, null,
++                List.of(), BedrockClassicOptions.EMPTY));
++    }
++
+     private static boolean isCurrent(final Connection connection) {
+         final var listener = Minecraft.getInstance().getConnection();
+         return connection.isConnected() && listener != null && listener.getConnection() == connection;
+@@ -194,16 +216,20 @@ public final class BedrockPlayerSkins {
          }
      }
  
@@ -88,7 +121,58 @@ index 83ab2d12ac3c3a2b42e925ac4fcd867522cfeb08..3d32c5e14d3fe106ac2a9a98db303789
          final Geometry geometry = PlayerSkinGeometry.decodeSkin(skin);
          if (skin.persona() && geometry == null) {
              // A persona can contain a separate animated face or unsupported mesh
-@@ -1605,7 +1616,7 @@ public final class BedrockPlayerSkins {
+@@ -252,16 +278,19 @@ public final class BedrockPlayerSkins {
+                         capeId,
+                         List.copyOf(surfaces),
+                         options(skin));
++        appearance.source = skin;
++        remember(playerUuid, appearance);
++        return playerSkin;
++    }
++
++    private static void remember(final UUID playerUuid, final Appearance appearance) {
+         final var animations = BedrockClassicAssets.animations(appearance.options);
+         appearance.animations = new BedrockPlayerAnimations(animations);
+         animations.whenComplete((_, error) -> {
+             if (error != null) LOGGER.warn("Could not load native player animations", error);
+         });
+-        appearance.source = skin;
+         APPEARANCES.put(playerUuid, appearance);
+-
+-        PLAYER_BY_TEXTURE.put(bodyId, playerUuid);
+-        return playerSkin;
++        PLAYER_BY_TEXTURE.put(appearance.bodyId, playerUuid);
+     }
+ 
+     public static PlayerSkin skin(final UUID playerUuid, final PlayerSkin fallback) {
+@@ -586,7 +615,7 @@ public final class BedrockPlayerSkins {
+         final List<Identifier> textures = new ArrayList<>();
+         for (int index = 0; index < material.textureCount(); index++) {
+             final String path = surface.textures().get(index);
+-            final Identifier texture = index == 0 && surface.nativeBody() ? appearance.bodyId
++            final Identifier texture = index == 0 && surface.nativeBody() ? appearance.skin.body().texturePath()
+                     : costumeTexture(appearance, path, BedrockPlayerControllers.Uv.IDENTITY);
+             if (texture == null) {
+                 unresolvedCostume(appearance, "texture", path);
+@@ -980,7 +1009,7 @@ public final class BedrockPlayerSkins {
+         final var visibility = selection == null ? appearance.firstPersonActor.visibility() : selection.visibility();
+         if (geometry != null && appearance.firstPersonModels == null) {
+             final List<FirstPersonSurface> surfaces = new ArrayList<>();
+-            surfaces.add(new FirstPersonSurface(BedrockGeometry.animatedModel(geometry.model(), geometry.meshes()), List.of(appearance.bodyId)));
++            surfaces.add(new FirstPersonSurface(BedrockGeometry.animatedModel(geometry.model(), geometry.meshes()), List.of(appearance.skin.body().texturePath())));
+             for (final var surface : appearance.surfaces)
+                 surfaces.add(new FirstPersonSurface(BedrockGeometry.animatedModel(surface.geometry().model(), surface.geometry().meshes()), List.of(surface.texture())));
+             appearance.firstPersonModels = List.copyOf(surfaces);
+@@ -994,7 +1023,7 @@ public final class BedrockPlayerSkins {
+         final List<BedrockPlayerAttachables.Surface> attachables = nativeDrawing
+                 ? BedrockPlayerAttachables.firstPerson(player, state, partialTick, items.mainHandItem, items.offHandItem, frame,
+                         appearance.firstPersonActor.variables()) : List.of();
+-        return new FirstPersonFrame(appearance.bodyId, visibility, camera,
++        return new FirstPersonFrame(appearance.skin.body().texturePath(), visibility, camera,
+                 nativeDrawing ? draws : List.of(),
+                 attachables,
+                 nativeDrawing ? BedrockFirstPersonActor.root(BedrockFirstPersonActor.PLAYER_RENDER_HEIGHT, player.getScale() / 16F,
+@@ -1605,7 +1634,7 @@ public final class BedrockPlayerSkins {
          // One bulk read avoids a temporary pixel array for every getRGB(x, y) call.
          final int[] pixels = BedrockSkinImages.abgrPixels(image);
          for (int index = 0; index < pixels.length; index++) nativeImage.setPixelABGR(index % width, index / width, pixels[index]);
@@ -97,3 +181,60 @@ index 83ab2d12ac3c3a2b42e925ac4fcd867522cfeb08..3d32c5e14d3fe106ac2a9a98db303789
      }
  
      private record AnimatedSurface(Surface geometry, Identifier texture, BedrockSkinAnimation animation) {
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkinsPruningTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkinsPruningTest.java
+index f47eeddddc69971d9a1db6f41e11369d90be257b..6a421c598deae4a5056631571b4e04f288fa07f1 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkinsPruningTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkinsPruningTest.java
+@@ -37,6 +37,7 @@ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.multiplayer.ClientPacketListener;
+ import net.minecraft.client.multiplayer.PlayerInfo;
+ import net.minecraft.client.renderer.texture.TextureManager;
++import net.minecraft.client.resources.DefaultPlayerSkin;
+ import net.minecraft.resources.Identifier;
+ import net.minecraft.server.Bootstrap;
+ import org.junit.jupiter.api.AfterEach;
+@@ -44,9 +45,14 @@ import org.junit.jupiter.api.BeforeAll;
+ import org.junit.jupiter.api.Test;
+ import sun.misc.Unsafe;
+ 
++import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertSame;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.when;
+ 
+ class BedrockPlayerSkinsPruningTest {
+@@ -66,6 +72,29 @@ class BedrockPlayerSkinsPruningTest {
+         previews().clear();
+     }
+ 
++    @Test
++    void repeatedDefaultSkinsKeepSeparatePlayersAndLeaveTheSharedTextureLoaded() throws Exception {
++        final Minecraft client = mock(Minecraft.class);
++        final TextureManager textures = mock(TextureManager.class);
++        when(client.getTextureManager()).thenReturn(textures);
++        final var first = new UUID(0, 0);
++        final var second = new UUID(1, 1);
++        final var shared = DefaultPlayerSkin.get(first).body().texturePath();
++        try (final var singleton = MinecraftFixture.use(client)) {
++            BedrockPlayerSkins.installDefault(first);
++            BedrockPlayerSkins.installDefault(second);
++            final var skin = BedrockPlayerSkins.skin(first, null);
++            final var other = BedrockPlayerSkins.skin(second, null);
++            assertEquals(shared, skin.body().texturePath());
++            assertEquals(shared, other.body().texturePath());
++            assertNotEquals(skin.body().id(), other.body().id());
++            BedrockPlayerSkins.installDefault(first);
++            assertSame(skin, BedrockPlayerSkins.skin(first, null));
++            BedrockPlayerSkins.clear();
++            verify(textures, never()).release(shared);
++        }
++    }
++
+     @Test
+     void releasesADepartedPlayerOnlyAfterItsAbsenceLastsThirtySecondsAndKeepsListedPlayersAndPreviews() throws Exception {
+         final Minecraft client = mock(Minecraft.class);
