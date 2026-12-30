@@ -33,6 +33,14 @@ upstreamable stack also needs the setter before that patch applies.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
+Bedrock 1.26.70.3 SetActorData installs callback 0x143f06740.
+A matching hovered actor sets byte +0xb41. Player tick checks the
+byte at 0x143378c82 and uses the latest ray hit for action 4.
+Coalesce metadata refreshes until tick end and check the actor
+instance so a removed or replaced target cannot receive the update.
+A stationary armor stand renamed eight times produced eight updates
+in the native client. Translation and rotation alone produced none.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/HoveredActor.java b/src/main/java/net/raphimc/viabedrock/api/model/HoveredActor.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..16da3d99abc20fa5905375c1ac73261fd98e0d5f
@@ -123,7 +131,7 @@ index 855b5c7e2350dec68b4dc5f11c3d9c2ade651781..5febfa2b03ff08fe1ec7b6ddadffa760
          }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index c3901538b914d5e950315345747fca8a4a312543..b57fd16162e799dac54058b184e637fafab8f118 100644
+index c3901538b914d5e950315345747fca8a4a312543..4259fe2b6112348c7eefe078bfe11d342959579e 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -48,6 +48,7 @@ import net.raphimc.viabedrock.protocol.data.enums.java.generated.InteractionHand
@@ -134,16 +142,17 @@ index c3901538b914d5e950315345747fca8a4a312543..b57fd16162e799dac54058b184e637fa
  import net.raphimc.viabedrock.api.model.PlayerCorrection;
  import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
  import net.pistonmaster.stackanvil.movement.FlightMovementContext;
-@@ -122,6 +123,8 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -122,6 +123,9 @@ public class ClientPlayerEntity extends PlayerEntity {
      private boolean cancelNextSwingPacket;
      private boolean flightLegacyFriction;
      private BlockBreakingInfo blockBreakingInfo;
 +    private long hoveredActorRuntimeId;
 +    private Position3f hoveredActorPosition;
++    private Entity pendingHoverRefresh;
  
      public ClientPlayerEntity(final UserConnection user, final long runtimeId, final UUID javaUuid, final PlayerAbilities abilities) {
          super(user, runtimeId, 1, javaUuid, abilities);
-@@ -675,6 +678,51 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -675,6 +679,66 @@ public class ClientPlayerEntity extends PlayerEntity {
          this.shieldBlockingHand = hand;
      }
  
@@ -154,9 +163,24 @@ index c3901538b914d5e950315345747fca8a4a312543..b57fd16162e799dac54058b184e637fa
 +     */
 +    public boolean hoverActor(final long runtimeId, final Position3f position) {
 +        final boolean changed = this.hoveredActorRuntimeId != runtimeId;
++        if (changed) {
++            this.pendingHoverRefresh = null;
++        }
 +        this.hoveredActorRuntimeId = runtimeId;
 +        this.hoveredActorPosition = runtimeId == 0 ? null : position;
 +        return changed;
++    }
++
++    public void requestHoverRefresh(final Entity actor) {
++        if (this.hoveredActorRuntimeId != 0 && this.hoveredActorRuntimeId == actor.runtimeId()) {
++            this.pendingHoverRefresh = actor;
++        }
++    }
++
++    public Entity takeHoverRefresh() {
++        final Entity actor = this.pendingHoverRefresh;
++        this.pendingHoverRefresh = null;
++        return actor;
 +    }
 +
 +    public long hoveredActorRuntimeId() {
@@ -196,7 +220,7 @@ index c3901538b914d5e950315345747fca8a4a312543..b57fd16162e799dac54058b184e637fa
          return this.bedrockSneaking;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 64fddba8a25e60df2312065021575c8edef4111f..be15ca88cc4efd749def506bf1ed809780a5e87a 100644
+index 64fddba8a25e60df2312065021575c8edef4111f..7ee11a670d2b36f69817ef67353e405d8495a8bb 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -32,6 +32,7 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
@@ -207,7 +231,7 @@ index 64fddba8a25e60df2312065021575c8edef4111f..be15ca88cc4efd749def506bf1ed8097
  import net.raphimc.viabedrock.api.model.BedrockBlockState;
  import net.raphimc.viabedrock.api.model.BlockState;
  import net.raphimc.viabedrock.api.model.BorderBlockAnimation;
-@@ -240,6 +241,31 @@ public final class ClientPlayerPackets {
+@@ -240,6 +241,35 @@ public final class ClientPlayerPackets {
          entityTracker.getClientPlayer().cancelNextSwingPacket();
      }
  
@@ -220,15 +244,19 @@ index 64fddba8a25e60df2312065021575c8edef4111f..be15ca88cc4efd749def506bf1ed8097
 +        final Position3f position = runtimeId == 0L ? null : entityTracker.interactionClickPosition(hovered.javaEntityId(),
 +                new Vector3d(hovered.x(), hovered.y(), hovered.z()));
 +        if (clientPlayer.hoverActor(runtimeId, position)) {
-+            final PacketWrapper interact = PacketWrapper.create(ServerboundBedrockPackets.INTERACT, user);
-+            writeInteractUpdate(interact, clientPlayer);
-+            interact.sendToServer(BedrockProtocol.class);
++            sendInteractUpdate(user, clientPlayer);
 +        }
++    }
++
++    private static void sendInteractUpdate(final UserConnection user, final ClientPlayerEntity clientPlayer) {
++        final PacketWrapper interact = PacketWrapper.create(ServerboundBedrockPackets.INTERACT, user);
++        writeInteractUpdate(interact, clientPlayer);
++        interact.sendToServer(BedrockProtocol.class);
 +    }
 +
 +    /**
 +     * Reports the hovered actor. The server answers with the player's interact text for that actor and the held item, so
-+     * a native client sends this when the hovered actor changes and when the held item changes.
++     * a native client sends this when the target, its metadata or the held item changes.
 +     */
 +    public static void writeInteractUpdate(final PacketWrapper wrapper, final ClientPlayerEntity clientPlayer) {
 +        wrapper.write(Types.UNSIGNED_BYTE, (short) InteractPacketPayload_Action.InteractUpdate.getValue()); // action
@@ -239,7 +267,7 @@ index 64fddba8a25e60df2312065021575c8edef4111f..be15ca88cc4efd749def506bf1ed8097
      public static void register(final BedrockProtocol protocol) {
          protocol.registerClientbound(ClientboundBedrockPackets.RESPAWN, ClientboundPackets26_4.RESPAWN, wrapper -> {
              final Position3f position = wrapper.read(BedrockTypes.POSITION_3F); // position
-@@ -710,8 +736,6 @@ public final class ClientPlayerPackets {
+@@ -710,8 +740,6 @@ public final class ClientPlayerPackets {
                  return;
              }
  
@@ -248,6 +276,31 @@ index 64fddba8a25e60df2312065021575c8edef4111f..be15ca88cc4efd749def506bf1ed8097
              wrapper.write(BedrockTypes.VAR_INT, 0); // legacy request id
              wrapper.write(Types.BOOLEAN, false); // has legacy data
              wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, ComplexInventoryTransaction_Type.ItemUseOnEntityTransaction.getValue()); // transaction type
+@@ -781,6 +809,10 @@ public final class ClientPlayerPackets {
+         protocol.registerServerbound(ServerboundPackets26_3.CLIENT_TICK_END, ServerboundBedrockPackets.PLAYER_AUTH_INPUT, wrapper -> {
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+             final ClientPlayerEntity clientPlayer = entityTracker.getClientPlayer();
++            final Entity refresh = clientPlayer.takeHoverRefresh();
++            if (refresh != null && entityTracker.getEntityByRid(refresh.runtimeId()) == refresh) {
++                sendInteractUpdate(wrapper.user(), clientPlayer);
++            }
+             final PlayerPredictionStorage predictionStorage = wrapper.user().get(PlayerPredictionStorage.class);
+             final Position3f prevPosition = clientPlayer.prevPosition();
+             final boolean prevOnGround = clientPlayer.prevOnGround();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 0106857fdbb23ea7e1f641aa9f88127fa1432083..51832e2cd4d754896d255a00eb2f5bd1dd7cbf04 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -888,6 +888,9 @@ public final class EntityPackets {
+                 WorldEffectPackets.showSleepingPlayers(wrapper.user());
+             }
+             entity.translateEntityProperties(entityProperties, javaEntityData);
++            if (!local && entityTracker.getClientPlayer() != null) {
++                entityTracker.getClientPlayer().requestHoverRefresh(entity);
++            }
+             wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
+             wrapper.write(VersionedTypes.V26_4.entityDataList, javaEntityData); // entity data
+         });
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
 index 079b887214be9caeb9ce73f1fa2a37709f099182..81a6aa0f064615da4a00a0699d3254490c520630 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
@@ -299,7 +352,7 @@ index 06cd2a9c578a6779e3a5fef6405926c6ec6f70cd..300d19eca82f6bc3c068096e81ba1553
          final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, this.user());
          packet.write(Types.STRING, PlayerInputPermissions.CHANNEL);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
-index 1fde70a6c78d95f0ea734ba584495dbb2521c526..7c7252824b8d34b064ebce4c5aa5a319c6298ed0 100644
+index 1fde70a6c78d95f0ea734ba584495dbb2521c526..1d7a119e3ecdfa2536afd5ceeccc54ecb1099ce4 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
 @@ -20,6 +20,11 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -330,10 +383,35 @@ index 1fde70a6c78d95f0ea734ba584495dbb2521c526..7c7252824b8d34b064ebce4c5aa5a319
  import static org.junit.jupiter.api.Assertions.assertTrue;
  
  class ClientPlayerPacketsTest {
-@@ -181,6 +188,30 @@ class ClientPlayerPacketsTest {
+@@ -181,6 +188,55 @@ class ClientPlayerPacketsTest {
          assertEquals(Position3f.ZERO, player.vehiclePositionDelta(boat));
      }
  
++    @Test
++    void hoverRefreshesCoalesceUntilTheNextTickAndDoNotFollowTheCrosshair() {
++        final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
++                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> null);
++        final ClientPlayerEntity player = new ClientPlayerEntity(user, 1, UUID.randomUUID(),
++                new PlayerAbilities(1, (byte) 0, (byte) 0));
++        final Entity stand = new Entity(user, 10, 11, "minecraft:armor_stand", 12, UUID.randomUUID(), EntityTypes26_4.ARMOR_STAND);
++        final Position3f hit = new Position3f(2F, 5F, 6F);
++        player.hoverActor(11L, hit);
++        player.requestHoverRefresh(stand);
++        player.requestHoverRefresh(stand);
++        final Position3f moved = new Position3f(2F, 5.2F, 6F);
++        assertFalse(player.hoverActor(11L, moved));
++        assertEquals(stand, player.takeHoverRefresh());
++        final PacketWrapper update = new PacketWrapperImpl(ServerboundBedrockPackets.INTERACT, Unpooled.buffer(), user);
++        ClientPlayerPackets.writeInteractUpdate(update, player);
++        assertEquals(moved, update.get(BedrockTypes.OPTIONAL_POSITION_3F, 0));
++        assertNull(player.takeHoverRefresh());
++
++        player.requestHoverRefresh(stand);
++        player.hoverActor(25L, hit);
++        player.requestHoverRefresh(stand);
++        assertNull(player.takeHoverRefresh());
++    }
++
 +    @Test
 +    void interactUpdatesNameTheHoveredActorAndItsHitPointLikeTheNativeClient() {
 +        // Native 1.26.60.5 capture: InteractUpdate for cow 174 at its hit point, sent once per hovered actor.
