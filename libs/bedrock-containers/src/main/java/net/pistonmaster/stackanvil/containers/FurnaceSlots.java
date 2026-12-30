@@ -17,6 +17,8 @@
  */
 package net.pistonmaster.stackanvil.containers;
 
+import net.pistonmaster.stackanvil.cooking.FurnacePlacement;
+
 import java.util.function.BooleanSupplier;
 
 public final class FurnaceSlots {
@@ -26,8 +28,7 @@ public final class FurnaceSlots {
 
     /** Check the fuel slot after the host has applied stack and container limits. */
     public static boolean fuel(String identifier, int amount, BooleanSupplier isFuel) {
-        if ("minecraft:bucket".equals(identifier)) return amount == 1;
-        return identifier != null && isFuel.getAsBoolean();
+        return FurnacePlacement.fuel(identifier, amount, isFuel);
     }
 
     public static short translateContainerData(final int containerData) {

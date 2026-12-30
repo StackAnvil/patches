@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-environment:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-environment:0.4.0")
 }
 ```
 

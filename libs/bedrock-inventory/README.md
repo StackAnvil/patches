@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-inventory:0.4.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-inventory:0.5.0")
 }
 ```
 
