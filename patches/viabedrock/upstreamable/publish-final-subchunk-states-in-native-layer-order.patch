@@ -19,32 +19,61 @@ displaced the extra water before the final fence. Air and stairs kept
 it. Preserve water arriving over snapshot air during pending subchunk
 replay and apply displacement in the same order as live updates.
 
-When a primary water update precedes a waterloggable replacement
-at the same position, retain that water in extra storage. In the
-1.26.70.3 fence trial the server first cleared the extra layer,
-then sent primary water and a fence in one 2259 batch. The fence
-remained visibly wet. Intervening solid replacements stayed dry.
-Limit this carry to consecutive primary updates at that position
-within one batch and to mapped states that accept water.
+When a mapped block accepts water, transfer the previous primary
+water to extra storage. Resolve the previous state at the time of
+the write, including when a pending section receives its snapshot.
 
+On Bedrock 1.26.70.3 the fence stayed wet both in one protocol 2259
+batch and when separate UpdateBlock packets arrived 1.65 seconds
+apart. All four flag values from 0 to 3 retained water. A glass
+replacement between water and the fence left the fence dry. An
+explicit extra-layer clear after placement drained every fence.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java b/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java
+index e7f09b4bdec633e9718f61931aab17b75f501733..2ee436724ba5332892fed5246f62af7bb4f4dfca 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java
+@@ -84,6 +84,15 @@ public interface BedrockChunkSection extends ChunkSection, Cloneable {
+ 
+     void addPendingBlockUpdate(final int x, final int y, final int z, final int layer, final int blockState);
+ 
+-    void applyPendingBlockUpdates(final int airId);
++    default void applyPendingBlockUpdates(final int airId) {
++        this.applyPendingBlockUpdates(airId, (previous, replacement) -> false);
++    }
++
++    void applyPendingBlockUpdates(int airId, WaterTransfer waterTransfer);
++
++    @FunctionalInterface
++    interface WaterTransfer {
++        boolean retain(int previous, int replacement);
++    }
+ 
+ }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSectionImpl.java b/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSectionImpl.java
-index 83a3b29a26ea81cebd9e0be4d0bd86dd2f8196c4..99ba90e998887a468c99adb439065a0f92f23713 100644
+index 83a3b29a26ea81cebd9e0be4d0bd86dd2f8196c4..fa47f69268015f7228800e40ee2b9a1fcfa617c6 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSectionImpl.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSectionImpl.java
-@@ -95,6 +95,10 @@ public class BedrockChunkSectionImpl implements BedrockChunkSection {
+@@ -91,33 +91,39 @@ public class BedrockChunkSectionImpl implements BedrockChunkSection {
+     }
+ 
+     @Override
+-    public void applyPendingBlockUpdates(final int airId) {
++    public void applyPendingBlockUpdates(final int airId, final WaterTransfer waterTransfer) {
          if (this.hasPendingBlockUpdates()) {
              for (int[] blockUpdate : this.pendingBlockUpdates) {
                  final int layer = blockUpdate[0];
+-                while (this.blockPalettes.size() <= layer) {
+-                    final BedrockDataPalette palette = new BedrockDataPalette();
+-                    palette.addId(airId);
+-                    this.addPalette(PaletteType.BLOCKS, palette);
 +                final int blockState = blockUpdate[4];
 +                if (layer == 1 && this.blockPalettes.size() == 1 && blockState == airId) {
 +                    continue;
-+                }
-                 while (this.blockPalettes.size() <= layer) {
-                     final BedrockDataPalette palette = new BedrockDataPalette();
-                     palette.addId(airId);
-@@ -103,15 +107,8 @@ public class BedrockChunkSectionImpl implements BedrockChunkSection {
- 
-                 final DataPalette palette = this.blockPalettes.get(layer);
+                 }
+-
+-                final DataPalette palette = this.blockPalettes.get(layer);
++                final DataPalette palette = this.ensureBlockPalette(layer, airId);
                  final int sectionIndex = palette.index(blockUpdate[1], blockUpdate[2], blockUpdate[3]);
 -                final int blockState = blockUpdate[4];
 -
@@ -52,13 +81,32 @@ index 83a3b29a26ea81cebd9e0be4d0bd86dd2f8196c4..99ba90e998887a468c99adb439065a0f
 -                    final int prevBlockState = this.blockPalettes.get(layer - 1).idAt(sectionIndex);
 -                    if (prevBlockState == airId) {
 -                        continue;
--                    }
--                }
++                if (layer == 0) {
++                    final int previous = palette.idAt(sectionIndex);
++                    if (waterTransfer.retain(previous, blockState)) {
++                        this.ensureBlockPalette(1, airId).setIdAt(sectionIndex, previous);
+                     }
+                 }
  
 +                // Extra storage can arrive before the primary block replacing snapshot air.
                  palette.setIdAt(sectionIndex, blockState);
              }
              this.pendingBlockUpdates = null;
+         }
+     }
+ 
++    private DataPalette ensureBlockPalette(final int layer, final int airId) {
++        while (this.blockPalettes.size() <= layer) {
++            final BedrockDataPalette palette = new BedrockDataPalette();
++            palette.addId(airId);
++            this.addPalette(PaletteType.BLOCKS, palette);
++        }
++        return this.blockPalettes.get(layer);
++    }
++
+     @Override
+     public void addPalette(final PaletteType type, final DataPalette palette) {
+         if (type == PaletteType.BLOCKS) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java b/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
 index 5b71fd9d97f57332b9747914d071ca60adcb5b22..2c174cfd4dbb1530675155707673e3594bea76c9 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
@@ -91,7 +139,7 @@ index 5b71fd9d97f57332b9747914d071ca60adcb5b22..2c174cfd4dbb1530675155707673e359
          return this.javaPreWaterloggedBlockStates;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index 6776cd39064f41584c40d56a76cb9eda3252950f..0faaea4f8ab5851738920d8f6893ffcb5254ab52 100644
+index 6776cd39064f41584c40d56a76cb9eda3252950f..733b6fc44cca444cb450e28211dfe156f40db4cc 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 @@ -81,6 +81,7 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
@@ -102,7 +150,16 @@ index 6776cd39064f41584c40d56a76cb9eda3252950f..0faaea4f8ab5851738920d8f6893ffcb
  import java.util.List;
  import java.util.OptionalLong;
  import java.util.Map;
-@@ -478,11 +479,26 @@ public final class WorldPackets {
+@@ -288,7 +289,7 @@ public final class WorldPackets {
+                     try {
+                         for (int i = 0; i < sectionCount; i++) {
+                             sections[i].mergeWith(chunkTracker.handleBlockPalette(BedrockTypes.CHUNK_SECTION.read(dataBuf))); // chunk section
+-                            sections[i].applyPendingBlockUpdates(chunkTracker.bedrockAirId());
++                            ChunkTracker.applyPendingBlockUpdates(sections[i], chunkTracker.bedrockAirId(), wrapper.user().get(BlockStateRewriter.class));
+                         }
+                         if (gameSession.getBedrockVanillaVersion().isLowerThan("1.18.0")) {
+                             final byte[] biomeData = new byte[256];
+@@ -478,10 +479,9 @@ public final class WorldPackets {
              blockUpdatesArray[0] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // standard blocks
              blockUpdatesArray[1] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // extra blocks
  
@@ -111,29 +168,12 @@ index 6776cd39064f41584c40d56a76cb9eda3252950f..0faaea4f8ab5851738920d8f6893ffcb
 -            final List<BlockPosition> changedPositions = new ArrayList<>();
 -            for (int layer = 0; layer < blockUpdatesArray.length; layer++) {
 +            // Bedrock applies extras before standard blocks. Java needs one final state per position.
-+            final BlockStateRewriter rewriter = wrapper.user().get(BlockStateRewriter.class);
-+            final Map<BlockPosition, Integer> primaryWater = new HashMap<>();
 +            final Map<BlockPosition, IntObjectPair<BlockEntity>> updates = new LinkedHashMap<>();
 +            for (int layer = blockUpdatesArray.length - 1; layer >= 0; layer--) {
                  for (BlockChangeEntry entry : blockUpdatesArray[layer]) {
-+                    if (layer == 0) {
-+                        // A fence placed into primary water retains it even after an explicit extra-layer clear.
-+                        if (CustomBlockTags.WATER.equals(rewriter.tag(entry.blockState()))) {
-+                            primaryWater.put(entry.position(), entry.blockState());
-+                        } else {
-+                            final Integer water = primaryWater.remove(entry.position());
-+                            if (water != null) {
-+                                final int javaId = rewriter.javaId(entry.blockState());
-+                                if (javaId != -1 && rewriter.waterlog(javaId) != -1) {
-+                                    chunkTracker.handleBlockChange(entry.position(), 1, water);
-+                                }
-+                            }
-+                        }
-+                    }
                      final boolean removedJukebox = layer == 0 && isJukebox(chunkTracker.getJavaBlockState(entry.position()));
                      final IntObjectPair<BlockEntity> remappedBlock = chunkTracker.handleBlockChange(entry.position(), layer, entry.blockState());
-                     if (remappedBlock == null) {
-@@ -491,29 +507,21 @@ public final class WorldPackets {
+@@ -491,29 +491,21 @@ public final class WorldPackets {
                      if (removedJukebox && !isJukebox(remappedBlock.keyInt())) {
                          WorldEffectPackets.stopJukeboxSong(wrapper.user(), entry.position());
                      }
@@ -174,7 +214,7 @@ index 6776cd39064f41584c40d56a76cb9eda3252950f..0faaea4f8ab5851738920d8f6893ffcb
  
              for (Map.Entry<BlockPosition, List<BlockChangeRecord>> entry : blockChanges.entrySet()) {
                  final BlockPosition chunkPosition = entry.getKey();
-@@ -525,12 +533,15 @@ public final class WorldPackets {
+@@ -525,12 +517,15 @@ public final class WorldPackets {
                  multiBlockChange.write(Types.VAR_LONG_BLOCK_CHANGE_ARRAY, changes.toArray(new BlockChangeRecord[0])); // block change records
                  multiBlockChange.send(BedrockProtocol.class);
              }
@@ -212,10 +252,48 @@ index d8339bc466bd3d0d96b49324691e8ff015266de9..062150a38800df3a8d230a1cfd50e493
          if (BedrockProtocol.MAPPINGS.getJavaPreWaterloggedBlockStates().contains(javaBlockStateId)) {
              return javaBlockStateId;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index b15d3ea8d87ca5fb74a37794b0c0285b4c50cb78..b34f5b31d841f8ea66a3e113968a0d913c79b364 100644
+index b15d3ea8d87ca5fb74a37794b0c0285b4c50cb78..db1aa3521b1304b152219edfcad2ec02e50ae7be 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-@@ -602,6 +602,16 @@ public class ChunkTracker extends StoredObject {
+@@ -563,7 +563,8 @@ public class ChunkTracker extends StoredObject {
+         if (!section.hasPendingBlockUpdates()) {
+             return false;
+         }
+-        if (!mergeSectionIfPending(section, this.handleBlockPalette(other), this.bedrockAirId())) {
++        if (!mergeSectionIfPending(section, this.handleBlockPalette(other), this.bedrockAirId(),
++                this.user().get(BlockStateRewriter.class))) {
+             return false;
+         }
+         this.invalidateJavaBlockStates(chunkX, subChunkY, chunkZ);
+@@ -572,13 +573,25 @@ public class ChunkTracker extends StoredObject {
+         return true;
+     }
+ 
++    public static void applyPendingBlockUpdates(final BedrockChunkSection section, final int airId, final BlockStateRewriter rewriter) {
++        section.applyPendingBlockUpdates(airId, (previous, replacement) -> retainsWater(rewriter, previous, replacement));
++    }
++
++    private static boolean retainsWater(final BlockStateRewriter rewriter, final int previous, final int replacement) {
++        if (!CustomBlockTags.WATER.equals(rewriter.tag(previous)) || CustomBlockTags.WATER.equals(rewriter.tag(replacement))) {
++            return false;
++        }
++        final int javaId = rewriter.javaId(replacement);
++        return javaId != -1 && rewriter.waterlog(javaId) != -1;
++    }
++
+     static boolean mergeSectionIfPending(final BedrockChunkSection section,
+-                                         final BedrockChunkSection other, final int airId) {
++                                         final BedrockChunkSection other, final int airId, final BlockStateRewriter rewriter) {
+         if (!section.hasPendingBlockUpdates()) {
+             return false;
+         }
+         section.mergeWith(other);
+-        section.applyPendingBlockUpdates(airId);
++        applyPendingBlockUpdates(section, airId, rewriter);
+         return true;
+     }
+ 
+@@ -602,6 +615,16 @@ public class ChunkTracker extends StoredObject {
          final int sectionY = blockPosition.y() & 15;
          final int sectionZ = blockPosition.z() & 15;
  
@@ -232,6 +310,17 @@ index b15d3ea8d87ca5fb74a37794b0c0285b4c50cb78..b34f5b31d841f8ea66a3e113968a0d91
          if (section.hasPendingBlockUpdates()) {
              section.addPendingBlockUpdate(sectionX, sectionY, sectionZ, layer, blockState);
              return null;
+@@ -617,6 +640,10 @@ public class ChunkTracker extends StoredObject {
+         final int previousJavaState = this.getLightBlockState(section, sectionX, sectionY, sectionZ);
+         final String prevTag = blockStateRewriter.tag(prevBlockState);
+         palette.setIdAt(sectionX, sectionY, sectionZ, blockState);
++        // A waterloggable block takes the primary water even when the updates arrive in separate packets.
++        if (layer == 0 && retainsWater(blockStateRewriter, prevBlockState, blockState)) {
++            this.handleBlockChange(blockPosition, 1, prevBlockState);
++        }
+         final int currentJavaState = this.getLightBlockState(section, sectionX, sectionY, sectionZ);
+         final String tag = blockStateRewriter.tag(blockState);
+ 
 diff --git a/src/main/resources/assets/viabedrock/data/custom/water_displacing_blocks.json b/src/main/resources/assets/viabedrock/data/custom/water_displacing_blocks.json
 new file mode 100644
 index 0000000000000000000000000000000000000000..e323032d6c0a4fb01a1acd04631ec51151804232
@@ -929,10 +1018,10 @@ index 0000000000000000000000000000000000000000..e323032d6c0a4fb01a1acd04631ec511
 +]
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6e798b30f0b720723bc6f34b528ac3b69d54a3b4
+index 0000000000000000000000000000000000000000..f7fb5b49967c6cf1891b0713ed7b4df1cfceb54b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,94 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -966,13 +1055,10 @@ index 0000000000000000000000000000000000000000..6e798b30f0b720723bc6f34b528ac3b6
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
-+import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
 +import net.raphimc.viabedrock.protocol.model.BlockChangeEntry;
-+import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
 +import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
-+import org.junit.jupiter.params.ParameterizedTest;
-+import org.junit.jupiter.params.provider.ValueSource;
++import org.junit.jupiter.api.Test;
 +import org.mockito.ArgumentCaptor;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -986,9 +1072,8 @@ index 0000000000000000000000000000000000000000..6e798b30f0b720723bc6f34b528ac3b6
 +
 +class SubChunkBlockUpdatesTest {
 +
-+    @ParameterizedTest
-+    @ValueSource(booleans = {false, true})
-+    void publishesOneFinalSectionChangeAfterTemporaryWaterOrBlockEntity(final boolean water) throws Exception {
++    @Test
++    void publishesOneFinalSectionChangeAfterTemporaryBlockEntity() throws Exception {
 +        final var protocol = mock(BedrockProtocol.class);
 +        WorldPackets.register(protocol);
 +        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
@@ -998,13 +1083,6 @@ index 0000000000000000000000000000000000000000..6e798b30f0b720723bc6f34b528ac3b6
 +        final var tracker = mock(ChunkTracker.class);
 +        final var input = mock(PacketWrapper.class);
 +        final var output = mock(PacketWrapper.class);
-+        final var rewriter = mock(BlockStateRewriter.class);
-+        when(user.get(BlockStateRewriter.class)).thenReturn(rewriter);
-+        if (water) {
-+            when(rewriter.tag(5)).thenReturn(CustomBlockTags.WATER);
-+            when(rewriter.javaId(6)).thenReturn(14);
-+            when(rewriter.waterlog(14)).thenReturn(15);
-+        }
 +        when(input.user()).thenReturn(user);
 +        when(user.get(ChunkTracker.class)).thenReturn(tracker);
 +        when(input.create(ClientboundPackets26_4.SECTION_BLOCKS_UPDATE)).thenReturn(output);
@@ -1013,7 +1091,7 @@ index 0000000000000000000000000000000000000000..6e798b30f0b720723bc6f34b528ac3b6
 +        final BlockChangeEntry[] extra = {new BlockChangeEntry(pos, 7, 3, -1, 0)};
 +        when(input.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY)).thenReturn(primary, extra);
 +        when(tracker.handleBlockChange(pos, 1, 7)).thenReturn(new IntObjectImmutablePair<>(12, null));
-+        when(tracker.handleBlockChange(pos, 0, 5)).thenReturn(new IntObjectImmutablePair<>(13, water ? null : mock(BlockEntity.class)));
++        when(tracker.handleBlockChange(pos, 0, 5)).thenReturn(new IntObjectImmutablePair<>(13, mock(BlockEntity.class)));
 +        when(tracker.handleBlockChange(pos, 0, 6)).thenReturn(new IntObjectImmutablePair<>(14, null));
 +
 +        try (var mappings = new MappingOverrides();
@@ -1025,9 +1103,6 @@ index 0000000000000000000000000000000000000000..6e798b30f0b720723bc6f34b528ac3b6
 +        final var order = inOrder(tracker);
 +        order.verify(tracker).handleBlockChange(pos, 1, 7);
 +        order.verify(tracker).handleBlockChange(pos, 0, 5);
-+        if (water) {
-+            order.verify(tracker).handleBlockChange(pos, 1, 5);
-+        }
 +        order.verify(tracker).handleBlockChange(pos, 0, 6);
 +        final var records = ArgumentCaptor.forClass(BlockChangeRecord[].class);
 +        verify(output).write(eq(Types.VAR_LONG_BLOCK_CHANGE_ARRAY), records.capture());
@@ -1042,7 +1117,7 @@ index 0000000000000000000000000000000000000000..6e798b30f0b720723bc6f34b528ac3b6
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
-index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..b155ee713fbf917c533c2a0e91975ee73ae4798e 100644
+index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..03d87139e57290aa6b5bebe394416dacf77a8eaa 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
 @@ -58,6 +58,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
@@ -1054,7 +1129,7 @@ index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..b155ee713fbf917c533c2a0e91975ee7
  import static org.mockito.Mockito.CALLS_REAL_METHODS;
  import static org.mockito.Mockito.doCallRealMethod;
  import static org.mockito.Mockito.mock;
-@@ -376,6 +378,35 @@ class ChunkTrackerTest {
+@@ -376,15 +378,73 @@ class ChunkTrackerTest {
          assertTrue(dirty.isEmpty());
      }
  
@@ -1079,7 +1154,7 @@ index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..b155ee713fbf917c533c2a0e91975ee7
 +            tracker.handleBlockChange(pos, 0, fence);
 +        }
 +
-+        assertTrue(ChunkTracker.mergeSectionIfPending(section, sectionWithBlock(AIR), AIR));
++        assertTrue(ChunkTracker.mergeSectionIfPending(section, sectionWithBlock(AIR), AIR, rewriter));
 +        final var layers = section.palettes(PaletteType.BLOCKS);
 +        assertEquals(fence, layers.get(0).idAt(0, 0, 0));
 +        assertEquals(fence, layers.get(0).idAt(1, 0, 0));
@@ -1087,6 +1162,46 @@ index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..b155ee713fbf917c533c2a0e91975ee7
 +        assertEquals(AIR, layers.get(1).idAt(1, 0, 0));
 +    }
 +
++    @Test
++    void pendingFenceTakesPrimaryWaterUnlessAnotherBlockReplacedItFirst() {
++        final var section = new BedrockChunkSectionImpl();
++        final var rewriter = mock(BlockStateRewriter.class);
++        final int fence = 12;
++        when(rewriter.tag(WATER)).thenReturn(CustomBlockTags.WATER);
++        when(rewriter.javaId(fence)).thenReturn(14);
++        when(rewriter.waterlog(14)).thenReturn(15);
++        when(rewriter.javaId(STONE)).thenReturn(16);
++        when(rewriter.waterlog(16)).thenReturn(-1);
++
++        section.addPendingBlockUpdate(0, 0, 0, 0, WATER);
++        section.addPendingBlockUpdate(1, 0, 0, 0, STONE);
++        for (int x = 0; x < 3; x++) {
++            section.addPendingBlockUpdate(x, 0, 0, 0, fence);
++        }
++        section.addPendingBlockUpdate(2, 0, 0, 1, AIR);
++
++        final var snapshot = sectionWithBlock(WATER);
++        snapshot.palette(PaletteType.BLOCKS).setIdAt(0, 0, 0, AIR);
++        assertTrue(ChunkTracker.mergeSectionIfPending(section, snapshot, AIR, rewriter));
++        final var layers = section.palettes(PaletteType.BLOCKS);
++        assertEquals(2, layers.size());
++        assertEquals(WATER, layers.get(1).idAt(0, 0, 0));
++        assertEquals(AIR, layers.get(1).idAt(1, 0, 0));
++        assertEquals(AIR, layers.get(1).idAt(2, 0, 0));
++    }
++
      @Test
      void ignoresRepeatedSubChunkAfterApplyingPendingUpdates() {
          final BedrockChunkSectionImpl section = new BedrockChunkSectionImpl();
+         section.addPendingBlockUpdate(0, 0, 0, 0, 3);
++        final var rewriter = mock(BlockStateRewriter.class);
+ 
+-        assertTrue(ChunkTracker.mergeSectionIfPending(section, sectionWithBlock(1), 0));
++        assertTrue(ChunkTracker.mergeSectionIfPending(section, sectionWithBlock(1), 0, rewriter));
+         assertEquals(3, section.palette(PaletteType.BLOCKS).idAt(0));
+ 
+-        assertFalse(ChunkTracker.mergeSectionIfPending(section, sectionWithBlock(2), 0));
++        assertFalse(ChunkTracker.mergeSectionIfPending(section, sectionWithBlock(2), 0, rewriter));
+         assertEquals(3, section.palette(PaletteType.BLOCKS).idAt(0));
+     }
+ 
