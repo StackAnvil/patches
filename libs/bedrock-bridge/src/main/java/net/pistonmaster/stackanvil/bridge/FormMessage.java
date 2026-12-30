@@ -19,6 +19,7 @@ package net.pistonmaster.stackanvil.bridge;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 
 /** One complete native form payload. The host supplies its negotiated protocol. */
@@ -69,13 +70,18 @@ public record FormMessage(Channel channel, int context, int formId, String form)
         if (length < 0 || length > MAX_PAYLOAD_BYTES || length != buffer.remaining()) {
             throw new IllegalArgumentException("Invalid native form length");
         }
-        return new FormMessage(channel, context, id, StandardCharsets.UTF_8.decode(buffer).toString());
+        try {
+            return new FormMessage(channel, context, id, StandardCharsets.UTF_8.newDecoder().decode(buffer).toString());
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException("Invalid native form UTF-8", e);
+        }
     }
 
     private static int read(ByteBuffer buffer) {
         int value = 0;
         for (int shift = 0; shift < 32 && buffer.hasRemaining(); shift += 7) {
             final int part = buffer.get() & 255;
+            if (shift == 28 && (part & 0xF0) != 0) break;
             value |= (part & 127) << shift;
             if (part < 128) return value;
         }

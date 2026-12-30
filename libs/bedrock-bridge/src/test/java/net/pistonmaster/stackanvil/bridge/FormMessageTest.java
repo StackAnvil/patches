@@ -26,6 +26,15 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class FormMessageTest {
     @Test
+    void rejectsOverflowingFormIdsAndInvalidUtf8InsteadOfChangingTheMessage() {
+        // A 33rd bit would wrap this id to zero and could answer a different form.
+        final byte[] overflow = {1, 1, 1, -128, -128, -128, -128, 16, 2, '{', '}'};
+        assertThrows(IllegalArgumentException.class, () -> FormMessage.decode(1, ByteBuffer.wrap(overflow)));
+        final byte[] malformed = {1, 1, 1, 0, 3, '"', -61, '"'};
+        assertThrows(IllegalArgumentException.class, () -> FormMessage.decode(1, ByteBuffer.wrap(malformed)));
+    }
+
+    @Test
     void settingsCanOpenBeforeANativeScreenContextExists() {
         final var value = new FormMessage(FormMessage.Channel.SERVER_SETTINGS, 0, -1, "{}");
         final byte[] bytes = value.encode(300);
