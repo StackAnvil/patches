@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:00:58 +0100
+Subject: [PATCH] fix(dimension): finish loading screens when terrain is ready
+
+On Bedrock 1.26.70.3 with BDS 1.26.71.1, the client returned the dimension action before ending each loading screen. A return trip eight ticks into the next transfer produced one start for id 2 and one end for id 3. Java used to report both starts and end the screen on the server acknowledgment itself.
+
+Track the screen separately from the pending dimension action. Wait for Java PLAYER_LOADED after the acknowledgment, ignore stale and duplicate readiness, and keep respawn transitions without a screen id silent.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 8a13f9f5310967df77e936625f8a27422a8df352..1df78c507ae4d93950d35aaddfe9baa0521351f7 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -86,6 +86,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private volatile boolean waitingForTickingAreas;
+     private LastDeathLocation lastDeathLocation = LastDeathLocation.NONE;
+     private DimensionChangeInfo dimensionChangeInfo;
++    private DimensionChangeInfo loadingDimension;
+     private volatile String currentStructureFeature = "";
+     private Integer lastHurtByActorType;
+     private boolean showingCredits;
+@@ -621,6 +622,31 @@ public class ClientPlayerEntity extends PlayerEntity {
+         this.currentStructureFeature = identifier;
+     }
+ 
++    public void beginDimensionChange(final Long loadingScreenId) {
++        // A second destination replaces the id on the open screen. Respawns without an id never report a screen.
++        if (loadingScreenId != null && (this.loadingDimension == null || this.loadingDimension.loadingScreenId() == null)) {
++            PacketFactory.sendBedrockLoadingScreen(this.user, ServerboundLoadingScreenPacketType.StartLoadingScreen, loadingScreenId);
++        }
++        this.loadingDimension = new DimensionChangeInfo(loadingScreenId);
++        this.setDimensionChangeInfo(this.loadingDimension);
++    }
++
++    public boolean isLoadingDimension() {
++        return this.loadingDimension != null;
++    }
++
++    public void finishDimensionLoad() {
++        // Ignore an earlier world's ready signal while the latest change still awaits its server acknowledgment.
++        if (this.dimensionChangeInfo != null || this.loadingDimension == null) {
++            return;
++        }
++        final Long id = this.loadingDimension.loadingScreenId();
++        this.loadingDimension = null;
++        if (id != null) {
++            PacketFactory.sendBedrockLoadingScreen(this.user, ServerboundLoadingScreenPacketType.EndLoadingScreen, id);
++        }
++    }
++
+     public DimensionChangeInfo dimensionChangeInfo() {
+         return this.dimensionChangeInfo;
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 2fcd02355bb85603806ea402df80605a6434e773..3cf0f308e27f9d0280e98790b50fdea2b9cae499 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -412,10 +412,6 @@ public final class ClientPlayerPackets {
+                 final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
+                 if (clientPlayer.dimensionChangeInfo() != null) {
+                     clientPlayer.sendPlayerActionPacketToServer(PlayerActionType.ChangeDimensionAck);
+-                    final Long loadingScreenId = clientPlayer.dimensionChangeInfo().loadingScreenId();
+-                    if (loadingScreenId != null) {
+-                        PacketFactory.sendBedrockLoadingScreen(wrapper.user(), ServerboundLoadingScreenPacketType.EndLoadingScreen, loadingScreenId);
+-                    }
+                     clientPlayer.sendPlayerPositionPacketToClient(Relative.NONE);
+                     PacketFactory.sendJavaGameEvent(wrapper.user(), GameEventType.LEVEL_CHUNKS_LOAD_START, 0F);
+                     clientPlayer.setDimensionChangeInfo(null);
+@@ -629,6 +625,10 @@ public final class ClientPlayerPackets {
+             }
+         });
+ 
++        protocol.registerServerbound(ServerboundPackets26_3.PLAYER_LOADED, null, wrapper -> {
++            wrapper.cancel();
++            wrapper.user().get(EntityTracker.class).getClientPlayer().finishDimensionLoad();
++        });
+         protocol.registerServerbound(ServerboundPackets26_3.CLIENT_COMMAND, ServerboundBedrockPackets.RESPAWN, wrapper -> {
+             final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
+             final ClientCommandAction action = ClientCommandAction.values()[wrapper.read(Types.VAR_INT)]; // action
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 5a9aff24c25b0accc8aaebd3267c6ec8a41caa67..90e0ca802a5717e5ae1ff05438c5f45bba50113f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -61,7 +61,6 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.CommandBlockMode;
+-import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ServerboundLoadingScreenPacketType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SpawnPositionType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SubChunkPacketPayload_HeightMapDataType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SubChunkPacketPayload_SubChunkRequestResult;
+@@ -206,13 +205,8 @@ public final class WorldPackets {
+             newEntityTracker.addEntity(clientPlayer);
+             wrapper.user().put(newEntityTracker);
+ 
+-            if (loadingScreenId != null) {
+-                // The native client reports loading screens only for changes that carry an id. A respawn into another
+-                // dimension has none, and BDS disconnects a client that reports one with UnexpectedPacket.
+-                PacketFactory.sendBedrockLoadingScreen(wrapper.user(), ServerboundLoadingScreenPacketType.StartLoadingScreen, loadingScreenId);
+-            }
+             clientPlayer.setPosition(new Position3f(position.x(), position.y() + clientPlayer.eyeOffset(), position.z()));
+-            clientPlayer.setDimensionChangeInfo(new ClientPlayerEntity.DimensionChangeInfo(loadingScreenId));
++            clientPlayer.beginDimensionChange(loadingScreenId);
+             if (inventoryTracker.isContainerOpen()) {
+                 inventoryTracker.setCurrentContainerClosed(true);
+             }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionLoadingScreenTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionLoadingScreenTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd94736ece25723ecb482def79c45485e752bbc4
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DimensionLoadingScreenTest.java
+@@ -0,0 +1,60 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ServerboundLoadingScreenPacketType;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import org.junit.jupiter.api.Test;
++
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class DimensionLoadingScreenTest {
++
++    @Test
++    void interruptedTravelStartsOnceAndEndsWithTheLastDestinationWhenTerrainIsReady() {
++        final UserConnection user = mock(UserConnection.class);
++        final var player = new ClientPlayerEntity(user, 1, UUID.randomUUID(), new PlayerAbilities(1, (byte) 0, (byte) 0));
++        try (var packets = mockStatic(PacketFactory.class)) {
++            player.beginDimensionChange(0L);
++            player.beginDimensionChange(0xFFFFFFFFL);
++            player.finishDimensionLoad();
++            player.setDimensionChangeInfo(null);
++            assertTrue(player.isLoadingDimension());
++            packets.verify(() -> PacketFactory.sendBedrockLoadingScreen(user, ServerboundLoadingScreenPacketType.StartLoadingScreen, 0L));
++            packets.verifyNoMoreInteractions();
++
++            player.finishDimensionLoad();
++            player.finishDimensionLoad();
++            assertFalse(player.isLoadingDimension());
++            packets.verify(() -> PacketFactory.sendBedrockLoadingScreen(user, ServerboundLoadingScreenPacketType.EndLoadingScreen, 0xFFFFFFFFL));
++            packets.verifyNoMoreInteractions();
++
++            player.beginDimensionChange(null);
++            player.setDimensionChangeInfo(null);
++            player.finishDimensionLoad();
++            packets.verifyNoMoreInteractions();
++        }
++    }
++
++}
