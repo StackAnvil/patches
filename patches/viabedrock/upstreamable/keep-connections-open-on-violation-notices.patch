@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:49:14 +0100
+Subject: [PATCH] fix(protocol): keep connections open on violation notices
+
+The protocol 2259 schema describes a report from the client. The Bedrock 1.26.70.3 listener at 0x142b97b00 dispatches to slot 0x858, which returns immediately on both gameplay client tables. Do not invent a Java disconnect from the diagnostic fields. Keep actual disconnects and outbound reports separate.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+index e7a2e22935155f4bc1192c177d49b3a1628d0c54..9c277b0f45a77d858200a71a44152a68ab43167b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+@@ -80,9 +80,6 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.DataValues;
+ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.DisconnectFailReason;
+-import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MinecraftPacketIds;
+-import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketViolationSeverity;
+-import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketViolationType;
+ import net.raphimc.viabedrock.protocol.storage.NativeSkinStorage;
+ import net.raphimc.viabedrock.protocol.storage.SkinChangeStorage;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+@@ -125,23 +122,6 @@ public final class MultiStatePackets {
+         }
+     };
+ 
+-    private static final PacketHandler PACKET_VIOLATION_WARNING_HANDLER = wrapper -> {
+-        final PacketViolationType type = PacketViolationType.getByValue(wrapper.read(BedrockTypes.VAR_INT), PacketViolationType.Unknown); // type
+-        final PacketViolationSeverity severity = PacketViolationSeverity.getByValue(wrapper.read(BedrockTypes.VAR_INT), PacketViolationSeverity.Unknown); // severity
+-        final int packetIdCause = wrapper.read(BedrockTypes.VAR_INT); // cause packet id
+-        final String context = wrapper.read(BedrockTypes.STRING); // context
+-
+-        final MinecraftPacketIds packet = MinecraftPacketIds.getByValue(packetIdCause);
+-
+-        final String reason = "§4Packet violation warning: §c"
+-            + type.name()
+-            + " (" + severity.name() + ")\n"
+-            + "Violating Packet: " + (packet != null ? packet.name() : packetIdCause) + "\n"
+-            + (context.isEmpty() ? "No context provided" : (" Context: '" + context + "'"))
+-            + "\n\nPlease report this issue on the ViaBedrock GitHub page!";
+-        PacketFactory.writeJavaDisconnect(wrapper, reason);
+-    };
+-
+     private static final PacketHandler NETWORK_STACK_LATENCY_HANDLER = wrapper -> {
+         final long timestamp = wrapper.read(BedrockTypes.LONG_LE); // timestamp
+         if (!wrapper.read(Types.BOOLEAN)) { // from server
+@@ -497,11 +477,8 @@ public final class MultiStatePackets {
+             ClientboundLoginPackets.LOGIN_DISCONNECT, DISCONNECT_HANDLER,
+             ClientboundConfigurationPackets26_4.DISCONNECT, DISCONNECT_HANDLER
+         );
+-        protocol.registerClientboundTransition(ClientboundBedrockPackets.PACKET_VIOLATION_WARNING,
+-            ClientboundPackets26_4.DISCONNECT, PACKET_VIOLATION_WARNING_HANDLER,
+-            ClientboundLoginPackets.LOGIN_DISCONNECT, PACKET_VIOLATION_WARNING_HANDLER,
+-            ClientboundConfigurationPackets26_4.DISCONNECT, PACKET_VIOLATION_WARNING_HANDLER
+-        );
++        // A violation notice is diagnostic. Only a disconnect packet or transport close ends the session.
++        protocol.cancelClientbound(ClientboundBedrockPackets.PACKET_VIOLATION_WARNING);
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.NETWORK_STACK_LATENCY,
+             ClientboundPackets26_4.PING, NETWORK_STACK_LATENCY_HANDLER,
+             State.LOGIN, (PacketHandler) wrapper -> {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java
+index 5ae66a1de82622e1cd5694a74693d6cda7cf5666..8e3a9c3515460950fb6f03f6db4dd85bfb0591f8 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java
+@@ -153,6 +153,29 @@ final class BedrockTextTest {
+         }
+     }
+ 
++    @Test
++    void aViolationNoticeAloneNeverDisconnectsTheJavaClient() throws Exception {
++        final var info = mock(ProtocolInfo.class);
++        when(this.user.getProtocolInfo()).thenReturn(info);
++        for (final State state : List.of(State.LOGIN, State.CONFIGURATION, State.PLAY)) {
++            when(info.getServerState()).thenReturn(state);
++            for (final int severity : new int[]{0, 1, 2}) {
++                final var input = Unpooled.buffer();
++                try {
++                    BedrockTypes.VAR_INT.write(input, 0);
++                    BedrockTypes.VAR_INT.write(input, severity);
++                    BedrockTypes.VAR_INT.write(input, 349);
++                    BedrockTypes.STRING.write(input, "Local notice");
++                    final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.PACKET_VIOLATION_WARNING, input, this.user);
++                    this.protocol.mapping(packet).handler().handle(packet);
++                    assertTrue(packet.isCancelled());
++                } finally {
++                    input.release();
++                }
++            }
++        }
++    }
++
+     @Test
+     void disconnectWithoutMessagesWritesEmptyComponentsInEveryState() throws Exception {
+         final var info = mock(ProtocolInfo.class);
