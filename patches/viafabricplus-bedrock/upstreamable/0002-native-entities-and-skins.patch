@@ -13,6 +13,13 @@ Co-authored-by: Miles Tech Studios <291174896+milesalexg-tech@users.noreply.gith
 
 Keep the reload-scoped resource marker beside the accepted pack reader. Entity name tags already consult that marker before any Character Creator rendering is installed.
 
+Keep the passenger anchor through Java's last mounted tick. The
+connection can receive the unlink before Entity.removeVehicle runs.
+In a replay of Bedrock 1.26.70.3 links on a stationary pig this exposed
+Java's default passenger height for one tick before the rider exited.
+Retire the matching anchor when the client detaches. Preserve a new
+ride if the server has already remounted the same pair.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 312ef8d031c2a8c389fa52828c144eace55516e0..25d25ce2c2f8af3e3522cff6f26c9a0f9e57b0f3 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -2151,10 +2158,10 @@ index 0000000000000000000000000000000000000000..e22c7ad531b8c6c398870f040456800e
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockRidingPosition.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockRidingPosition.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8c2df51642e67afc8397feee2875282aec90449e
+index 0000000000000000000000000000000000000000..010aab00eb6ec124ae47986686dffa6229d05793
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockRidingPosition.java
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,58 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2186,9 +2193,20 @@ index 0000000000000000000000000000000000000000..8c2df51642e67afc8397feee2875282a
 +import net.minecraft.world.phys.Vec3;
 +import org.spongepowered.asm.mixin.Mixin;
 +import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 +
 +@Mixin(Entity.class)
 +public abstract class MixinBedrockRidingPosition {
++    @Inject(method = "removeVehicle", at = @At("HEAD"))
++    private void finishBedrockDismount(final CallbackInfo ci) {
++        final Entity passenger = (Entity) (Object) this;
++        final Entity vehicle = passenger.getVehicle();
++        if (vehicle == null) return;
++        final var connection = ViaFabricPlus.api().userConnection();
++        if (connection != null) BedrockRidingAnchors.finishDismount(connection, passenger.getId(), passenger.getUUID(), vehicle.getUUID());
++    }
++
 +    @WrapOperation(method = "positionRider(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/Entity$MoveFunction;)V",
 +            at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;getPassengerRidingPosition(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/phys/Vec3;"))
 +    private Vec3 nativePassengerAnchor(final Entity vehicle, final Entity passenger, final Operation<Vec3> original) {
@@ -4351,10 +4369,10 @@ index 0000000000000000000000000000000000000000..512862a7c4f5e7d0ce8da7e6ef968e91
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockRidingAnchors.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockRidingAnchors.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3cd3332311ba778989dfa4e4b9baf7e9daf9534a
+index 0000000000000000000000000000000000000000..3410fdd0a05c4b2a16f751745a7313252e710e2f
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockRidingAnchors.java
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,106 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -4396,6 +4414,12 @@ index 0000000000000000000000000000000000000000..3cd3332311ba778989dfa4e4b9baf7e9
 +
 +    public static void update(final UserConnection connection, final Entity passenger) {
 +        BedrockRidingAnchors store = connection.get(BedrockRidingAnchors.class);
++        // Translation can run a tick ahead of Java's passenger list. Keep the old seat until removeVehicle.
++        if (passenger.mountEntityRuntimeId() == -1) {
++            if (store != null) store.anchors.computeIfPresent(passenger.javaId(),
++                    (_, anchor) -> anchor.passenger().equals(passenger.javaUuid()) ? anchor.detach() : anchor);
++            return;
++        }
 +        final EntityTracker tracker = connection.get(EntityTracker.class);
 +        final Entity vehicle = tracker == null ? null : tracker.getEntityByRid(passenger.mountEntityRuntimeId());
 +        final Position3f seat = passenger.riderSeatPosition().orElse(null);
@@ -4409,7 +4433,13 @@ index 0000000000000000000000000000000000000000..3cd3332311ba778989dfa4e4b9baf7e9
 +        }
 +        store.anchors.put(passenger.javaId(), new Anchor(passenger.javaUuid(), vehicle.javaUuid(),
 +                new Vec3(seat.x(), seat.y(), seat.z()), passenger.eyeOffset(), vehicle.eyeOffset(),
-+                vehicle.rotation().y() - vehicle.javaRotation().y()));
++                vehicle.rotation().y() - vehicle.javaRotation().y(), false));
++    }
++
++    public static void finishDismount(final UserConnection connection, final int passengerId, final UUID passenger, final UUID vehicle) {
++        final BedrockRidingAnchors store = connection.get(BedrockRidingAnchors.class);
++        if (store != null) store.anchors.computeIfPresent(passengerId, (_, anchor) ->
++                anchor.detaching() && anchor.passenger().equals(passenger) && anchor.vehicle().equals(vehicle) ? null : anchor);
 +    }
 +
 +    public static void remove(final UserConnection connection, final Entity passenger) {
@@ -4432,7 +4462,12 @@ index 0000000000000000000000000000000000000000..3cd3332311ba778989dfa4e4b9baf7e9
 +    }
 +
 +    private record Anchor(UUID passenger, UUID vehicle, Vec3 seat, float passengerEyeOffset, float vehicleEyeOffset,
-+                          float nativeYawOffset) {
++                          float nativeYawOffset, boolean detaching) {
++        Anchor detach() {
++            return this.detaching ? this : new Anchor(this.passenger, this.vehicle, this.seat, this.passengerEyeOffset,
++                    this.vehicleEyeOffset, this.nativeYawOffset, true);
++        }
++
 +        Vec3 position(final Vec3 vehiclePosition, final float vehicleYaw, final Vec3 passengerAttachment) {
 +            final double radians = Math.toRadians(-(vehicleYaw + this.nativeYawOffset));
 +            final double cos = Math.cos(radians);
@@ -8585,10 +8620,10 @@ index 0000000000000000000000000000000000000000..e32bf5ec53bc3bad000ecff12986fbfa
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockRidingAnchorsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockRidingAnchorsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..305444563605657ede00ac07fec07c6d31cdb8e2
+index 0000000000000000000000000000000000000000..41c10da5b49bdd7546103024eadffd55aacb8de7
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockRidingAnchorsTest.java
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,186 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -8687,7 +8722,7 @@ index 0000000000000000000000000000000000000000..305444563605657ede00ac07fec07c6d
 +    }
 +
 +    @Test
-+    void fallsBackForAbsentInvalidOrStaleAnchorsAndClearsDismounts() {
++    void fallsBackForAbsentInvalidOrStaleAnchorsAndClearsRemovedActors() {
 +        final Fixture fixture = new Fixture();
 +        fixture.mount();
 +        assertNull(fixture.position());
@@ -8702,12 +8737,33 @@ index 0000000000000000000000000000000000000000..305444563605657ede00ac07fec07c6d
 +        fixture.seat(new Position3f(0, Float.POSITIVE_INFINITY, 0));
 +        assertNull(fixture.position());
 +        fixture.seat(Position3f.ZERO);
-+        fixture.passenger.setMountEntityRuntimeId(-1);
-+        BedrockRidingAnchors.update(fixture.user, fixture.passenger);
-+        assertNull(fixture.position());
-+        fixture.mount();
 +        BedrockRidingAnchors.remove(fixture.user, fixture.passenger);
 +        assertNull(fixture.position());
++    }
++
++    @Test
++    void keepsTheLastSeatUntilJavaDetachesTheRider() {
++        final Fixture fixture = new Fixture();
++        fixture.mount();
++        fixture.seat(Position3f.ZERO);
++        fixture.passenger.setMountEntityRuntimeId(-1);
++        BedrockRidingAnchors.update(fixture.user, fixture.passenger);
++        assertPosition(new Vec3(0, -fixture.passenger.eyeOffset(), 0), fixture.position(), 0.000001);
++        BedrockRidingAnchors.finishDismount(fixture.user, fixture.passenger.javaId(), fixture.passenger.javaUuid(), fixture.vehicle.javaUuid());
++        assertNull(fixture.position());
++    }
++
++    @Test
++    void delayedDismountCannotRemoveTheNextRideOnTheSameVehicle() {
++        final Fixture fixture = new Fixture();
++        fixture.mount();
++        fixture.seat(Position3f.ZERO);
++        fixture.passenger.setMountEntityRuntimeId(-1);
++        BedrockRidingAnchors.update(fixture.user, fixture.passenger);
++        fixture.mount();
++        fixture.seat(new Position3f(0, 2, 0));
++        BedrockRidingAnchors.finishDismount(fixture.user, fixture.passenger.javaId(), fixture.passenger.javaUuid(), fixture.vehicle.javaUuid());
++        assertPosition(new Vec3(0, 2 - fixture.passenger.eyeOffset(), 0), fixture.position(), 0.000001);
 +    }
 +
 +    private static void assertPosition(final Vec3 expected, final Vec3 actual, final double tolerance) {
