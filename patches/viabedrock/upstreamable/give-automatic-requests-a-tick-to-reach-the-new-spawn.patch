@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:13:55 +0100
+Subject: [PATCH] fix(respawn): give automatic requests a tick to reach the new
+ spawn
+
+On Bedrock 1.26.70.3 with immediate respawn, two Nether deaths sent a single ClientReadyToSpawn about 69 ms after death. Holding the search message for 650 ms did not block the request. Java could request in the death callback before BDS 1.26.71.1 began its spawn search, then retry after 1.5 seconds.
+
+Wait one game tick for automatic requests. Cancel stale work on transfer or revival and check the connection and local player again at delivery. Preserve manual requests and credit completion. During a death transfer, acknowledge the respawn before returning ChangeDimensionAck as the native client does.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 1df78c507ae4d93950d35aaddfe9baa0521351f7..4c7845a11645d9d1aa6e02c5c07f91faccd3a5eb 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -71,6 +71,8 @@ import net.raphimc.viabedrock.protocol.storage.VehiclePredictionStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import java.util.*;
++import java.util.concurrent.ScheduledFuture;
++import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.logging.Level;
+ 
+@@ -87,6 +89,8 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private LastDeathLocation lastDeathLocation = LastDeathLocation.NONE;
+     private DimensionChangeInfo dimensionChangeInfo;
+     private DimensionChangeInfo loadingDimension;
++    private boolean respawnDimensionAck;
++    private ScheduledFuture<?> pendingRespawn;
+     private volatile String currentStructureFeature = "";
+     private Integer lastHurtByActorType;
+     private boolean showingCredits;
+@@ -622,11 +626,62 @@ public class ClientPlayerEntity extends PlayerEntity {
+         this.currentStructureFeature = identifier;
+     }
+ 
++    public void requestAutomaticRespawn() {
++        if (this.pendingRespawn != null || this.isLoadingDimension() || this.isAwaitingRespawn()) {
++            return;
++        }
++        // BDS can still be processing the death when Java immediately asks to respawn.
++        this.pendingRespawn = this.user.getChannel().eventLoop().schedule(() -> {
++            this.pendingRespawn = null;
++            final EntityTracker tracker = this.user.get(EntityTracker.class);
++            if (!this.user.getChannel().isActive() || tracker == null || tracker.getClientPlayer() != this
++                    || !this.isDead() || this.isLoadingDimension() || this.isAwaitingRespawn()) {
++                return;
++            }
++            final PacketWrapper request = PacketWrapper.create(ServerboundBedrockPackets.RESPAWN, this.user);
++            this.writeRespawnRequest(request);
++            request.sendToServer(BedrockProtocol.class);
++        }, 50, TimeUnit.MILLISECONDS);
++    }
++
++    public void writeRespawnRequest(final PacketWrapper request) {
++        request.write(BedrockTypes.POSITION_3F, Position3f.ZERO);
++        request.write(Types.BYTE, (byte) PlayerRespawnState.ClientReadyToSpawn.getValue());
++        request.write(BedrockTypes.UNSIGNED_VAR_LONG, this.runtimeId);
++    }
++
++    private void cancelPendingRespawn() {
++        if (this.pendingRespawn != null) {
++            this.pendingRespawn.cancel(false);
++            this.pendingRespawn = null;
++        }
++    }
++
++    public void acknowledgeDimensionChange() {
++        // During a cross-dimension respawn BDS sends the dimension action before the ready position.
++        if (this.loadingDimension != null && this.loadingDimension.loadingScreenId() == null && this.isDead()) {
++            this.respawnDimensionAck = true;
++        } else {
++            this.sendPlayerActionPacketToServer(PlayerActionType.ChangeDimensionAck);
++        }
++    }
++
++    public void acknowledgeRespawn() {
++        this.cancelPendingRespawn();
++        this.sendPlayerActionPacketToServer(PlayerActionType.Respawn, -1);
++        if (this.respawnDimensionAck) {
++            this.respawnDimensionAck = false;
++            this.sendPlayerActionPacketToServer(PlayerActionType.ChangeDimensionAck);
++        }
++    }
++
+     public void beginDimensionChange(final Long loadingScreenId) {
+         // A second destination replaces the id on the open screen. Respawns without an id never report a screen.
+         if (loadingScreenId != null && (this.loadingDimension == null || this.loadingDimension.loadingScreenId() == null)) {
+             PacketFactory.sendBedrockLoadingScreen(this.user, ServerboundLoadingScreenPacketType.StartLoadingScreen, loadingScreenId);
+         }
++        this.cancelPendingRespawn();
++        this.respawnDimensionAck = false;
+         this.loadingDimension = new DimensionChangeInfo(loadingScreenId);
+         this.setDimensionChangeInfo(this.loadingDimension);
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 3cf0f308e27f9d0280e98790b50fdea2b9cae499..be1d5de8db61da2123513a007bf5321e04c91fd0 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -356,7 +356,7 @@ public final class ClientPlayerPackets {
+                         clientPlayer.clearEffects();
+ 
+                         clientPlayer.setHealth(clientPlayer.attributes().get("minecraft:health").maxValue());
+-                        clientPlayer.sendPlayerActionPacketToServer(PlayerActionType.Respawn, -1);
++                        clientPlayer.acknowledgeRespawn();
+                         WorldPackets.writeRespawn(wrapper, chunkTracker.getDimension(), clientPlayer, gameSession.isFlatGenerator());
+                         wrapper.send(BedrockProtocol.class);
+                         clientPlayer.sendStepHeight();
+@@ -411,7 +411,7 @@ public final class ClientPlayerPackets {
+             if (action == PlayerActionType.ChangeDimensionAck) {
+                 final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
+                 if (clientPlayer.dimensionChangeInfo() != null) {
+-                    clientPlayer.sendPlayerActionPacketToServer(PlayerActionType.ChangeDimensionAck);
++                    clientPlayer.acknowledgeDimensionChange();
+                     clientPlayer.sendPlayerPositionPacketToClient(Relative.NONE);
+                     PacketFactory.sendJavaGameEvent(wrapper.user(), GameEventType.LEVEL_CHUNKS_LOAD_START, 0F);
+                     clientPlayer.setDimensionChangeInfo(null);
+@@ -643,9 +643,14 @@ public final class ClientPlayerPackets {
+                         wrapper.write(BedrockTypes.VAR_INT, CREDITS_END); // credits state
+                         return;
+                     }
+-                    wrapper.write(BedrockTypes.POSITION_3F, Position3f.ZERO); // position
+-                    wrapper.write(Types.BYTE, (byte) PlayerRespawnState.ClientReadyToSpawn.getValue()); // state
+-                    wrapper.write(BedrockTypes.UNSIGNED_VAR_LONG, clientPlayer.runtimeId()); // entity runtime id
++                    if (clientPlayer.isInitiallySpawned() && Boolean.TRUE.equals(wrapper.user().get(GameRulesStorage.class).getGameRule("doImmediateRespawn"))) {
++                        wrapper.cancel();
++                        if (clientPlayer.isDead()) {
++                            clientPlayer.requestAutomaticRespawn();
++                        }
++                        return;
++                    }
++                    clientPlayer.writeRespawnRequest(wrapper);
+                 }
+                 case REQUEST_STATS -> wrapper.cancel();
+                 case REQUEST_GAMERULE_VALUES -> {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ImmediateRespawnTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ImmediateRespawnTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7617dea9bcb6d45b98e5614b3ed121a00756720
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ImmediateRespawnTest.java
+@@ -0,0 +1,92 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.channel.embedded.EmbeddedChannel;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerActionType;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.util.UUID;
++import java.util.concurrent.TimeUnit;
++
++import static org.mockito.Mockito.*;
++
++final class ImmediateRespawnTest {
++
++    @Test
++    void automaticRespawnWaitsOneTickAndCannotFollowThePlayerAcrossDimensions() {
++        final var channel = new EmbeddedChannel();
++        channel.freezeTime();
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        when(user.getChannel()).thenReturn(channel);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        final var player = new ClientPlayerEntity(user, 12, UUID.randomUUID(), new PlayerAbilities(1, (byte) 0, (byte) 0));
++        when(tracker.getClientPlayer()).thenReturn(player);
++        player.setHealth(0);
++        final var packet = mock(PacketWrapper.class);
++        try (var factory = mockStatic(PacketWrapper.class)) {
++            factory.when(() -> PacketWrapper.create(ServerboundBedrockPackets.RESPAWN, user)).thenReturn(packet);
++            player.requestAutomaticRespawn();
++            player.requestAutomaticRespawn();
++            channel.runScheduledPendingTasks();
++            verifyNoInteractions(packet);
++            channel.advanceTimeBy(50, TimeUnit.MILLISECONDS);
++            channel.runScheduledPendingTasks();
++            verify(packet).write(Types.BYTE, (byte) 2);
++            verify(packet).write(BedrockTypes.UNSIGNED_VAR_LONG, 12L);
++            verify(packet).sendToServer(BedrockProtocol.class);
++
++            player.requestAutomaticRespawn();
++            player.beginDimensionChange(null);
++            player.setDimensionChangeInfo(null);
++            player.finishDimensionLoad();
++            channel.advanceTimeBy(50, TimeUnit.MILLISECONDS);
++            channel.runScheduledPendingTasks();
++            verify(packet).sendToServer(BedrockProtocol.class);
++        } finally {
++            channel.finishAndReleaseAll();
++        }
++    }
++
++    @Test
++    void deathInAnotherDimensionAcknowledgesTheRespawnBeforeTheTransfer() {
++        final var player = spy(new ClientPlayerEntity(mock(UserConnection.class), 1, UUID.randomUUID(),
++                new PlayerAbilities(1, (byte) 0, (byte) 0)));
++        doNothing().when(player).sendPlayerActionPacketToServer(any(), anyInt());
++        player.setHealth(0);
++        player.beginDimensionChange(null);
++        player.acknowledgeDimensionChange();
++        verify(player, never()).sendPlayerActionPacketToServer(any(), anyInt());
++        player.setHealth(20);
++        player.acknowledgeRespawn();
++        final var order = inOrder(player);
++        order.verify(player).sendPlayerActionPacketToServer(PlayerActionType.Respawn, -1);
++        order.verify(player).sendPlayerActionPacketToServer(PlayerActionType.ChangeDimensionAck, 0);
++    }
++
++}
