@@ -5,6 +5,12 @@ Subject: [PATCH] fix(render): initialize Bedrock actor body rotation at spawn
 
 Bedrock 1.26.70.3 initializes both body samples from the fourth AddActor angle at 0x143eec811. Apply the negotiated angle to the matching living actor without changing its facing or head. Custom Interaction proxies use this orientation for geometry and effects until movement turns them.
 
+Keep an explicit spawn yaw through the first remote player body tick.
+Ordinary players start their native body control at zero. A 1.26.70.3
+AddPlayer with a block seat sets the body and head to the seat angle
+instead. With later movement suppressed, resetting this angle on the
+first tick left Java facing away from the seat for the entire replay.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index d848c2bd6da7613c58f2026521692db9d39039f6..f1f99e99e6f00170e4a8ab7513821c055d916434 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -25,6 +31,44 @@ index d848c2bd6da7613c58f2026521692db9d39039f6..f1f99e99e6f00170e4a8ab7513821c05
          PayloadTypeRegistry.clientboundPlay().register(NativeActorBoundsPayload.TYPE, NativeActorBoundsPayload.CODEC);
          ClientPlayConnectionEvents.INIT.register((listener, client) ->
              ClientPlayNetworking.registerReceiver(NativeActorBoundsPayload.TYPE,
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinLivingEntityBodyRotation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinLivingEntityBodyRotation.java
+index 160b5d2a0810cd642ca7d3a9f905e4ede529f178..5c567a163088992d14932fcd8f2f157157b31443 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinLivingEntityBodyRotation.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinLivingEntityBodyRotation.java
+@@ -23,6 +23,7 @@ package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
+ 
+ import com.viaversion.viafabricplus.bedrock.movement.RemotePlayerInterpolationHandler;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
++import com.viaversion.viafabricplus.bedrock.render.SpawnBodyYawPayload;
+ import net.pistonmaster.stackanvil.actors.BedrockPlayerBodyRotation;
+ import net.minecraft.client.player.RemotePlayer;
+ import net.minecraft.world.entity.LivingEntity;
+@@ -33,16 +34,23 @@ import org.spongepowered.asm.mixin.injection.Inject;
+ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+ 
+ @Mixin(LivingEntity.class)
+-public abstract class MixinLivingEntityBodyRotation {
++public abstract class MixinLivingEntityBodyRotation implements SpawnBodyYawPayload.BodyControl {
+     @Unique
+     private BedrockPlayerBodyRotation nativeBodyRotation;
++    @Unique
++    private boolean explicitBodyYaw;
++
++    @Override
++    public void viaFabricPlusBedrock$initializeBodyYaw() {
++        this.explicitBodyYaw = true;
++    }
+ 
+     @Inject(method = "tickHeadTurn", at = @At("HEAD"), cancellable = true)
+     private void nativePlayerBodyRotation(final float javaTarget, final CallbackInfo ci) {
+         if (!((Object) this instanceof RemotePlayer player)) return;
+         if (this.nativeBodyRotation == null) this.nativeBodyRotation = new BedrockPlayerBodyRotation();
+         final boolean nativeActor = BedrockActorState.state(player.getUUID()) != null;
+-        final float body = this.nativeBodyRotation.beginTick(nativeActor, player.yBodyRot);
++        final float body = this.nativeBodyRotation.beginTick(nativeActor && !this.explicitBodyYaw, player.yBodyRot);
+         if (nativeActor) {
+             final var interpolation = player.getInterpolation() instanceof RemotePlayerInterpolationHandler handler ? handler : null;
+             final var displacement = interpolation == null ? null : interpolation.bodyDisplacement();
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
 index dcacf503791265e75cdc53c32ec85e3a913ef150..59918391e365502a50bb597920dc38cb682f3a64 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
@@ -52,10 +96,10 @@ index dcacf503791265e75cdc53c32ec85e3a913ef150..59918391e365502a50bb597920dc38cb
              }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a4943e6864f8348c2dae14e5acff648d70124de3
+index 0000000000000000000000000000000000000000..c1697564aaaa511de1a0a61fd6ac688fb60ca398
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,94 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -123,6 +167,7 @@ index 0000000000000000000000000000000000000000..a4943e6864f8348c2dae14e5acff648d
 +        if (entity instanceof LivingEntity living) {
 +            living.yBodyRot = this.yaw;
 +            living.yBodyRotO = this.yaw;
++            if (living instanceof BodyControl control) control.viaFabricPlusBedrock$initializeBodyYaw();
 +        } else if (entity instanceof Interaction proxy && proxy.getYRot() != this.yaw) {
 +            CUSTOM.put(proxy, new InitialYaw(proxy.getYRot(), this.yaw));
 +        }
@@ -143,6 +188,10 @@ index 0000000000000000000000000000000000000000..a4943e6864f8348c2dae14e5acff648d
 +    }
 +
 +    private record InitialYaw(float facing, float body) {
++    }
++
++    public interface BodyControl {
++        void viaFabricPlusBedrock$initializeBodyYaw();
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayloadTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayloadTest.java

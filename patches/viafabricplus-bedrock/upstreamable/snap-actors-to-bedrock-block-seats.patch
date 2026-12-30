@@ -7,6 +7,12 @@ Bedrock 1.26.70.3 clears interpolation and resets fall distance at 0x144014bd0. 
 
 Finish the previous position sync for the marked UUID and reset both rotation samples. Use the existing Java target so the marker never supplies a second position. Ignore stale connections, missing actors, and riders that have linked to another vehicle.
 
+In a protocol 2259 comparison the same player sat only during Riding.
+Standing, Laying and clearing the block component all showed straight
+legs. Apply the seat query during avatar extraction without adding a
+Java vehicle. Bind it to the player instance so a rejoin cannot inherit
+the old posture, even with the same entity ID and UUID.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index d96e74ebbf1fab524fbe9854d5bff5b2c031228b..ca6cfa2e00c84fc3b79902d25cc8c6e751fdebaf 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -27,12 +33,32 @@ index d96e74ebbf1fab524fbe9854d5bff5b2c031228b..ca6cfa2e00c84fc3b79902d25cc8c6e7
          PayloadTypeRegistry.clientboundPlay().register(NativeActorBoundsPayload.TYPE, NativeActorBoundsPayload.CODEC);
          ClientPlayConnectionEvents.INIT.register((listener, client) ->
              ClientPlayNetworking.registerReceiver(NativeActorBoundsPayload.TYPE,
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java
+index 816877b1e6b53657332d4f356ced0bcc1997378f..94158d5b3df7daaf67ac39aff9a6307c07888148 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java
+@@ -27,6 +27,7 @@ import com.viaversion.viafabricplus.bedrock.render.BedrockGuiActorContext;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockPlayerAnimationState;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockPlayerAttachables;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockPlayerSkins;
++import com.viaversion.viafabricplus.bedrock.render.BlockSeatPayload;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockShoulderParrots;
+ 
+ import net.minecraft.client.model.player.PlayerModel;
+@@ -64,6 +65,7 @@ public abstract class MixinAvatarAnimationRenderer extends LivingEntityRenderer<
+             final CallbackInfo ci) {
+         // Client skin mods can override getSkin() after this add-on. Restore the installed Bedrock skin by UUID
+         // so the renderer, first-person hand and texture lookups all read the same identity.
++        if (BlockSeatPayload.riding(entity)) state.isPassenger = true;
+         state.skin = BedrockPlayerSkins.skin(entity.getUUID(), state.skin);
+         ((BedrockPlayerAttachables.State) state).bedrockArmorHidden(BedrockPlayerAttachables.armorHidden(entity));
+         BedrockShoulderParrots.extract(entity, state);
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f9f65e0471a44a313fae94ec368169b4d891bb79
+index 0000000000000000000000000000000000000000..44f6fd69c011d8db4239419fdc96c90bf73ba262
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,115 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -56,7 +82,10 @@ index 0000000000000000000000000000000000000000..f9f65e0471a44a313fae94ec368169b4
 +
 +package com.viaversion.viafabricplus.bedrock.render;
 +
++import com.google.common.collect.MapMaker;
 +import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import java.util.Collections;
++import java.util.Set;
 +import java.util.UUID;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
@@ -65,6 +94,7 @@ index 0000000000000000000000000000000000000000..f9f65e0471a44a313fae94ec368169b4
 +import net.minecraft.network.codec.StreamCodec;
 +import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 +import net.minecraft.resources.Identifier;
++import net.minecraft.world.entity.Avatar;
 +import net.minecraft.world.entity.Entity;
 +import net.minecraft.world.entity.Interaction;
 +import net.minecraft.world.entity.LivingEntity;
@@ -76,7 +106,40 @@ index 0000000000000000000000000000000000000000..f9f65e0471a44a313fae94ec368169b4
 +            (payload, buffer) -> buffer.writeUUID(payload.uuid),
 +            buffer -> new BlockSeatPayload(buffer.readUUID()));
 +
++    // Bind the pose to this spawn. A returning player can reuse the same UUID.
++    private static final Set<Avatar> RIDERS = Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
++
++    record Posture(UUID uuid, boolean riding) implements CustomPacketPayload {
++        private static final Type<Posture> TYPE = new Type<>(Identifier.parse("viabedrock:block_seat_pose"));
++        static final StreamCodec<RegistryFriendlyByteBuf, Posture> CODEC = CustomPacketPayload.codec(
++                (payload, buffer) -> buffer.writeUUID(payload.uuid).writeBoolean(payload.riding),
++                buffer -> new Posture(buffer.readUUID(), buffer.readBoolean()));
++
++        void apply(final Entity actor) {
++            if (!(actor instanceof Avatar player) || !this.uuid.equals(player.getUUID()) || player.isRemoved()) return;
++            if (this.riding) RIDERS.add(player);
++            else RIDERS.remove(player);
++        }
++
++        @Override
++        public Type<Posture> type() {
++            return TYPE;
++        }
++    }
++
++    public static boolean riding(final Avatar player) {
++        if (player.isPassenger() || player.isRemoved()) RIDERS.remove(player);
++        return RIDERS.contains(player);
++    }
++
 +    public static void register() {
++        PayloadTypeRegistry.clientboundPlay().register(Posture.TYPE, Posture.CODEC);
++        ClientPlayConnectionEvents.INIT.register((listener, client) ->
++                ClientPlayNetworking.registerReceiver(Posture.TYPE, (payload, context) -> {
++                    if (client.getConnection() == listener && client.level != null && BedrockInputPermissions.isBedrockConnection()) {
++                        payload.apply(client.level.getEntity(payload.uuid));
++                    }
++                }));
 +        PayloadTypeRegistry.clientboundPlay().register(TYPE, CODEC);
 +        ClientPlayConnectionEvents.INIT.register((listener, client) ->
 +                ClientPlayNetworking.registerReceiver(TYPE, (payload, context) -> {
@@ -112,10 +175,10 @@ index 0000000000000000000000000000000000000000..f9f65e0471a44a313fae94ec368169b4
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java
-index a4943e6864f8348c2dae14e5acff648d70124de3..7de2c6646efd0c414eefe8c015365fecc7d931df 100644
+index c1697564aaaa511de1a0a61fd6ac688fb60ca398..177d8baa15fc3aa0d488aa69e83411aa9c60a820 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java
-@@ -70,6 +70,10 @@ public record SpawnBodyYawPayload(UUID uuid, float yaw) implements CustomPacketP
+@@ -71,6 +71,10 @@ public record SpawnBodyYawPayload(UUID uuid, float yaw) implements CustomPacketP
          }
      }
  
@@ -128,10 +191,10 @@ index a4943e6864f8348c2dae14e5acff648d70124de3..7de2c6646efd0c414eefe8c015365fec
      }
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f3d60f31658ac9710f9ebabb7edb7c48ce731d02
+index 0000000000000000000000000000000000000000..396e36775530d1a746bf1092468835c0a0b9c82b
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,109 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -162,6 +225,7 @@ index 0000000000000000000000000000000000000000..f3d60f31658ac9710f9ebabb7edb7c48
 +import net.minecraft.core.RegistryAccess;
 +import net.minecraft.network.RegistryFriendlyByteBuf;
 +import net.minecraft.server.Bootstrap;
++import net.minecraft.world.entity.Avatar;
 +import net.minecraft.world.entity.Interaction;
 +import net.minecraft.world.entity.InterpolationHandler;
 +import net.minecraft.world.entity.LivingEntity;
@@ -178,6 +242,25 @@ index 0000000000000000000000000000000000000000..f3d60f31658ac9710f9ebabb7edb7c48
 +    static void initializeGame() {
 +        SharedConstants.tryDetectVersion();
 +        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void poseEndsOnDismountReplacementOrARealRide() {
++        final UUID id = UUID.randomUUID();
++        final Avatar player = mock(Avatar.class);
++        final Avatar returning = mock(Avatar.class);
++        when(player.getUUID()).thenReturn(id);
++        when(returning.getUUID()).thenReturn(id);
++        final var seated = new BlockSeatPayload.Posture(id, true);
++        seated.apply(player);
++        assertTrue(BlockSeatPayload.riding(player));
++        assertFalse(BlockSeatPayload.riding(returning));
++        new BlockSeatPayload.Posture(id, false).apply(player);
++        assertFalse(BlockSeatPayload.riding(player));
++        seated.apply(player);
++        when(player.isPassenger()).thenReturn(true, false);
++        assertFalse(BlockSeatPayload.riding(player));
++        assertFalse(BlockSeatPayload.riding(player));
 +    }
 +
 +    @Test
