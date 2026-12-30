@@ -71,6 +71,12 @@ the pose even when there is no position packet. Send that distinction
 on a separate negotiated channel so UUID-only snap receivers still
 work, and include the initial posture after the player spawns.
 
+Bedrock 1.26.70.3 checks for PassengerOfBlockComponent at
+0x1488948d7 before limiting the player body turn. Upright actors
+on a block still have the component. Forward the protocol 2259
+emote byte or -1 on removal to clients that negotiate the full
+state. Retain the riding flag for existing pose receivers.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 index f7c057d779a792257150b46b82e60f9f930c052d..30cbd966105efcd4d130e34f297f4389d19f6f4a 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
@@ -216,10 +222,10 @@ index 99d0a3e49f0994a98a2f30f57ecfc063ca05a886..9f575874baa8093dae4aa2332c52d35f
              final PacketWrapper setEquipment = PacketWrapper.create(ClientboundPackets26_4.SET_EQUIPMENT, wrapper.user());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c85fbfc70362dc065ef61910f6ce4d9d455dff5
+index 0000000000000000000000000000000000000000..bd57b9c6f92a631b279e728f9d820cc35c6db0e1
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,160 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -264,6 +270,7 @@ index 0000000000000000000000000000000000000000..7c85fbfc70362dc065ef61910f6ce4d9
 + */
 +public final class PassengerOfBlockPackets {
 +
++    private static final String BLOCK_SEAT_STATE = "viabedrock:block_seat_state";
 +    private static final String BLOCK_SEAT_POSE = "viabedrock:block_seat_pose";
 +    private static final String BLOCK_SEAT = "viabedrock:block_seat";
 +    private static final int INTERPOLATION_STEP_TICKS = 3;
@@ -342,13 +349,18 @@ index 0000000000000000000000000000000000000000..7c85fbfc70362dc065ef61910f6ce4d9
 +            return;
 +        }
 +        final ChannelStorage channels = entity.user().get(ChannelStorage.class);
-+        if (channels == null || !channels.hasChannel(BLOCK_SEAT_POSE)) {
++        final boolean fullState = channels != null && channels.hasChannel(BLOCK_SEAT_STATE);
++        if (!fullState && (channels == null || !channels.hasChannel(BLOCK_SEAT_POSE))) {
 +            return;
 +        }
 +        final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, entity.user());
-+        payload.write(Types.STRING, BLOCK_SEAT_POSE);
++        payload.write(Types.STRING, fullState ? BLOCK_SEAT_STATE : BLOCK_SEAT_POSE);
 +        payload.write(Types.UUID, entity.javaUuid());
-+        payload.write(Types.BOOLEAN, seat != null && seat.emote() == PassengerOfBlockArguments_EmoteType.Riding);
++        if (fullState) {
++            payload.write(Types.BYTE, (byte) (seat == null ? -1 : seat.emote().getValue()));
++        } else {
++            payload.write(Types.BOOLEAN, seat != null && seat.emote() == PassengerOfBlockArguments_EmoteType.Riding);
++        }
 +        payload.send(BedrockProtocol.class);
 +    }
 +
@@ -414,10 +426,10 @@ index 612af34c830d10cde1412077a9d5dbdf004f4a25..3d4b6f851b62887ab105537d59f76259
              return;
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3f7176775ac395eb305f71cb9bc6cbc87c0bd0a9
+index 0000000000000000000000000000000000000000..2901e0e01e882eb2933423d8a895a4134fd90f99
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,313 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -452,6 +464,7 @@ index 0000000000000000000000000000000000000000..3f7176775ac395eb305f71cb9bc6cbc8
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
 +import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
@@ -533,6 +546,35 @@ index 0000000000000000000000000000000000000000..3f7176775ac395eb305f71cb9bc6cbc8
 +            verify(context.tracker, never()).detachForBlockSeat(actor);
 +            assertEquals(new Position3f(1, 2, 3), actor.position());
 +            packets.verifyNoInteractions();
++        }
++    }
++
++    @Test
++    void uprightBlockSeatIsDistinctFromLeavingTheSeatOnCapableClients() {
++        final var context = new Context();
++        final var channels = new ChannelStorage();
++        when(context.user.get(ChannelStorage.class)).thenReturn(channels);
++        final var actor = mock(PlayerEntity.class);
++        when(actor.user()).thenReturn(context.user);
++        final UUID uuid = UUID.randomUUID();
++        when(actor.javaUuid()).thenReturn(uuid);
++        final var upright = new PassengerOfBlocks(SEAT.position(), SEAT.offset(), SEAT.rotation(), SEAT.rotationLimit(),
++                PassengerOfBlockArguments_EmoteType.Standing);
++        final PacketWrapper payload = mock(PacketWrapper.class);
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, context.user)).thenReturn(payload);
++            channels.addChannels(List.of("viabedrock:block_seat_pose"));
++            PassengerOfBlockPackets.sendPlayerPose(actor, upright);
++            verify(payload).write(Types.BOOLEAN, false);
++            channels.addChannels(List.of("viabedrock:block_seat_state"));
++            PassengerOfBlockPackets.sendPlayerPose(actor, upright);
++            PassengerOfBlockPackets.sendPlayerPose(actor, SEAT);
++            PassengerOfBlockPackets.sendPlayerPose(actor, null);
++            verify(payload, times(3)).write(Types.STRING, "viabedrock:block_seat_state");
++            verify(payload).write(Types.BYTE, (byte) 0);
++            verify(payload).write(Types.BYTE, (byte) 1);
++            verify(payload).write(Types.BYTE, (byte) -1);
++            verify(payload, times(4)).send(BedrockProtocol.class);
 +        }
 +    }
 +
