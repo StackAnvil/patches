@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:43:18 +0100
+Subject: [PATCH] feat(forms): wait for the client to finish closing native
+ forms
+
+A Bedrock 1.26.70.3 protocol 2259 test returned UserClosed 415 to 425 ms after each of six server closes. A replacement request 50 ms into the first exit was accepted before that reply. Reserve the next form immediately, but present it only after the previous screen has gone.
+
+Use an independent token so a late acknowledgement cannot settle a reused form ID. Only use the handshake for negotiated native forms. Keep CLEAR_DIALOG for ordinary controls and clients without the channel.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFormMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFormMessage.java
+index 557fb65eee403fdd54ee02a3fc1067281cf240ba..59d01c6712f62ae94164a7ab4129781e81d3f311 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeFormMessage.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeFormMessage.java
+@@ -30,6 +30,8 @@ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ public record NativeFormMessage(int context, int formId, String form) {
+ 
+     public static final String CHANNEL = FormMessage.CHANNEL;
++    public static final String CLOSE_CHANNEL = "viabedrock:native_form_close_v1";
++    public static final String CLOSE_PREFIX = "viabedrock:form_closed/";
+     public static final int MAX_PAYLOAD_BYTES = FormMessage.MAX_PAYLOAD_BYTES;
+     public static final Type<NativeFormMessage> TYPE = new Type<>(NativeFormMessage.class) {
+         @Override
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
+index 16e0e7fd93687860b9e9303eb5ec25f9d4293cff..23aafdae81595e38fe2771681c0ac448618064f5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
+@@ -123,8 +123,19 @@ final class FormPackets {
+                 element.setTranslator(form.getTranslator());
+             }
+         }
+-        inventoryTracker.closeContainerForForm();
+-        inventoryTracker.setCurrentForm(IntObjectPair.of(id, form));
++        final UserConnection user = wrapper.user();
++        final var current = IntObjectPair.of(id, form);
++        inventoryTracker.setCurrentForm(current);
++        if (inventoryTracker.deferFormUntilExit(() -> {
++            if (inventoryTracker.getCurrentForm() == current) {
++                final var show = PacketWrapper.create(ClientboundPackets26_4.SHOW_DIALOG, user);
++                writeForm(show, id, form);
++                show.send(BedrockProtocol.class);
++            }
++        })) {
++            wrapper.cancel();
++            return;
++        }
+         writeForm(wrapper, id, form);
+     }
+ 
+@@ -193,6 +204,7 @@ final class FormPackets {
+             wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
+             wrapper.write(Types.STRING, NativeFormMessage.CHANNEL);
+             wrapper.write(NativeFormMessage.TYPE, new NativeFormMessage(context, id, formInputs));
++            inventoryTracker.setNativeForm(true);
+             if (form instanceof ActionForm) {
+                 inventoryTracker.setCurrentFormTextLimits(ServerFormUi.actionTextLimits(scene));
+             }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+index 5dcf8667b5f35f7bff45a8ff464c4b7b51c222de..5b5bb60a90852bf384777fc55913949c6b8b1c92 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+@@ -17,6 +17,7 @@
+  */
+ package net.raphimc.viabedrock.protocol.packet;
+ 
++import net.raphimc.viabedrock.api.model.NativeFormMessage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ 
+ import com.viaversion.nbt.tag.CompoundTag;
+@@ -248,6 +249,15 @@ public final class InventoryPackets {
+                 wrapper.cancel();
+                 return;
+             }
++            if (inventoryTracker.hasNativeForm() && ResourcePackStorage.nativeUiContext(wrapper.user(), NativeFormMessage.CLOSE_CHANNEL) != 0) {
++                wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
++                wrapper.write(Types.STRING, NativeFormMessage.CLOSE_CHANNEL);
++                wrapper.write(Types.INT, inventoryTracker.beginFormExit());
++                return;
++            }
++            if (inventoryTracker.awaitingFormExit()) {
++                wrapper.cancel();
++            }
+             inventoryTracker.closeCurrentForm();
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.PLAYER_HOTBAR, ClientboundPackets26_4.SET_HELD_SLOT, wrapper -> {
+@@ -383,7 +393,14 @@ public final class InventoryPackets {
+                 return;
+             }
+             final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
+-            if (inventoryTracker.getCurrentForm() == null) {
++            if (id.startsWith(NativeFormMessage.CLOSE_PREFIX)) {
++                wrapper.cancel();
++                if (payload != null && payload.isEmpty()) {
++                    inventoryTracker.finishFormExit(id.substring(NativeFormMessage.CLOSE_PREFIX.length()));
++                }
++                return;
++            }
++            if (inventoryTracker.awaitingFormExit() || inventoryTracker.getCurrentForm() == null) {
+                 wrapper.cancel();
+                 return;
+             }
+@@ -396,6 +413,7 @@ public final class InventoryPackets {
+             }
+ 
+             if (payload != null && (form instanceof CustomForm || form instanceof ActionForm) && payload.getBoolean("fallback", false)) {
++                inventoryTracker.setNativeForm(false);
+                 inventoryTracker.setCurrentFormTextLimits(List.of());
+                 wrapper.cancel();
+                 final Dialog dialog = FormPackets.createFormDialog(wrapper.user(), formId, form, null);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
+index 41b1f754a57ca735e1b4957af8632c1e35216200..7d6feb89983ce57def6a8b9600150d15c2f6d026 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
+@@ -63,6 +63,10 @@ public class InventoryTracker extends StoredObject {
+     private Container currentContainer = null;
+     private Container pendingCloseContainer = null;
+     private IntObjectPair<Form> currentForm = null;
++    private boolean nativeForm;
++    private int nextFormExit;
++    private Integer closingFormId;
++    private Runnable afterFormExit;
+     private List<Integer> currentFormTextLimits = List.of();
+ 
+     public InventoryTracker(final UserConnection user) {
+@@ -144,17 +148,68 @@ public class InventoryTracker extends StoredObject {
+         }
+     }
+ 
++    /** A server-requested exit owns the screen until the frontend finishes its animation. */
++    public boolean deferFormUntilExit(final Runnable present) {
++        if (this.closingFormId != null) {
++            this.afterFormExit = present;
++            return true;
++        }
++        this.closeContainerForForm();
++        return false;
++    }
++
++    public void setNativeForm(final boolean nativeForm) {
++        this.nativeForm = nativeForm;
++    }
++
++    public boolean hasNativeForm() {
++        return this.nativeForm;
++    }
++
++    public boolean awaitingFormExit() {
++        return this.closingFormId != null;
++    }
++
++    public int beginFormExit() {
++        if (!this.nativeForm || this.currentForm == null || this.awaitingFormExit()) {
++            throw new IllegalStateException("No native form available to close");
++        }
++        this.closingFormId = this.currentForm.leftInt();
++        this.setCurrentForm(null);
++        return ++this.nextFormExit;
++    }
++
++    public void finishFormExit(final String token) {
++        if (this.closingFormId == null || !Integer.toString(this.nextFormExit).equals(token)) {
++            return;
++        }
++        final int id = this.closingFormId;
++        final Runnable next = this.afterFormExit;
++        this.closingFormId = null;
++        this.afterFormExit = null;
++        this.sendFormClose(id);
++        if (next != null) {
++            next.run();
++        }
++    }
++
+     public void closeCurrentForm() {
+         if (this.currentForm == null) {
+             throw new IllegalStateException("There is no form currently open");
+         }
+-        final PacketWrapper modalFormResponse = PacketWrapper.create(ServerboundBedrockPackets.MODAL_FORM_RESPONSE, this.user());
+-        modalFormResponse.write(BedrockTypes.UNSIGNED_VAR_INT, this.currentForm.leftInt()); // id
++        this.sendFormClose(this.currentForm.leftInt());
++        this.setCurrentForm(null);
++    }
++
++    private void sendFormClose(final int id) {
++        final PacketWrapper modalFormResponse =
++                PacketWrapper.create(ServerboundBedrockPackets.MODAL_FORM_RESPONSE, this.user());
++        modalFormResponse.write(BedrockTypes.UNSIGNED_VAR_INT, id); // id
+         modalFormResponse.write(Types.BOOLEAN, false); // has response
+         modalFormResponse.write(Types.BOOLEAN, true); // has cancel reason
+-        modalFormResponse.write(Types.BYTE, (byte) ModalFormCancelReason.UserClosed.getValue()); // cancel reason
++        modalFormResponse.write(
++                Types.BYTE, (byte) ModalFormCancelReason.UserClosed.getValue()); // cancel reason
+         modalFormResponse.sendToServer(BedrockProtocol.class);
+-        this.currentForm = null;
+     }
+ 
+     public void tick() {
+@@ -242,6 +297,7 @@ public class InventoryTracker extends StoredObject {
+ 
+     public void setCurrentForm(final IntObjectPair<Form> currentForm) {
+         this.currentForm = currentForm;
++        this.nativeForm = false;
+         this.currentFormTextLimits = List.of();
+     }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ModalFormTransitionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ModalFormTransitionTest.java
+index ee59614ca5d3eb6011d9ca09a3299201eb59d3eb..7a405018431c895105a99775870aa6929b33c603 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ModalFormTransitionTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ModalFormTransitionTest.java
+@@ -28,6 +28,7 @@ import com.viaversion.viaversion.libs.mcstructs.dialog.body.PlainMessageBody;
+ import com.viaversion.viaversion.libs.mcstructs.dialog.impl.MultiActionDialog;
+ import com.viaversion.viaversion.libs.mcstructs.dialog.serializer.DialogSerializer;
+ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import io.netty.buffer.Unpooled;
+ import net.lenni0451.mcstructs_bedrock.forms.serializer.FormSerializer;
+ import net.raphimc.viabedrock.ConnectionFixtures;
+@@ -276,4 +277,49 @@ class ModalFormTransitionTest {
+         }
+     }
+ 
++    @Test
++    void replacementWithReusedIdWaitsForTheRightExitAndSurvivesDuplicateAcknowledgement() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var inventory = new InventoryTracker(user);
++        when(user.get(InventoryTracker.class)).thenReturn(inventory);
++        when(user.get(ChannelStorage.class)).thenReturn(new ChannelStorage());
++        when(user.get(ResourcePackStorage.class)).thenReturn(new ResourcePackStorage(List.of()));
++        final var close = mock(PacketWrapper.class);
++        final var show = mock(PacketWrapper.class);
++        when(show.user()).thenReturn(user);
++        try (var wrappers = mockStatic(PacketWrapper.class)) {
++            wrappers.when(() -> PacketWrapper.create(ServerboundBedrockPackets.MODAL_FORM_RESPONSE, user)).thenReturn(close);
++            wrappers.when(() -> PacketWrapper.create(ClientboundPackets26_4.SHOW_DIALOG, user)).thenReturn(show);
++            final var first = request(user, 451);
++            FormPackets.handleModalFormRequest(first);
++            inventory.setNativeForm(true);
++            final int token = inventory.beginFormExit();
++            final var second = request(user, 451);
++            FormPackets.handleModalFormRequest(second);
++            assertTrue(second.isCancelled());
++            final var replacement = inventory.getCurrentForm();
++            assertNotNull(replacement);
++            inventory.finishFormExit(Integer.toString(token + 1));
++            verifyNoInteractions(close, show);
++            inventory.finishFormExit(Integer.toString(token));
++            inventory.finishFormExit(Integer.toString(token));
++            final var order = inOrder(close, show);
++            order.verify(close).write(BedrockTypes.UNSIGNED_VAR_INT, 451);
++            order.verify(close).sendToServer(BedrockProtocol.class);
++            order.verify(show).send(BedrockProtocol.class);
++            verify(close, times(1)).sendToServer(BedrockProtocol.class);
++            assertSame(replacement, inventory.getCurrentForm());
++        }
++    }
++
++    private static PacketWrapper request(final UserConnection user, final int id) throws Exception {
++        final var request = new PacketWrapperImpl(100, Unpooled.EMPTY_BUFFER, user);
++        request.write(BedrockTypes.UNSIGNED_VAR_INT, id);
++        request.write(BedrockTypes.STRING, """
++                {"type":"form","title":"Selection","content":"","buttons":[{"text":"Choose"}]}
++                """);
++        request.resetReader();
++        return request;
++    }
++
+ }

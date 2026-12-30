@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:43:18 +0100
+Subject: [PATCH] feat(forms): acknowledge server dismissal after screen
+ removal
+
+Run the authored exit and release the pending form on screen removal, including replacement during a fade. A form still resolving has no visible screen and can acknowledge immediately. A completed render frame schedules the close instead of waiting for another 50 ms game tick.
+
+Bedrock 1.26.70.3 sent UserClosed after the exit in six protocol 2259 comparisons. Match that ordering even when a new form arrives before the first exit finishes.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockNativeForms.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockNativeForms.java
+index cf97c6d5c063fa9106c70267c459f445a70ef2b0..61bde175de056a04fabb7ad3bde6e2dd494dccb4 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockNativeForms.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockNativeForms.java
+@@ -54,9 +54,13 @@ public final class BedrockNativeForms {
+ 
+     public static void register() {
+         PayloadTypeRegistry.clientboundPlay().register(NativeFormPayload.TYPE, NativeFormPayload.CODEC);
+-        ClientPlayConnectionEvents.INIT.register((listener, client) ->
++        PayloadTypeRegistry.clientboundPlay().register(NativeFormPayload.Close.TYPE, NativeFormPayload.Close.CODEC);
++        ClientPlayConnectionEvents.INIT.register((listener, client) -> {
+             ClientPlayNetworking.registerReceiver(NativeFormPayload.TYPE,
+-                (payload, context) -> accept(listener, payload.message())));
++                (payload, context) -> accept(listener, payload.message()));
++            ClientPlayNetworking.registerReceiver(NativeFormPayload.Close.TYPE,
++                (payload, context) -> client.execute(() -> closeForm(listener, payload.token())));
++        });
+     }
+ 
+     /**
+@@ -139,6 +143,17 @@ public final class BedrockNativeForms {
+             client.gui.setScreen(null);
+     }
+ 
++    static void closeForm(final ClientPacketListener owner, final int token) {
++        if (!current(owner)) return;
++        clears++;
++        final Runnable done = () -> respond(owner, "form_closed/" + token, new CompoundTag());
++        final Minecraft client = Minecraft.getInstance();
++        final var screen = client.gui.screen();
++        if (screen instanceof NativeUiSceneScreen authored && authored.clearDialog(done)) return;
++        if (screen instanceof BedrockFallbackFormScreen fallback && fallback.clearDialog(owner)) client.gui.setScreen(null);
++        done.run();
++    }
++
+     static void fallback(final ClientPacketListener owner, final int formId) {
+         final CompoundTag result = new CompoundTag();
+         result.putBoolean("fallback", true);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/NativeFormPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/NativeFormPayload.java
+index 1bff8a301f4fad3b10067a26be13ec705de741ce..512e9639e7c69155dd29411815e9ee9f819f095b 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/NativeFormPayload.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/NativeFormPayload.java
+@@ -37,4 +37,15 @@ public record NativeFormPayload(NativeFormMessage message) implements CustomPack
+     public Type<NativeFormPayload> type() {
+         return TYPE;
+     }
++
++    public record Close(int token) implements CustomPacketPayload {
++        public static final Type<Close> TYPE = new Type<>(Identifier.parse(NativeFormMessage.CLOSE_CHANNEL));
++        public static final StreamCodec<RegistryFriendlyByteBuf, Close> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> buffer.writeInt(payload.token), buffer -> new Close(buffer.readInt()));
++
++        @Override
++        public Type<Close> type() {
++            return TYPE;
++        }
++    }
+ }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java
+index 735ae8a1106ed359195f588c5f612b9cce2f8c70..f8036748e2e35240e1813d446ad04f9a766e1862 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java
+@@ -97,6 +97,7 @@ public final class NativeUiSceneScreen extends Screen implements NativeUiScreen,
+     private long imageRevision;
+     private double pointerX = -1;
+     private double pointerY = -1;
++    private Runnable onDialogRemoved;
+     private boolean initialFocus;
+     private boolean pointerMoved;
+ 
+@@ -296,6 +297,11 @@ public final class NativeUiSceneScreen extends Screen implements NativeUiScreen,
+             if (NativeUiPresentation.updateStateControls(this.scene, this::controlHovered, this::sliderSelected))
+                 this.layout();
+             final List<NativeUiPresentation.Draw> draws = this.draws(mouseX, mouseY);
++            if (this.lifecycle.exiting() && this.lifecycle.exitComplete()) {
++                // Commit after extraction instead of holding a finished fade until the next game tick.
++                this.minecraft.schedule(this::finishExitIfCurrent);
++                return;
++            }
+             this.synchronize(draws);
+             final NativeUiScene.Node tooltip = NativeUiPresentation.hoverText(draws);
+             final List<InputDraw> pendingInputs = this.inputDraws(draws);
+@@ -779,8 +785,15 @@ public final class NativeUiSceneScreen extends Screen implements NativeUiScreen,
+     }
+ 
+     public void clearDialog() {
+-        if (!this.controller.current() || !this.controller.clearDialog() || this.lifecycle.exiting()) return;
+-        if (!this.lifecycle.requestExit(this.animationTime())) this.minecraft.gui.setScreen(null);
++        this.clearDialog(null);
++    }
++
++    /** Returns false if this screen does not own a server dialog. */
++    public boolean clearDialog(final Runnable onRemoved) {
++        if (!this.controller.current() || !this.controller.clearDialog()) return false;
++        if (onRemoved != null) this.onDialogRemoved = onRemoved;
++        if (!this.lifecycle.exiting() && !this.lifecycle.requestExit(this.animationTime())) this.minecraft.gui.setScreen(null);
++        return true;
+     }
+ 
+     private void closeScene() {
+@@ -788,6 +801,10 @@ public final class NativeUiSceneScreen extends Screen implements NativeUiScreen,
+         this.finishClose();
+     }
+ 
++    private void finishExitIfCurrent() {
++        if (this.minecraft.gui.screen() == this && this.controller.current()) this.finishClose();
++    }
++
+     private void finishClose() {
+         if (this.controller instanceof AnimatedDialog dialog) dialog.finishExit();
+         this.minecraft.gui.setScreen(null);
+@@ -803,7 +820,7 @@ public final class NativeUiSceneScreen extends Screen implements NativeUiScreen,
+         if (!this.controller.current()) this.minecraft.gui.setScreen(null);
+         else if (this.lifecycle.exiting()) {
+             this.lifecycle.advance(this.animationTime());
+-            if (this.lifecycle.exitComplete() && this.minecraft.gui.screen() == this) this.finishClose();
++            if (this.lifecycle.exitComplete()) this.finishExitIfCurrent();
+         } else if (this.imageRevision != this.images.revision()) {
+             this.imageRevision = this.images.revision();
+             try { this.layout(); }
+@@ -817,6 +834,9 @@ public final class NativeUiSceneScreen extends Screen implements NativeUiScreen,
+     public void removed() {
+         if (this.renderer != null) this.renderer.close();
+         this.images.close();
++        final Runnable removed = this.onDialogRemoved;
++        this.onDialogRemoved = null;
++        if (removed != null) removed.run();
+     }
+ 
+     private static int inputIndex(final NativeUiScene.Node node) {
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockNativeFormsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockNativeFormsTest.java
+index 7f7ca2278656b10d69c64889e52ab72e5fe364d1..a96a56cd4721db128a5ddc5b400788b768200922 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockNativeFormsTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockNativeFormsTest.java
+@@ -168,6 +168,25 @@ final class BedrockNativeFormsTest {
+         }
+     }
+ 
++    @Test
++    void closeAcknowledgementUsesTheNegotiatedIdentifierEvenWhenTheFormNeverOpened() throws Exception {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++        final var game = mock(Minecraft.class);
++        MinecraftFixture.attachGui(game, mock(Gui.class));
++        final var owner = mock(ClientPacketListener.class);
++        final var transport = mock(Connection.class);
++        when(owner.getConnection()).thenReturn(transport);
++        when(transport.isConnected()).thenReturn(true);
++        when(game.getConnection()).thenReturn(owner);
++        try (final var singleton = MinecraftFixture.use(game)) {
++            BedrockNativeForms.closeForm(owner, 17);
++            final var response = ArgumentCaptor.forClass(ServerboundCustomClickActionPacket.class);
++            verify(owner).send(response.capture());
++            assertEquals(NativeFormMessage.CLOSE_PREFIX + 17, response.getValue().id().toString());
++        }
++    }
++
+     @Test
+     void serverClearReachesAuthoredFormsAndRetiresFallbacksOnlyOnTheCurrentConnection() throws Exception {
+         SharedConstants.tryDetectVersion();
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java
+index 55cebecf39c261632ed1b733e773feac3a1d0b3f..365a283252de286597d2a6b8f829a53903fb837a 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java
+@@ -365,6 +365,42 @@ final class NativeUiSceneScreenInteractionTest {
+         AnimationPrograms.attach(controller.root().properties(), tracks, false);
+     }
+ 
++    @Test
++    void completedRenderFrameClosesTheDialogWithoutWaitingForATick() throws Exception {
++        final var controller = new Controller(NativeUiController.Activation.CLOSE);
++        attachDialogExit(controller);
++        final long[] now = {0};
++        withScreen(controller, () -> now[0], (game, screen) -> {
++            when(game.gui.screen()).thenReturn(screen);
++            final List<Runnable> tasks = new ArrayList<>();
++            doAnswer(call -> {
++                tasks.add(call.getArgument(0));
++                return null;
++            }).when(game).schedule(any(Runnable.class));
++            screen.onClose();
++            now[0] = 401_000_000L;
++            screen.extractRenderState(mock(GuiGraphicsExtractor.class));
++            verify(game.gui, never()).setScreen(any());
++            tasks.getFirst().run();
++            verify(game.gui).setScreen(null);
++            assertEquals(1, controller.finished);
++        });
++    }
++
++    @Test
++    void serverCloseAcknowledgesRemovalOnceEvenWhenTheScreenIsReplaced() throws Exception {
++        final var controller = new Controller(NativeUiController.Activation.STAY);
++        controller.dialog = true;
++        attachDialogExit(controller);
++        final var acknowledgements = new ArrayList<Integer>();
++        withScreen(controller, (game, screen) -> {
++            assertTrue(screen.clearDialog(() -> acknowledgements.add(1)));
++            assertTrue(acknowledgements.isEmpty());
++            screen.removed();
++        });
++        assertEquals(List.of(1), acknowledgements);
++    }
++
+     @Test
+     void serverDialogClearWaitsForTheAuthoredExitAndIgnoresInputDuringIt() throws Exception {
+         final var controller = new Controller(NativeUiController.Activation.STAY);
