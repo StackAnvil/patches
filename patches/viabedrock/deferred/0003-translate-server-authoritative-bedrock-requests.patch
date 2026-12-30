@@ -444,6 +444,16 @@ Only register bundles with a known holder, so a delayed slot cannot
 bring a removed registry entry back. Exercise the production registry
 in the nested bundle tests, including a slot after cleanup.
 
+Protocol 2259 VirtualContainerOpen ends with the initial stacks
+and VirtualContainerClose ends with the cause byte. Decode the
+supported slot array and check the boundary before processing an
+opening or a close. A truncated packet or extra byte must not
+consume a session, dismiss a screen or confirm a pending close.
+
+Keep the semantic refusal path for unsupported capacities, invalid
+window IDs and busy screens. The native handlers at 0x1479eb210
+and 0x1479ebbe0 track those sessions even when no menu opens.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -11465,10 +11475,10 @@ index 2fcd02355bb85603806ea402df80605a6434e773..58cca90bdcfe50939a3b3a2f3e3dce7f
              final GameType mode = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT));
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..64c99181746b4f8f02b86fb8feb746b338f6894e
+index 0000000000000000000000000000000000000000..fc453705c5b8df8c8de31f0ce1ea9454a030e4b7
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,556 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -11537,8 +11547,36 @@ index 0000000000000000000000000000000000000000..64c99181746b4f8f02b86fb8feb746b3
 +
 +    static void handleVirtualOpen(final PacketWrapper wrapper) throws InformativeException {
 +        final var user = wrapper.user();
-+        final byte id = wrapper.read(Types.BYTE);
-+        final long session = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++        final var items = user.get(ItemRewriter.class);
++        final var resources = user.get(ResourcePackStorage.class);
++        final byte id;
++        final long session;
++        final byte[] titleBytes;
++        final int count;
++        final BedrockItem[] contents;
++        try {
++            id = wrapper.read(Types.BYTE);
++            session = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++            titleBytes = wrapper.read(BedrockTypes.BYTE_ARRAY);
++            count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
++            // Decode a supported window before consuming its connection-scoped session.
++            if (count >= 1 && count <= 54 && items != null && resources != null) {
++                contents = new BedrockItem[count];
++                final var codec = items.newItemType();
++                for (int slot = 0; slot < count; slot++) {
++                    contents[slot] = wrapper.read(codec);
++                }
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } else {
++                contents = null;
++            }
++        } catch (final InformativeException malformed) {
++            wrapper.cancel();
++            return;
++        }
 +        final var inventory = user.get(InventoryTracker.class);
 +        if (!inventory.advanceVirtualSession(session)) {
 +            wrapper.cancel();
@@ -11552,17 +11590,13 @@ index 0000000000000000000000000000000000000000..64c99181746b4f8f02b86fb8feb746b3
 +            }
 +            return;
 +        }
-+        final var items = user.get(ItemRewriter.class);
-+        final var resources = user.get(ResourcePackStorage.class);
 +        if (items == null || resources == null) {
 +            wrapper.cancel();
 +            PacketFactory.sendBedrockVirtualContainerClose(user, session, VirtualContainerCloseCause.ClientNotReady);
 +            return;
 +        }
 +
-+        final byte[] titleBytes = wrapper.read(BedrockTypes.BYTE_ARRAY);
-+        final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
-+        if (count < 1 || count > 54 || titleBytes.length > 256
++        if (contents == null || titleBytes.length > 256
 +                || id < ContainerID.CONTAINER_ID_FIRST.getValue() || id >= ContainerID.CONTAINER_ID_LAST.getValue()) {
 +            wrapper.cancel();
 +            PacketFactory.sendBedrockVirtualContainerClose(user, session, VirtualContainerCloseCause.InvalidContents);
@@ -11574,16 +11608,12 @@ index 0000000000000000000000000000000000000000..64c99181746b4f8f02b86fb8feb746b3
 +            return;
 +        }
 +        final String title = new String(titleBytes, StandardCharsets.UTF_8);
-+        final BedrockItem[] contents = new BedrockItem[count];
-+        final var codec = items.newItemType();
-+        for (int slot = 0; slot < count; slot++) {
-+            final BedrockItem stack = wrapper.read(codec);
++        for (final BedrockItem stack : contents) {
 +            if (!stack.isEmpty() && (stack.netId() == null || stack.netId() <= 0)) {
 +                wrapper.cancel();
 +                PacketFactory.sendBedrockVirtualContainerClose(user, session, VirtualContainerCloseCause.InvalidContents);
 +                return;
 +            }
-+            contents[slot] = stack;
 +        }
 +
 +        final var caption = TextUtil.stringToTextComponent(resources.getTexts().translate(title));
@@ -11622,13 +11652,20 @@ index 0000000000000000000000000000000000000000..64c99181746b4f8f02b86fb8feb746b3
 +
 +    static void handleVirtualClose(final PacketWrapper wrapper) {
 +        wrapper.cancel();
-+        final long session = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
-+        final var kind = VirtualContainerCloseKind.getByValue(wrapper.read(Types.BYTE));
-+        final var cause = VirtualContainerCloseCause.getByValue(wrapper.read(Types.BYTE));
-+        final var inventory = wrapper.user().get(InventoryTracker.class);
-+        if (session == 0) {
++        final long session;
++        final VirtualContainerCloseKind kind;
++        final VirtualContainerCloseCause cause;
++        try {
++            session = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++            kind = VirtualContainerCloseKind.getByValue(wrapper.read(Types.BYTE));
++            cause = VirtualContainerCloseCause.getByValue(wrapper.read(Types.BYTE));
++            if (session == 0 || wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                return;
++            }
++        } catch (final InformativeException malformed) {
 +            return;
 +        }
++        final var inventory = wrapper.user().get(InventoryTracker.class);
 +        if (kind == VirtualContainerCloseKind.Request && cause == VirtualContainerCloseCause.ServerRequested) {
 +            // A request can arrive before Open. Retire that session without disturbing a different window.
 +            inventory.advanceVirtualSession(session);
@@ -40840,10 +40877,10 @@ index 0000000000000000000000000000000000000000..862963c4c24006e6a19b3e8e6faeb8e1
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c4e961bf0ad3113cefce0c0010b3dc80c58fbde2
+index 0000000000000000000000000000000000000000..fa7d23b65fd43d2307cfd0cca9432072505ced45
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
-@@ -0,0 +1,814 @@
+@@ -0,0 +1,856 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -41421,6 +41458,48 @@ index 0000000000000000000000000000000000000000..c4e961bf0ad3113cefce0c0010b3dc80
 +            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, Long.MIN_VALUE, VirtualContainerCloseCause.UiCancelled));
 +            assertFalse(f.inventory.isContainerOpen());
 +            f.virtualOpen(-1L, 1);
++            assertNotNull(f.inventory.getCurrentContainer());
++        }
++    }
++
++    @Test
++    void malformedVirtualCloseCannotRetireAnOpeningOrConfirmAnotherSession() throws Exception {
++        try (var f = new Fixture()) {
++            when(f.user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++            assertTrue(f.translate(ClientboundBedrockPackets.VIRTUAL_CONTAINER_CLOSE, input -> input.writeBytes(new byte[]{8, 0, 2, 1})));
++            f.packets.verifyNoInteractions();
++            f.virtualOpen(8, 1);
++            final Container active = f.inventory.getCurrentContainer();
++            assertNotNull(active);
++            assertTrue(f.translate(ClientboundBedrockPackets.VIRTUAL_CONTAINER_CLOSE, input -> input.writeBytes(new byte[]{8, 0})));
++            assertSame(active, f.inventory.getCurrentContainer());
++            f.virtualClose(8, 0, 2);
++            assertTrue(f.translate(ClientboundBedrockPackets.VIRTUAL_CONTAINER_CLOSE, input -> input.writeBytes(new byte[]{8, 2, 0, 1})));
++            assertSame(active, f.inventory.getPendingCloseContainer());
++            f.virtualClose(8, 2, 0);
++            assertNull(f.inventory.getPendingCloseContainer());
++        }
++    }
++
++    @Test
++    void incompleteVirtualSlotsAndSurplusDataLeaveTheOpeningAvailable() throws Exception {
++        try (var f = new Fixture()) {
++            when(f.user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++            final var codec = new NetworkItemStackDescriptorType(0, true, NetworkItemStackFixtures.CONTEXT);
++            when(f.user.get(ItemRewriter.class).newItemType()).thenReturn(codec);
++            f.storage.put(ResourcePackStorage.class, new ResourcePackStorage(List.of()));
++            for (boolean truncated : new boolean[]{true, false}) {
++                assertTrue(f.translate(ClientboundBedrockPackets.VIRTUAL_CONTAINER_OPEN, input -> {
++                    input.writeBytes(new byte[]{5, 9, 0, 1});
++                    if (!truncated) {
++                        codec.write(input, BedrockItem.empty());
++                        input.writeByte(1);
++                    }
++                }));
++                assertFalse(f.inventory.isContainerOpen());
++            }
++            f.packets.verifyNoInteractions();
++            f.virtualOpen(9, 1);
 +            assertNotNull(f.inventory.getCurrentContainer());
 +        }
 +    }
