@@ -18,8 +18,16 @@ Use the same selection for validated editor requests and server updates.
 This prevents both a repeated click and its metadata echo from issuing
 another request. Reject stale or out-of-range edits before storing them.
 
+Bedrock 1.26.70.3 dispatches NPC_DATA (40) through 0x141bdbd85
+and 0x143731e00 to the selector. VARIANT (2) and MARK_VARIANT
+(43) skip that path. In protocol 2259 controls, changing variant
+alone changed the world model but kept the original portrait and
+sent no SetSkin. Replacing the list then selected the current
+variant at indices 1 and 2. Keep the selected entry for dialogue
+and editor previews until the NPC component updates.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
-index 7635a87b75f361b7646763bb4fc1c5930916c082..8548a130cd6781cb1da701426aaee8272032a5f5 100644
+index 7635a87b75f361b7646763bb4fc1c5930916c082..3724598c2c4cf2e19301b6ce8f9ad577c697caee 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 @@ -43,6 +43,7 @@ import net.raphimc.viabedrock.api.util.EnumUtil;
@@ -54,18 +62,22 @@ index 7635a87b75f361b7646763bb4fc1c5930916c082..8548a130cd6781cb1da701426aaee827
                  continue;
              }
              final EntityData previous = this.entityData.put(dataId, data);
-+            // Spawn and metadata updates can carry different parts of the same selection in one tick.
-+            if (dataId == ActorDataIds.HAS_NPC || dataId == ActorDataIds.NPC_DATA
-+                    || dataId == ActorDataIds.VARIANT || dataId == ActorDataIds.MARK_VARIANT) {
++            // Variant changes affect the world model. Only the NPC component selects a dialogue skin.
++            if (dataId == ActorDataIds.NPC_DATA || dataId == ActorDataIds.HAS_NPC
++                    && (previous == null || !previous.value().equals(data.value()))) {
 +                this.npcSkinDirty = true;
 +            }
              // Java counts down from MAX_FUSE. Keep the Bedrock ticks without rearming the cube on every update.
              if (dataId == ActorDataIds.FUSE_TIME && this.javaType == EntityTypes26_4.SULFUR_CUBE && previous != null
                      && data.<Integer>value() >= 0 && data.<Integer>value() <= previous.<Integer>value()) {
-@@ -780,6 +792,15 @@ public class Entity {
+@@ -780,6 +792,19 @@ public class Entity {
          this.name = name;
      }
  
++    public final int npcSkin() {
++        return this.npcSkin;
++    }
++
 +    /** The editor and synchronized actor data refer to the same server skin list. */
 +    public final boolean selectNpcSkin(final int index) {
 +        if (this.npcSkin == index) {
@@ -79,10 +91,10 @@ index 7635a87b75f361b7646763bb4fc1c5930916c082..8548a130cd6781cb1da701426aaee827
          return this.age;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePackets.java
-index 2d7e48f47f5eaa029a7b2db5858b3a9c4799090b..3bda8b03ca0228961dfda34d872ec1bdd37fcd5f 100644
+index 2d7e48f47f5eaa029a7b2db5858b3a9c4799090b..c849fdda3e0d3acd26ea2f07e4151e92c7d927cb 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/NpcDialoguePackets.java
-@@ -154,14 +154,8 @@ public final class NpcDialoguePackets {
+@@ -154,14 +154,14 @@ public final class NpcDialoguePackets {
                      final var texts = wrapper.user().get(ResourcePackStorage.class).getTexts();
                      if (nativeDialogue(wrapper.user())) {
                          final JsonObject appearance = appearance(entity);
@@ -94,12 +106,28 @@ index 2d7e48f47f5eaa029a7b2db5858b3a9c4799090b..3bda8b03ca0228961dfda34d872ec1bd
 -                        final var marking = entity.entityData().get(ActorDataIds.MARK_VARIANT);
 -                        final int markVariant = marking != null && marking.value() instanceof Number number
 -                                ? number.intValue() : 0;
-+                        final int variant = number(entity, ActorDataIds.VARIANT);
-+                        final int markVariant = number(entity, ActorDataIds.MARK_VARIANT);
++                        final var listedSkins = appearance.getAsJsonArray("skin_list");
++                        final int index = entity.npcSkin();
++                        final JsonObject skin = listedSkins != null && index >= 0 && index < listedSkins.size()
++                                ? listedSkins.get(index).getAsJsonObject() : null;
++                        final int variant = skin != null && skin.has("variant")
++                                ? skin.get("variant").getAsInt() : number(entity, ActorDataIds.VARIANT);
++                        final int markVariant = skin != null && skin.has("mark_variant")
++                                ? skin.get("mark_variant").getAsInt() : number(entity, ActorDataIds.MARK_VARIANT);
                          final var resolver =
                                  new NpcDialogueUi(
                                          wrapper.user()
-@@ -308,6 +302,29 @@ public final class NpcDialoguePackets {
+@@ -189,7 +189,8 @@ public final class NpcDialoguePackets {
+                                 appearance.add("skin_list", choices);
+                             }
+                             final var skins = appearance.getAsJsonArray("skin_list");
+-                            final int selected = Math.max(0, NpcDialogueUi.skinIndex(skins, variant, markVariant));
++                            final int selected = skin != null ? index
++                                    : Math.max(0, NpcDialogueUi.skinIndex(skins, variant, markVariant));
+                             source.addProperty("skin_index", selected);
+                             source.addProperty(
+                                     "commands_enabled",
+@@ -308,6 +309,29 @@ public final class NpcDialoguePackets {
                  });
      }
  
@@ -129,7 +157,7 @@ index 2d7e48f47f5eaa029a7b2db5858b3a9c4799090b..3bda8b03ca0228961dfda34d872ec1bd
      private static JsonObject appearance(final Entity entity) {
          final var data = entity.entityData().get(ActorDataIds.NPC_DATA);
          if (data == null || !(data.value() instanceof String json) || json.isBlank()) {
-@@ -427,7 +444,8 @@ public final class NpcDialoguePackets {
+@@ -427,7 +451,8 @@ public final class NpcDialoguePackets {
                      }
                      final var request =
                              storage.edit(id, requestType, data.getValue(), index.asInt());
@@ -139,7 +167,7 @@ index 2d7e48f47f5eaa029a7b2db5858b3a9c4799090b..3bda8b03ca0228961dfda34d872ec1bd
                          sendRequest(wrapper, request);
                      }
                  }
-@@ -488,7 +506,10 @@ public final class NpcDialoguePackets {
+@@ -488,7 +513,10 @@ public final class NpcDialoguePackets {
  
      private static void sendRequest(
              final PacketWrapper source, final NpcDialogueStorage.Request request) {
@@ -151,8 +179,23 @@ index 2d7e48f47f5eaa029a7b2db5858b3a9c4799090b..3bda8b03ca0228961dfda34d872ec1bd
          writeRequest(wrapper, request);
          wrapper.sendToServer(BedrockProtocol.class);
      }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index 9e70a116543abf5ddc0139de9e99858196860aea..a1c2e6922e1d2af3aff68b19fb0f3e0255ff4bf2 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -361,6 +361,10 @@ public final class EntityMetadataRewriter {
+             }
+             case CHARGE_AMOUNT -> updateCrossbowPose(entity, javaEntityData);
+             case VARIANT, MARK_VARIANT, TRADE_TIER -> {
++                // NPCs use these selectors for the native actor and dialogue skin, not Java mannequin metadata.
++                if (id != ActorDataIds.TRADE_TIER && entity.type().equals("minecraft:npc")) {
++                    break;
++                }
+                 // Legacy Bedrock villagers use different profession IDs.
+                 if (entity.type().equals("minecraft:villager_v2") || entity.type().equals("minecraft:zombie_villager_v2")) {
+                     rewriteVillagerData(entity, javaEntityData);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NpcActorDialoguePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NpcActorDialoguePacketTest.java
-index 790799f5db26f181b82b14eb1c31c711229bf86d..f70f3da97c6da5aa6e5cad8fd5c1e85e673ba65c 100644
+index 790799f5db26f181b82b14eb1c31c711229bf86d..912135a70a494c190c29345c1ee5866f967c4311 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/NpcActorDialoguePacketTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NpcActorDialoguePacketTest.java
 @@ -17,11 +17,15 @@
@@ -171,7 +214,7 @@ index 790799f5db26f181b82b14eb1c31c711229bf86d..f70f3da97c6da5aa6e5cad8fd5c1e85e
  import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
  import com.viaversion.viaversion.api.protocol.packet.State;
  import com.viaversion.viaversion.api.type.Types;
-@@ -33,14 +37,17 @@ import com.viaversion.viaversion.libs.mcstructs.dialog.impl.NoticeDialog;
+@@ -33,14 +37,18 @@ import com.viaversion.viaversion.libs.mcstructs.dialog.impl.NoticeDialog;
  import com.viaversion.viaversion.libs.mcstructs.dialog.serializer.DialogSerializer;
  import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
  import io.netty.buffer.ByteBuf;
@@ -185,11 +228,12 @@ index 790799f5db26f181b82b14eb1c31c711229bf86d..f70f3da97c6da5aa6e5cad8fd5c1e85e
  import java.util.List;
  import java.util.Map;
  import java.util.UUID;
++import net.raphimc.viabedrock.MappingOverrides;
 +import net.raphimc.viabedrock.ViaManagerOverride;
  import net.raphimc.viabedrock.api.model.entity.Entity;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
-@@ -51,6 +58,7 @@ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+@@ -51,6 +59,7 @@ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
  import net.raphimc.viabedrock.protocol.storage.NpcDialogueStorage;
  import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
@@ -197,10 +241,39 @@ index 790799f5db26f181b82b14eb1c31c711229bf86d..f70f3da97c6da5aa6e5cad8fd5c1e85e
  import org.junit.jupiter.params.ParameterizedTest;
  import org.junit.jupiter.params.provider.ValueSource;
  
-@@ -101,12 +109,53 @@ class NpcActorDialoguePacketTest {
+@@ -101,12 +110,82 @@ class NpcActorDialoguePacketTest {
          }
      }
  
++    @Test
++    void variantChangesKeepTheSelectedSkinUntilTheAppearanceListChanges() throws Exception {
++        final ProtocolManager protocols = Fixture.stub(ProtocolManager.class, (proxy, method, args) ->
++                new PacketWrapperImpl((PacketType) args[0], (ByteBuf) args[1], (UserConnection) args[2]));
++        final ViaManager manager = Fixture.stub(ViaManager.class, (proxy, method, args) -> protocols);
++        try (var mappings = new MappingOverrides();
++             var override = new ViaManagerOverride(manager);
++             Fixture fixture = new Fixture()) {
++            mappings.set("bedrockEntityDataTypes", Map.of());
++            final var actor = fixture.actor;
++            actor.entityData().put(ActorDataIds.HAS_NPC, new EntityData(39, EntityDataTypesBedrock.BYTE, (byte) 1));
++            actor.entityData().put(ActorDataIds.NPC_DATA, new EntityData(40, EntityDataTypesBedrock.STRING,
++                    """
++                    {"skin_list":[{"variant":0},{"variant":3}]}
++                    """));
++            NpcDialoguePackets.synchronizeSkin(actor);
++            actor.updateEntityData(new EntityData[]{new EntityData(2, EntityDataTypesBedrock.INT, 3)}, new ArrayList<>());
++            actor.tick();
++            assertEquals(1, fixture.sent.size());
++            actor.updateEntityData(new EntityData[]{new EntityData(40, EntityDataTypesBedrock.STRING,
++                    """
++                    {"skin_list":[{"variant":1},{"variant":3}]}
++                    """)}, new ArrayList<>());
++            actor.tick();
++            assertEquals(2, fixture.sent.size());
++            assertArrayEquals(new byte[]{98, (byte) 0xAB, 8, 4, 0, 1, 0}, fixture.sent.get(1));
++        }
++    }
++
 +    @Test
 +    void skinRequestsFollowActorSelectionsWithoutRepeatingUnchangedMetadata() throws Exception {
 +        final ProtocolManager protocols = Fixture.stub(ProtocolManager.class, (proxy, method, args) ->
@@ -251,7 +324,7 @@ index 790799f5db26f181b82b14eb1c31c711229bf86d..f70f3da97c6da5aa6e5cad8fd5c1e85e
  
          private Fixture() {
              final ProtocolPipeline pipeline = stub(ProtocolPipeline.class, (proxy, method, args) -> List.of());
-@@ -120,6 +169,7 @@ class NpcActorDialoguePacketTest {
+@@ -120,6 +199,7 @@ class NpcActorDialoguePacketTest {
                  case "getChannel" -> this.channel;
                  case "getProtocolInfo" -> info;
                  case "sendRawPacketToServer" -> {
