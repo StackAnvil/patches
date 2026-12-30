@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:29:38 +0100
+Subject: [PATCH] feat(settings): confirm world template and command requests
+
+Respect template locks when displaying or submitting permissions. Confirm host requests using the template labels from Bedrock 1.26.70.3 (REA 0x141624f00 and 0x1416301a0). Use command subtypes from 0x1415df8f0.
+
+Restrict these controls to host or owner sessions with operator commands. Check the actor, session, role and settings again on the network thread. Keep edits locked pending a server unlock and wait for SetCommandsEnabled before displaying the new state. The offline fixture exercises both directions without changing live permissions.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsScreen.java
+index 4f7947c9a187d0b5497451510bfe1310adf7c07e..10eb20775a8d558216770bd85ed740f34cd2c22b 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsScreen.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsScreen.java
+@@ -33,6 +33,7 @@ import java.util.UUID;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.gui.GuiGraphicsExtractor;
+ import net.minecraft.client.gui.components.Button;
++import net.minecraft.client.gui.components.Tooltip;
+ import net.minecraft.client.gui.screens.ConfirmScreen;
+ import net.minecraft.client.gui.screens.Screen;
+ import net.minecraft.network.chat.CommonComponents;
+@@ -42,6 +43,8 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerPermissionLevel;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import org.jetbrains.annotations.Nullable;
+ 
+ /** Apply local edits together on close. Only a server update changes gameplay abilities. */
+@@ -59,6 +62,10 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+     private int refreshTicks;
+     private List<UUID> peers = List.of();
+     private @Nullable UUID peer;
++    private volatile @Nullable BedrockWorldSettings latestWorld;
++    private @Nullable BedrockWorldSettings world;
++    private Button done;
++    private Button settings;
+     private Button previous;
+     private Button next;
+ 
+@@ -82,7 +89,9 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+ 
+     @Override
+     protected void init() {
+-        this.addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, _ -> this.onClose())
++        this.settings = this.addRenderableWidget(Button.builder(Component.empty(), _ -> this.confirmSetting())
++                .bounds(this.width / 2 + 2, this.height - 26, 150, 20).build());
++        this.done = this.addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, _ -> this.onClose())
+                 .bounds((this.width - 150) / 2, this.height - 26, 150, 20).build());
+         this.levels.clear();
+         this.switches.clear();
+@@ -135,7 +144,16 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+         this.previous.setVisible(!this.peers.isEmpty());
+         this.next.setVisible(!this.peers.isEmpty());
+         final boolean local = this.peer == null && this.selection != null;
+-        final boolean edit = local && this.original != null && this.original.editable(this.panel);
++        final boolean locked = this.world != null && this.world.locked();
++        final boolean showSettings = local && this.world != null && (this.world.host() || locked);
++        this.settings.setVisible(showSettings);
++        this.done.setX(showSettings ? this.width / 2 - 152 : (this.width - 150) / 2);
++        if (showSettings) {
++            this.settings.active = this.world.host();
++            this.settings.setMessage(Component.translatable(PREFIX + this.world.actionLabel()));
++            this.settings.setTooltip(locked ? Tooltip.create(this.text("options.unlockTemplateWorldOptions.permissionsWarning")) : null);
++        }
++        final boolean edit = local && this.world != null && !locked && this.original != null && this.original.editable(this.panel);
+         for (int i = 0; i < this.levels.size(); i++) {
+             final var button = this.levels.get(i);
+             final var level = PlayerPermissionLevel.values()[i];
+@@ -155,6 +173,37 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+         }
+     }
+ 
++    private Component text(final String key) {
++        return Component.literal(this.owner.get(ResourcePackStorage.class).getTexts().translate(key));
++    }
++
++    private void confirmSetting() {
++        final var expected = this.world;
++        if (expected == null || !expected.host() || connection() != this.owner) return;
++        final boolean unlock = expected.locked();
++        final String key = "options.unlockTemplateWorldOptions";
++        this.minecraft.gui.setScreen(new ConfirmScreen(confirmed -> {
++            if (connection() != this.owner) {
++                this.minecraft.gui.setScreen(null);
++                return;
++            }
++            if (confirmed) {
++                this.owner.getChannel().eventLoop().execute(() -> {
++                    if (!this.owner.getChannel().isActive()) return;
++                    final var packet = PacketWrapper.create(ServerboundBedrockPackets.SIMPLE_EVENT, this.owner);
++                    if (expected.writeRequest(packet, this.owner.get(GameSessionStorage.class), this.abilities())) {
++                        packet.sendToServer(BedrockProtocol.class);
++                    }
++                });
++            }
++            this.minecraft.gui.setScreen(this);
++        }, unlock ? this.text(key) : this.settings.getMessage(),
++                unlock ? this.text(key + ".message") : expected.commands() ? Component.translatable(PREFIX + "disable_warning")
++                        : this.text("options.turnOffAchievements.message"),
++                unlock ? this.text(key + ".ok") : CommonComponents.GUI_YES,
++                unlock ? this.text(key + ".cancel") : CommonComponents.GUI_CANCEL));
++    }
++
+     private void change(final BedrockPlayerPermissions next) {
+         if (this.selection.level() == PlayerPermissionLevel.Operator && next.level() != PlayerPermissionLevel.Operator) {
+             final var expected = this.original;
+@@ -180,6 +229,12 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+             return;
+         }
+         final View snapshot = this.latest;
++        final var settings = this.latestWorld;
++        if (this.world != settings) {
++            this.world = settings;
++            if (settings != null && settings.locked()) this.selection = snapshot == null ? null : snapshot.displayed();
++            this.updateControls();
++        }
+         if (this.original != snapshot) {
+             this.original = snapshot;
+             this.selection = snapshot == null ? null : snapshot.displayed();
+@@ -190,6 +245,9 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+         this.refreshRoster();
+         this.owner.getChannel().eventLoop().execute(() -> {
+             final var abilities = this.abilities();
++            final var settingsSnapshot = BedrockWorldSettings.read(this.owner.get(GameSessionStorage.class), abilities);
++            if (settingsSnapshot == null || this.latestWorld == null || this.latestWorld.source() != abilities
++                    || !this.latestWorld.equals(settingsSnapshot)) this.latestWorld = settingsSnapshot;
+             final var pending = this.owner.get(View.class);
+             final var view = View.read(abilities, pending);
+             if (pending != null && pending != view) this.owner.remove(View.class);
+@@ -239,7 +297,8 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+             this.owner.getChannel().eventLoop().execute(() -> {
+                 if (!this.owner.getChannel().isActive() || this.latest != initial) return;
+                 final var current = this.abilities();
+-                if (current == null) return;
++                final var session = this.owner.get(GameSessionStorage.class);
++                if (current == null || session == null || session.isWorldTemplateOptionLocked()) return;
+                 final var packet = PacketWrapper.create(ServerboundBedrockPackets.REQUEST_PERMISSIONS, this.owner);
+                 if (edited.writeChange(packet, initial, current, this.panel)) {
+                     packet.sendToServer(BedrockProtocol.class);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettings.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a2f46aa999e50d3e4c9aec217a7570ffec4db9c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettings.java
+@@ -0,0 +1,55 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.CommandPermissionLevel;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Subtype;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.jetbrains.annotations.Nullable;
++
++record BedrockWorldSettings(GameSessionStorage session, PlayerAbilities source, boolean host, boolean locked, boolean commands) {
++
++    static @Nullable BedrockWorldSettings read(final GameSessionStorage session, final PlayerAbilities abilities) {
++        if (session == null || abilities == null) return null;
++        final var permission = CommandPermissionLevel.getByValue(abilities.commandPermission());
++        final var player = BedrockPlayerPermissions.snapshot(abilities);
++        final boolean host = (permission == CommandPermissionLevel.Host || permission == CommandPermissionLevel.Owner)
++                && player != null && player.canEditSelf();
++        return new BedrockWorldSettings(session, abilities, host, session.isWorldTemplateOptionLocked(), session.areCommandsEnabled());
++    }
++
++    String actionLabel() {
++        if (this.locked) return this.host ? "unlock" : "locked";
++        return this.commands ? "disable" : "enable";
++    }
++
++    boolean writeRequest(final PacketWrapper packet, final GameSessionStorage session, final PlayerAbilities abilities) {
++        if (!this.host || this.source != abilities || this.session != session || !this.equals(read(session, abilities))) return false;
++        final Subtype action = this.locked ? Subtype.UnlockWorldTemplateSettings
++                : this.commands ? Subtype.DisableCommands : Subtype.EnableCommands;
++        packet.write(BedrockTypes.UNSIGNED_SHORT_LE, action.getValue());
++        return true;
++    }
++}
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+index 0e2b55e4d05505a7604ac8742a16ec8f2032efb6..a7ec6ed0f7283119409ea27ade6264104be4bc7b 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
++++ b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+@@ -1,4 +1,9 @@
+ {
++  "permissions.viafabricplus.unlock": "Unlock World Settings",
++  "permissions.viafabricplus.locked": "Settings Locked",
++  "permissions.viafabricplus.enable": "Activate Cheats",
++  "permissions.viafabricplus.disable": "Deactivate Cheats",
++  "permissions.viafabricplus.disable_warning": "Players will lose access to commands that require cheats.",
+   "permissions.viafabricplus.button": "Permissions",
+   "permissions.viafabricplus.title": "Your player permissions",
+   "permissions.viafabricplus.empty": "Nothing to see here",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettingsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettingsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4aa7ff8138732bd176d499bb2f096b8431017631
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettingsTest.java
+@@ -0,0 +1,90 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import java.util.HexFormat;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.SerializedAbilitiesData_SerializedAbilitiesLayer;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class BedrockWorldSettingsTest {
++
++    @Test
++    void unlockAndCommandRequestsWaitForTheServerToChangeWorldSettings() throws Exception {
++        final var session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++        final var host = player(3);
++        session.setWorldTemplateOptionLocked(true);
++        assertRequest(session, host, "400300");
++        assertTrue(session.isWorldTemplateOptionLocked());
++        session.setWorldTemplateOptionLocked(false);
++        assertRequest(session, host, "400100");
++        assertFalse(session.areCommandsEnabled());
++        session.setCommandsEnabled(true);
++        assertRequest(session, host, "400200");
++        assertTrue(session.areCommandsEnabled());
++    }
++
++    @Test
++    void rejectsNonHostsAndConfirmationsFromAnEarlierPlayerOrWorld() {
++        final var session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++        final var packet = new PacketWrapperImpl(ServerboundBedrockPackets.SIMPLE_EVENT, null, null);
++        final var operator = player(1);
++        assertFalse(BedrockWorldSettings.read(session, operator).writeRequest(packet, session, operator));
++        final var host = player(4);
++        final var choice = BedrockWorldSettings.read(session, host);
++        assertFalse(choice.writeRequest(packet, session, player(4)));
++        assertFalse(choice.writeRequest(packet, mock(GameSessionStorage.class, CALLS_REAL_METHODS), host));
++        session.setWorldTemplateOptionLocked(true);
++        assertFalse(choice.writeRequest(packet, session, host));
++        session.setWorldTemplateOptionLocked(false);
++        host.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base).setAbility(AbilitiesIndex.OperatorCommands, false);
++        assertFalse(choice.writeRequest(packet, session, host));
++    }
++
++    private static PlayerAbilities player(final int permission) {
++        final var player = new PlayerAbilities(41, (byte) 2, (byte) permission);
++        player.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base).setAbility(AbilitiesIndex.OperatorCommands, true);
++        return player;
++    }
++
++    private static void assertRequest(final GameSessionStorage session, final PlayerAbilities player, final String expected) throws Exception {
++        final var packet = new PacketWrapperImpl(ServerboundBedrockPackets.SIMPLE_EVENT, null, null);
++        assertTrue(BedrockWorldSettings.read(session, player).writeRequest(packet, session, player));
++        final var buffer = Unpooled.buffer();
++        try {
++            packet.writeToBuffer(buffer);
++            final byte[] bytes = new byte[buffer.readableBytes()];
++            buffer.readBytes(bytes);
++            assertEquals(expected, HexFormat.of().formatHex(bytes));
++        } finally {
++            buffer.release();
++        }
++    }
++}

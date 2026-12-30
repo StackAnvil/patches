@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:26:24 +0100
+Subject: [PATCH] feat(settings): track the Bedrock world template lock
+
+Keep the protocol 2259 StartGame option lock separate from template provenance. Bedrock 1.26.70.3 handles only SimpleEvent subtype 3 on the client (REA 0x1479d4e00). Ignore malformed events and wait for SetCommandsEnabled before changing command availability.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 663ba003934fe022b52b981ac5ec48b645823ea0..5d1ad670884839c17f8c02dc18fa676bcf87ba62 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -288,7 +288,7 @@ public final class JoinPackets {
+                 wrapper.read(Types.BOOLEAN); // from locked world template
+                 wrapper.read(Types.BOOLEAN); // using msa gamer tags only
+                 wrapper.read(Types.BOOLEAN); // from world template
+-                wrapper.read(Types.BOOLEAN); // world template option locked
++                final boolean worldTemplateOptionLocked = wrapper.read(Types.BOOLEAN); // world template option locked
+                 wrapper.read(Types.BOOLEAN); // only spawn v1 villagers
+                 final boolean personasDisabled = wrapper.read(Types.BOOLEAN);
+                 final boolean customSkinsDisabled = wrapper.read(Types.BOOLEAN);
+@@ -374,6 +374,7 @@ public final class JoinPackets {
+                 gameSession.setChatRestrictionLevel(chatRestrictionLevel);
+                 gameSession.setEmoteChatMuted(emoteChatMuted);
+                 gameSession.setCommandsEnabled(commandsEnabled);
++                gameSession.setWorldTemplateOptionLocked(worldTemplateOptionLocked);
+                 gameSession.setInventoryServerAuthoritative(inventoryServerAuthoritative);
+                 gameSession.setBlockBreakingServerAuthoritative(blockBreakingServerAuthoritative);
+                 gameSession.setSoundServerAuthoritative(soundServerAuthoritative);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+index 22536c97d25bd01a83a2f3e288fbb360d1b3ec16..a79754fc0ac45e3b0158466ce96c2d2286732dd9 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+@@ -31,6 +31,7 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Difficulty;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ShowStoreOfferRedirectType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SimulationType;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Subtype;
+ import net.raphimc.viabedrock.protocol.model.GameRule;
+ import net.raphimc.viabedrock.protocol.provider.StoreOfferProvider;
+ import net.raphimc.viabedrock.protocol.storage.BlobCache;
+@@ -52,6 +53,18 @@ public final class PlayPackets {
+             final String value = wrapper.read(BedrockTypes.STRING);
+             wrapper.user().get(ScriptMessageStorage.class).receive(id, value);
+         });
++        protocol.registerClientbound(ClientboundBedrockPackets.SIMPLE_EVENT, null, wrapper -> {
++            wrapper.cancel();
++            // The command toggles are requests. Only SetCommandsEnabled changes client command state.
++            final byte[] payload = wrapper.read(Types.REMAINING_BYTES);
++            if (payload.length != Short.BYTES) {
++                return;
++            }
++            final int type = Byte.toUnsignedInt(payload[0]) | Byte.toUnsignedInt(payload[1]) << 8;
++            if (Subtype.getByValue(type) == Subtype.UnlockWorldTemplateSettings) {
++                wrapper.user().get(GameSessionStorage.class).setWorldTemplateOptionLocked(false);
++            }
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.SIMULATION_TYPE, null, wrapper -> {
+             wrapper.cancel();
+             final SimulationType type = SimulationType.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 68d69097b38065df414b6d48f750f553143a1948..45e539a3e2aca7d079b27007365e4104c141c41e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -69,6 +69,7 @@ public class GameSessionStorage extends StoredObject {
+     private volatile String richPresenceId;
+     private boolean emoteChatMuted;
+     private boolean commandsEnabled;
++    private boolean worldTemplateOptionLocked;
+     private boolean offhandParity;
+     private boolean inventoryServerAuthoritative;
+     private boolean itemRegistryReceived;
+@@ -301,6 +302,14 @@ public class GameSessionStorage extends StoredObject {
+         this.chatRestrictionLevel = chatRestrictionLevel;
+     }
+ 
++    public boolean isWorldTemplateOptionLocked() {
++        return this.worldTemplateOptionLocked;
++    }
++
++    public void setWorldTemplateOptionLocked(final boolean locked) {
++        this.worldTemplateOptionLocked = locked;
++    }
++
+     public boolean areCommandsEnabled() {
+         return this.commandsEnabled;
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/WorldTemplateSettingsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/WorldTemplateSettingsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..555e67c384ab2cc7fd0d9a431d285b2d61ee7d38
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/WorldTemplateSettingsTest.java
+@@ -0,0 +1,75 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class WorldTemplateSettingsTest {
++
++    private final UserConnection user = mock(UserConnection.class);
++    private final GameSessionStorage session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++
++    @Test
++    void onlyAnExactUnlockEventReleasesTheTemplateWithoutChangingCommandAccess() throws Exception {
++        this.session.setWorldTemplateOptionLocked(true);
++        this.receive(1, 0);
++        assertFalse(this.session.areCommandsEnabled());
++        this.session.setCommandsEnabled(true);
++        this.receive(2, 0);
++        this.receive(3);
++        this.receive(3, 1);
++        this.receive(3, 0, 0);
++        assertTrue(this.session.isWorldTemplateOptionLocked());
++        this.receive(3, 0);
++        assertFalse(this.session.isWorldTemplateOptionLocked());
++        assertTrue(this.session.areCommandsEnabled());
++    }
++
++    private void receive(final int... fields) throws Exception {
++        final var type = ClientboundBedrockPackets.SIMPLE_EVENT;
++        final var protocol = mock(BedrockProtocol.class);
++        PlayPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(type), isNull(), handler.capture());
++        when(this.user.get(GameSessionStorage.class)).thenReturn(this.session);
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            for (int field : fields) {
++                bytes.writeByte(field);
++            }
++            final var packet = new PacketWrapperImpl(type, bytes, this.user);
++            handler.getValue().handle(packet);
++            assertTrue(packet.isCancelled());
++        } finally {
++            bytes.release();
++        }
++    }
++
++}
