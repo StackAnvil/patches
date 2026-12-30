@@ -10,7 +10,7 @@ Keep original native identifiers, descriptors, and component ownership alongside
 
 Carry explicit native air-continuation metadata alongside the item identity. Component presence and built-in subclass defaults differ from Java carrier types. Preserve an explicit false value when replacing an earlier stack's context.
 
-Carry a separate release-on-stop flag for installed `minecraft:shooter` components. A Java carrier can send native use without entering Java active use. The flag lets an integration retain physical release ownership without enabling repeated air use for unrelated items.
+Keep the ammunition identifiers, search flags and `charge_on_draw` setting from installed `minecraft:shooter` components. Mark charging weapons in Java item data and clear the marker when the definition changes. Keep the release-on-stop flag separate. A Java carrier can send native use without entering Java active use. The flag lets an integration retain physical release ownership without enabling repeated air use for unrelated items.
 
 ## Validation and remaining limits
 

@@ -37,6 +37,23 @@ parsed byte at item +0x35. The drink registration at 0x1433befed maps
 to 2 at 0x1434f409f. Event 57 reads that byte at 0x141bc7be0 and
 selects drinking without food crumbs, even for custom items.
 
+On Bedrock 1.26.70.3 with a local 2259 server, survival component
+shooters release with a legacy transaction even when the carrier item
+does not start a Java use animation. A plain shot from slot 8 sent an
+82-byte release debiting the arrows. With charge_on_draw the release
+was 203 bytes and stored chargedItem on the held weapon after the
+ammunition debit. Read the current registered ammunition descriptors
+and preserve their inventory search flags. Commit the resulting stacks
+after sending the request. The server can accept without a slot echo.
+
+Offhand ammunition contributes slot 1 in the offhand request, without
+an inventory action. The same fixture produced 164 bytes for charging
+and 41 for shooting directly. The main inventory remained unchanged.
+
+A final arrow leaves no request slot. With no remaining slot, use ID
+zero even when an inventory action still removes the arrow. Preserve
+charge_on_draw for the client that handles actor event 74.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index d42eec497e03edbb78b9e1e7d93857b961e33c7a..19c6134442e2c9450297d6dc845cff24a2d598d3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -380,7 +397,7 @@ index c79fd1d6e8b1eadb990d791022f65d3ca2d62db6..d60be95cbe273a170f9a3dc398a35627
                      entity.playSound(sound);
                      if (!"eat".equals(sound)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec343452989 100644
+index 689909f0c9212d43365bccaa31459ce73c0e84fd..846301fd564498c4d8a6ed6ac74a6c7ffaa91078 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -50,16 +50,20 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -418,7 +435,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
  
      private InteractionPackets() {
      }
-@@ -87,23 +98,12 @@ public final class InteractionPackets {
+@@ -87,26 +98,17 @@ public final class InteractionPackets {
  
          if (action == PlayerActionAction.RELEASE_USE_ITEM) {
              final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
@@ -440,22 +457,37 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
 -                            HandSlot.Mainhand
 -                    )
 -            );
-+            final BedrockInventoryTransaction transaction = releaseItemUse(clientPlayer, wrapper.user().get(InventoryTracker.class));
++            final var tracker = wrapper.user().get(InventoryTracker.class);
++            final ShooterRelease prediction = releaseItemUse(clientPlayer, tracker);
              final PacketWrapper transactionPacket = PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, wrapper.user());
-             transactionPacket.write(transactionRewriter.getInventoryTransactionType(), transaction);
+-            transactionPacket.write(transactionRewriter.getInventoryTransactionType(), transaction);
++            transactionPacket.write(transactionRewriter.getInventoryTransactionType(), prediction.transaction());
              transactionPacket.sendToServer(BedrockProtocol.class);
-@@ -139,6 +139,21 @@ public final class InteractionPackets {
++            prediction.commit(wrapper.user(), tracker);
+             return true;
+         }
+ 
+@@ -139,6 +141,30 @@ public final class InteractionPackets {
          return true;
      }
  
-+    static BedrockInventoryTransaction releaseItemUse(final ClientPlayerEntity player, final InventoryTracker inventory) {
++    static ShooterRelease releaseItemUse(final ClientPlayerEntity player, final InventoryTracker inventory) {
 +        // Java releases the current use without sending the hand again.
 +        final InteractionHand hand = player.itemUseHand();
 +        player.setItemUseHand(InteractionHand.MAIN_HAND);
-+        return new BedrockInventoryTransaction(0, null, null, ComplexInventoryTransaction_Type.ItemReleaseTransaction,
-+                new InventoryTransactionData.ReleaseItemTransactionData(ItemReleaseActionType.Release,
-+                        inventory.getInventoryContainer().getSelectedHotbarSlot(), itemInHand(inventory, hand), player.position(),
-+                        hand == InteractionHand.OFF_HAND ? HandSlot.Offhand : HandSlot.Mainhand));
++        final var release = new InventoryTransactionData.ReleaseItemTransactionData(ItemReleaseActionType.Release,
++                inventory.getInventoryContainer().getSelectedHotbarSlot(), itemInHand(inventory, hand), player.position(),
++                hand == InteractionHand.OFF_HAND ? HandSlot.Offhand : HandSlot.Mainhand);
++        if (hand == InteractionHand.MAIN_HAND && player.javaGameMode() == GameMode.SURVIVAL) {
++            final ItemRewriter items = player.user().get(ItemRewriter.class);
++            if (items != null) {
++                final var predicted = ShooterRelease.predict(items.getItemRegistry(), inventory, release);
++                if (predicted != null) {
++                    return predicted;
++                }
++            }
++        }
++        return new ShooterRelease(new BedrockInventoryTransaction(0, null, null, ComplexInventoryTransaction_Type.ItemReleaseTransaction, release), null);
 +    }
 +
 +    private static BedrockItem itemInHand(final InventoryTracker inventory, final InteractionHand hand) {
@@ -466,7 +498,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
      static BedrockInventoryTransaction dropTransaction(
              final BedrockItem currentItem, final int hotbarSlot, final boolean dropAll) {
          final BedrockItem droppedItem = currentItem.copy();
-@@ -290,6 +305,30 @@ public final class InteractionPackets {
+@@ -290,6 +316,30 @@ public final class InteractionPackets {
          }
      }
  
@@ -497,7 +529,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
      private static PlayerEntity remoteExit(final EntityTracker tracker, final EntityLink link) {
          if (link.type() != ActorLinkType.None || (!link.immediate() && !link.riderInitiated())) {
              return null;
-@@ -321,15 +360,12 @@ public final class InteractionPackets {
+@@ -321,15 +371,12 @@ public final class InteractionPackets {
              final float yaw = wrapper.read(Types.FLOAT); // yaw
              final float pitch = wrapper.read(Types.FLOAT); // pitch
  
@@ -514,7 +546,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
              final ClientPlayerEntity clientPlayer = entityTracker.getClientPlayer();
              final ItemRewriter itemRewriter = wrapper.user().get(ItemRewriter.class);
              final String itemIdentifier = itemRewriter.itemIdentifier(usedItem);
-@@ -354,8 +390,43 @@ public final class InteractionPackets {
+@@ -354,8 +401,43 @@ public final class InteractionPackets {
                      sendUseItemOnBlock(wrapper.user(), hit.position(), hit.face(), hit.click(), false, sequence);
                  }
              }
@@ -559,7 +591,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
              if (transaction == null) {
                  wrapper.cancel();
                  if (hand == InteractionHand.OFF_HAND && !"minecraft:shield".equals(itemIdentifier)) {
-@@ -363,6 +434,9 @@ public final class InteractionPackets {
+@@ -363,6 +445,9 @@ public final class InteractionPackets {
                  }
                  return;
              }
@@ -569,7 +601,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
              wrapper.write(inventoryTransactionRewriter.getInventoryTransactionType(), transaction);
          });
  
-@@ -419,8 +493,7 @@ public final class InteractionPackets {
+@@ -419,8 +504,7 @@ public final class InteractionPackets {
              wrapper.cancel();
              final BedrockInventoryTransaction inventoryTransaction = wrapper.read(inventoryTransactionRewriter.getInventoryTransactionType());
  
@@ -579,7 +611,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
                  return;
              }
  
-@@ -449,14 +522,39 @@ public final class InteractionPackets {
+@@ -449,15 +533,40 @@ public final class InteractionPackets {
                  PacketFactory.sendJavaContainerSetContent(wrapper.user(), container);
              });
  
@@ -597,8 +629,8 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
 +                final PacketWrapper stop = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper.user());
 +                stop.write(Types.STRING, ITEM_USE_STOP_CHANNEL);
 +                stop.send(BedrockProtocol.class);
-+            }
-+        });
+             }
+         });
 +        protocol.registerClientbound(ClientboundBedrockPackets.COMPLETED_USING_ITEM, ClientboundPackets26_4.ENTITY_EVENT, wrapper -> {
 +            final short usedItemId = wrapper.read(BedrockTypes.SHORT_LE);
 +            final int useMethod = wrapper.read(BedrockTypes.INT_LE);
@@ -612,7 +644,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
 +                // A late completion must not end another use or discard a queued restart.
 +                wrapper.cancel();
 +                return;
-             }
++            }
 +            final InventoryTracker inventory = wrapper.user().get(InventoryTracker.class);
 +            final BedrockItem heldItem = itemInHand(inventory, player.itemUseHand());
 +            if (heldItem.isEmpty() || heldItem.identifier() != usedItemId) {
@@ -623,10 +655,11 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
 +            player.setItemUseHand(InteractionHand.MAIN_HAND);
 +            wrapper.write(Types.INT, player.javaId());
 +            wrapper.write(Types.BYTE, EntityEvent.USE_ITEM_COMPLETE.getValue());
-         });
++        });
          protocol.registerClientbound(ClientboundBedrockPackets.SET_ENTITY_LINK, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-@@ -477,6 +575,17 @@ public final class InteractionPackets {
+             final EntityLink link = wrapper.read(BedrockTypes.ENTITY_LINK);
+@@ -477,6 +586,17 @@ public final class InteractionPackets {
  
      }
  
@@ -644,7 +677,7 @@ index 689909f0c9212d43365bccaa31459ce73c0e84fd..42feea621d26770626cc6f99bd179ec3
      static void sendPassengerUpdates(final PacketWrapper source, final EntityTracker entityTracker) {
          for (Entity vehicle : entityTracker.drainPassengerUpdates()) {
              PlayerActionPacketFactory.sendJavaSetPassengers(source.user(), vehicle);
-@@ -485,18 +594,23 @@ public final class InteractionPackets {
+@@ -485,18 +605,23 @@ public final class InteractionPackets {
  
      static BedrockInventoryTransaction beginItemUse(final ClientPlayerEntity player,
              final InteractionHand hand, final int hotbarSlot, final BedrockItem item,
@@ -685,6 +718,169 @@ index 5a2107756b1a293dc9209dfb38beedd7c6dd4361..c4be76b0673a418e2f488136eb5e9b9c
                      wrapper.user()
                              .get(InventoryTracker.class)
                              .getInventoryContainer()
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ShooterRelease.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ShooterRelease.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..21e30b9c3831e40b70ce1ca1e0eee29c8b00b7bb
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ShooterRelease.java
+@@ -0,0 +1,157 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import net.raphimc.viabedrock.api.model.container.Container;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ComplexInventoryTransaction_Type;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerID;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceFlags;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceType;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.ItemRegistry;
++import net.raphimc.viabedrock.protocol.model.ItemShooterProperties;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryActionData;
++import net.raphimc.viabedrock.protocol.model.inventory.InventorySource;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
++import net.raphimc.viabedrock.protocol.model.inventory.LegacySetItemSlotData;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++
++import java.util.ArrayList;
++import java.util.List;
++
++record ShooterRelease(BedrockInventoryTransaction transaction, BedrockItem offhandRemaining) {
++
++    void commit(final UserConnection user, final InventoryTracker inventory) {
++        if (this.transaction.actions() != null) {
++            for (final var action : this.transaction.actions()) {
++                final var container = inventory.getInventoryContainer();
++                final BedrockItem remaining = action.toItem().copy();
++                remaining.setNetId(container.getItem(action.slot()).netId());
++                publish(user, container, action.slot(), remaining);
++            }
++        }
++        if (this.offhandRemaining != null) {
++            publish(user, inventory.getOffhandContainer(), 0, this.offhandRemaining);
++        }
++    }
++
++    private static void publish(final UserConnection user, final Container container, final int slot, final BedrockItem item) {
++        container.setItem(slot, item.isEmpty() ? BedrockItem.empty() : item);
++        final var packet = PacketWrapper.create(ClientboundPackets26_4.CONTAINER_SET_SLOT, user);
++        packet.write(Types.VAR_INT, (int) container.javaContainerId());
++        packet.write(Types.VAR_INT, 0);
++        packet.write(Types.SHORT, (short) container.javaSlot(slot));
++        packet.write(VersionedTypes.V26_4.item, container.getJavaItem(slot));
++        packet.send(BedrockProtocol.class);
++    }
++
++    static ShooterRelease predict(final ItemRegistry registry, final InventoryTracker inventory,
++                                               final InventoryTransactionData.ReleaseItemTransactionData release) {
++        final BedrockItem weapon = release.itemInHand();
++        final ItemShooterProperties shooter = registry.airUseProperties(weapon).shooter();
++        if (shooter == null || weapon.tag() != null && weapon.tag().get("chargedItem") != null) {
++            return null;
++        }
++        final int held = inventory.getInventoryContainer().getSelectedHotbarSlot();
++        for (final var ammo : shooter.ammunition()) {
++            if (ammo.offhand()) {
++                final BedrockItem stack = inventory.getOffhandContainer().getItem(0);
++                if (!stack.isEmpty() && ammo.identifier().equals(registry.identifier(stack))) {
++                    return consume(inventory, release, shooter.chargeOnDraw(), held, stack, ammo.identifier(), 0, true);
++                }
++            }
++            if (ammo.inventory()) {
++                final var container = inventory.getInventoryContainer();
++                for (int slot = 0; slot < container.size(); slot++) {
++                    if (slot == held) {
++                        continue;
++                    }
++                    final BedrockItem stack = container.getItem(slot);
++                    if (!stack.isEmpty() && ammo.identifier().equals(registry.identifier(stack))) {
++                        return consume(inventory, release, shooter.chargeOnDraw(), held, stack, ammo.identifier(), slot, false);
++                    }
++                }
++            }
++        }
++        return null;
++    }
++
++    private static ShooterRelease consume(final InventoryTracker inventory, final InventoryTransactionData.ReleaseItemTransactionData release,
++                                                       final boolean charge, final int held, final BedrockItem stack, final String identifier,
++                                                       final int slot, final boolean offhand) {
++        final List<InventoryActionData> actions = new ArrayList<>();
++        final List<LegacySetItemSlotData> slots = new ArrayList<>();
++        // Only nonempty destinations contribute request slots. The offhand has no inventory action.
++        final boolean remains = stack.amount() > 1;
++        if (offhand && remains) {
++            slots.add(new LegacySetItemSlotData(ContainerEnumName.OffhandContainer, new byte[]{1}));
++        }
++        if (!offhand) {
++            final BedrockItem before = stack.copy();
++            before.setNetId(null);
++            final BedrockItem after = before.copy();
++            after.setAmount(after.amount() - 1);
++            actions.add(new InventoryActionData(source(), slot, before, after.amount() > 0 ? after : BedrockItem.empty()));
++        }
++        if (charge || !offhand && remains) {
++            final byte[] indices = !offhand && remains
++                    ? charge ? new byte[]{(byte) slot, (byte) held} : new byte[]{(byte) slot}
++                    : new byte[]{(byte) held};
++            slots.add(new LegacySetItemSlotData(ContainerEnumName.InventoryContainer, indices));
++        }
++        if (charge) {
++            final CompoundTag projectile = new CompoundTag();
++            projectile.putByte("Count", (byte) 1);
++            projectile.putShort("Damage", stack.data());
++            projectile.putString("Name", identifier);
++            projectile.putBoolean("WasPickedUp", stack.wasPickedUp());
++            if (stack.tag() != null && !stack.tag().isEmpty()) {
++                projectile.put("tag", stack.tag().copy());
++            }
++            final BedrockItem weapon = release.itemInHand().copy();
++            weapon.setNetId(null);
++            final BedrockItem loaded = weapon.copy();
++            if (loaded.tag() == null) {
++                loaded.setTag(new CompoundTag());
++            }
++            loaded.tag().put("chargedItem", projectile);
++            actions.add(new InventoryActionData(source(), held, weapon, loaded));
++        }
++        final BedrockItem offhandRemaining = offhand ? stack.copy() : null;
++        if (offhandRemaining != null) {
++            offhandRemaining.setAmount(stack.amount() - 1);
++        }
++        return new ShooterRelease(new BedrockInventoryTransaction(slots.isEmpty() ? 0 : inventory.nextLegacyRequestId(), slots, actions,
++                ComplexInventoryTransaction_Type.ItemReleaseTransaction, release), offhandRemaining);
++    }
++
++    private static InventorySource source() {
++        return new InventorySource(InventorySourceType.Container_Inventory,
++                ContainerID.CONTAINER_ID_INVENTORY.getValue(), InventorySourceFlags.No_Flag);
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
 index 3bb8432cb7a6c254efbca86517561289eb6a9ef2..2005bfa6b9e69579301503947908b101f827d7bb 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
@@ -1648,6 +1844,133 @@ index 0000000000000000000000000000000000000000..e0dc492ef307c6d7787ea1019c3c1720
 +            mapping.applyType(packet);
 +            mapping.handler().handle(packet);
 +        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ShooterReleaseTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ShooterReleaseTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..da6608a92853bad591e7045a2d66e4fba3314303
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ShooterReleaseTest.java
+@@ -0,0 +1,121 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
++import net.raphimc.viabedrock.api.model.container.player.OffhandContainer;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.HandSlot;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemReleaseActionType;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemVersion;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.ItemEntry;
++import net.raphimc.viabedrock.protocol.model.ItemRegistry;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class ShooterReleaseTest {
++
++    @Test
++    void chargeStoresOneArrowAndDebitsTheSourceBeforeTheWeaponWithoutChangingLiveStacks() {
++        final InventoryTracker inventory = mock(InventoryTracker.class);
++        final var main = mock(InventoryContainer.class);
++        when(inventory.getInventoryContainer()).thenReturn(main);
++        final var offhand = mock(OffhandContainer.class);
++        when(inventory.getOffhandContainer()).thenReturn(offhand);
++        when(offhand.getItem(0)).thenReturn(BedrockItem.empty());
++        when(inventory.nextLegacyRequestId()).thenReturn(-10);
++        when(main.getSelectedHotbarSlot()).thenReturn((byte) 0);
++        when(main.size()).thenReturn(9);
++        when(main.getItem(anyInt())).thenReturn(BedrockItem.empty());
++        final var arrows = new BedrockItem(301, (short) 0, (byte) 4);
++        arrows.setNetId(57);
++        when(main.getItem(8)).thenReturn(arrows);
++        final var weapon = new BedrockItem(302);
++        final var release = new InventoryTransactionData.ReleaseItemTransactionData(ItemReleaseActionType.Release,
++                0, weapon, Position3f.ZERO, HandSlot.Mainhand);
++
++        final var prediction = ShooterRelease.predict(registry(true), inventory, release).transaction();
++        assertEquals(-10, prediction.legacyRequestId());
++        assertArrayEquals(new byte[]{8, 0}, prediction.legacySlots().getFirst().slots());
++        assertEquals(2, prediction.actions().size());
++        final var debit = prediction.actions().getFirst();
++        assertEquals(8, debit.slot());
++        assertEquals(3, debit.toItem().amount());
++        assertNull(debit.fromItem().netId());
++        final var loaded = prediction.actions().getLast().toItem();
++        final CompoundTag projectile = loaded.tag().getCompoundTag("chargedItem");
++        assertEquals("minecraft:arrow", projectile.getString("Name"));
++        assertEquals(1, projectile.getByte("Count"));
++        assertEquals(4, arrows.amount());
++        assertEquals(57, arrows.netId());
++        assertNull(weapon.tag());
++
++        when(offhand.getItem(0)).thenReturn(arrows);
++        final var offhandRelease = ShooterRelease.predict(registry(true), inventory, release);
++        assertEquals(3, offhandRelease.offhandRemaining().amount());
++        assertEquals(57, offhandRelease.offhandRemaining().netId());
++        final var chargedOffhand = offhandRelease.transaction();
++        assertEquals(ContainerEnumName.OffhandContainer, chargedOffhand.legacySlots().getFirst().container());
++        assertArrayEquals(new byte[]{1}, chargedOffhand.legacySlots().getFirst().slots());
++        assertArrayEquals(new byte[]{0}, chargedOffhand.legacySlots().getLast().slots());
++        assertEquals(1, chargedOffhand.actions().size());
++        assertEquals(0, chargedOffhand.actions().getFirst().slot());
++        assertTrue(ShooterRelease.predict(registry(false), inventory, release).transaction().actions().isEmpty());
++
++        when(offhand.getItem(0)).thenReturn(BedrockItem.empty());
++        arrows.setAmount(1);
++        final var immediate = ShooterRelease.predict(registry(false), inventory, release).transaction();
++        assertTrue(immediate.legacySlots().isEmpty());
++        assertEquals(0, immediate.legacyRequestId());
++        assertArrayEquals(new byte[]{0}, ShooterRelease.predict(registry(true), inventory, release).transaction().legacySlots().getFirst().slots());
++        assertTrue(immediate.actions().getFirst().toItem().isEmpty());
++        assertEquals(1, immediate.actions().size());
++        when(main.getItem(8)).thenReturn(BedrockItem.empty());
++        assertNull(ShooterRelease.predict(registry(false), inventory, release));
++    }
++
++    private static ItemRegistry registry(final boolean charge) {
++        final var item = new CompoundTag();
++        item.putString("name", "minecraft:arrow");
++        final var ammo = new CompoundTag();
++        ammo.put("item", item);
++        ammo.putBoolean("search_inventory", true);
++        ammo.putBoolean("use_offhand", true);
++        final var shooter = new CompoundTag();
++        shooter.put("ammunition", new ListTag<>(List.of(ammo)));
++        shooter.putBoolean("charge_on_draw", charge);
++        final var components = new CompoundTag();
++        components.put("minecraft:shooter", shooter);
++        final var data = new CompoundTag();
++        data.put("components", components);
++        return new ItemRegistry(new ItemEntry[]{
++            new ItemEntry("minecraft:arrow", 301, false, ItemVersion.None, new CompoundTag()),
++            new ItemEntry("test:shooter", 302, true, ItemVersion.DataDriven, data)});
 +    }
 +
 +}

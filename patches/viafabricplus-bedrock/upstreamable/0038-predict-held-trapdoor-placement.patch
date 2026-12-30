@@ -20,6 +20,13 @@ On a local 1.26.71.1 server, releasing early sent one release. Finishing
 first did not. Advance these uses on simulation ticks, including on
 Java carriers that have no native Java use animation.
 
+On Bedrock 1.26.70.3 a component shooter with charge_on_draw receives
+event 74 after release. With either offhand or inventory arrows the
+first new press sent nothing, and the next press fired once. The native
+pending-input path at 0x1420e1ad6 clears the pending use on completion.
+Keep that pending press local to the same slot and definition. A signal
+received during a crossbow hold still expires on release.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index c250363b97b00f2985013fc0e6d87a916304469a..098d4981aef41cd40e8ba2ddfa09b607c34cdb7e 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -465,10 +472,10 @@ index 0000000000000000000000000000000000000000..3175154554b19273a9c8d16ba32c1e59
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..074763d7892cf3187b501ba8ff739404f9bc9150
+index 0000000000000000000000000000000000000000..aaaeeac21188b8e4c70c54705879330b2de4f217
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,462 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -562,9 +569,17 @@ index 0000000000000000000000000000000000000000..074763d7892cf3187b501ba8ff739404
 +            ClientPlayNetworking.registerReceiver(ChargeFinishedPayload.TYPE, (payload, context) -> {
 +                final var player = client.player;
 +                if (client.getConnection() != listener || player == null || player.getId() != payload.playerId()
-+                        || !bedrockConnection() || !client.options.keyUse.isDown()
-+                        || !(player.getMainHandItem().getItem() instanceof CrossbowItem)) return;
-+                INPUT.finishCrossbowCharge();
++                        || !bedrockConnection()) return;
++                final ItemStack item = player.getMainHandItem();
++                if (item.getItem() instanceof CrossbowItem) {
++                    if (client.options.keyUse.isDown()) INPUT.finishCrossbowCharge();
++                    return;
++                }
++                final var data = item.get(DataComponents.CUSTOM_DATA);
++                if (data != null && data.copyTag().getBooleanOr(ItemDataRewriter.BEDROCK_CHARGE_ON_DRAW_TAG, false)) {
++                    INPUT.finishComponentCharge(player.getInventory().getSelectedSlot(), BedrockItemMetadata.get(data).identifier(),
++                            client.options.keyUse.isDown());
++                }
 +            });
 +        });
 +        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> reset());
@@ -725,8 +740,11 @@ index 0000000000000000000000000000000000000000..074763d7892cf3187b501ba8ff739404
 +    /** A held repeat cannot fire the crossbow its hold loaded; a fresh press can. */
 +    public static boolean admitsUse(final boolean freshPress) {
 +        final var player = Minecraft.getInstance().player;
-+        return !bedrockConnection() || player == null
-+            || INPUT.admitsHeldUse(freshPress, player.getMainHandItem().getItem() instanceof CrossbowItem);
++        if (!bedrockConnection() || player == null) return true;
++        final var item = player.getMainHandItem();
++        if (INPUT.hasComponentCharge() && INPUT.consumeComponentCharge(player.getInventory().getSelectedSlot(),
++                BedrockItemMetadata.get(item.get(DataComponents.CUSTOM_DATA)).identifier())) return false;
++        return INPUT.admitsHeldUse(freshPress, item.getItem() instanceof CrossbowItem);
 +    }
 +
 +    public static boolean repeatsFromFrames() {
@@ -754,6 +772,10 @@ index 0000000000000000000000000000000000000000..074763d7892cf3187b501ba8ff739404
 +        final var client = Minecraft.getInstance();
 +        final boolean down = client.options.keyUse.isDown();
 +        final var player = client.player;
++        if (INPUT.hasComponentCharge()) {
++            INPUT.checkComponentCharge(player == null ? -1 : player.getInventory().getSelectedSlot(),
++                    player == null ? null : BedrockItemMetadata.get(player.getMainHandItem().get(DataComponents.CUSTOM_DATA)).identifier());
++        }
 +        INPUT.observeCrossbowUse(player != null && player.isUsingItem() && player.getUseItem().getItem() instanceof CrossbowItem);
 +        if (!down) {
 +            stopItemUse(client);
@@ -964,10 +986,10 @@ index 0000000000000000000000000000000000000000..69199387f64d8c1c935a7dc04c0bf6a9
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUseState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUseState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..07f41861580cf4a9c569c610a70346853bf51551
+index 0000000000000000000000000000000000000000..010178a0f30959d68d25ab86446de7f042a3991b
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUseState.java
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,300 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1018,6 +1040,9 @@ index 0000000000000000000000000000000000000000..07f41861580cf4a9c569c610a7034685
 +    private boolean heldRepeat;
 +    private boolean loadingCrossbow;
 +    private boolean loadedCrossbowHold;
++    private int chargeSlot;
++    private String chargeDefinition;
++    private boolean awaitingChargePress;
 +
 +    public boolean canAttempt(final long now) {
 +        return this.remainingUseTicks == 0 && (!this.airAttempted || now - this.airStartedAt > AIR_DELAY_NANOS);
@@ -1228,7 +1253,29 @@ index 0000000000000000000000000000000000000000..07f41861580cf4a9c569c610a7034685
 +        return freshPress || !holdingCrossbow || !this.loadedCrossbowHold;
 +    }
 +
++    /** A component shooter finishes on release, so its completion can precede the next use. */
++    public void finishComponentCharge(final int slot, final String definition, final boolean down) {
++        this.chargeSlot = slot;
++        this.chargeDefinition = definition;
++        this.awaitingChargePress = !down;
++    }
++
++    public boolean hasComponentCharge() {
++        return this.chargeDefinition != null;
++    }
++
++    public void checkComponentCharge(final int slot, final String definition) {
++        if (this.chargeDefinition != null && (this.chargeSlot != slot || !this.chargeDefinition.equals(definition))) this.chargeDefinition = null;
++    }
++
++    public boolean consumeComponentCharge(final int slot, final String definition) {
++        this.checkComponentCharge(slot, definition);
++        this.awaitingChargePress = false;
++        return this.hasComponentCharge();
++    }
++
 +    public void release() {
++        if (!this.awaitingChargePress) this.chargeDefinition = null;
 +        this.airActive = false;
 +        this.offhandFood = false;
 +        this.loadingCrossbow = false;
@@ -1237,6 +1284,7 @@ index 0000000000000000000000000000000000000000..07f41861580cf4a9c569c610a7034685
 +    }
 +
 +    public void clear() {
++        this.awaitingChargePress = false;
 +        this.release();
 +        this.airAttempted = false;
 +        this.clearRelease();
@@ -1826,10 +1874,10 @@ index 0000000000000000000000000000000000000000..6a884f27b7707c5dcb109137bc66f512
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/ItemUseStateTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/ItemUseStateTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4227d80c5c3fc5b3a2d6046e6702e7750ae5d2f9
+index 0000000000000000000000000000000000000000..73940c8f39019910c7906ca46a0cb7847cb461df
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/ItemUseStateTest.java
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,507 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1863,6 +1911,29 @@ index 0000000000000000000000000000000000000000..4227d80c5c3fc5b3a2d6046e6702e775
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +final class ItemUseStateTest {
++    @Test
++    void componentChargeAfterReleaseConsumesOnePressAndNeverTransfersAcrossSlots() {
++        final var state = new ItemUseState();
++        state.finishComponentCharge(0, "test:launcher", false);
++        state.release();
++        assertTrue(state.consumeComponentCharge(0, "test:launcher"));
++        assertTrue(state.consumeComponentCharge(0, "test:launcher"));
++        state.release();
++        assertFalse(state.consumeComponentCharge(0, "test:launcher"));
++
++        state.finishComponentCharge(0, "test:launcher", false);
++        state.checkComponentCharge(1, "test:launcher");
++        assertFalse(state.consumeComponentCharge(0, "test:launcher"));
++        state.finishComponentCharge(0, "test:launcher", false);
++        assertFalse(state.consumeComponentCharge(0, "test:other"));
++        state.finishComponentCharge(0, "test:launcher", true);
++        state.release();
++        assertFalse(state.hasComponentCharge());
++        state.finishComponentCharge(0, "test:launcher", false);
++        state.clear();
++        assertFalse(state.hasComponentCharge());
++    }
++
 +    @Test
 +    void serverChargeStopsRepeatsBeforeLocalUseEndsAndReleaseRetiresBothSignals() {
 +        final var state = new ItemUseState();
