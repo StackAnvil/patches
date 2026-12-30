@@ -82,6 +82,18 @@ final class MapPixelsTest {
     }
 
     @Test
+    void shadesDeadCoralFansAcrossAChangeInElevation() {
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 0 || z < -1 || z > 1) return Float.NaN;
+            colors[0] = MapPixels.color("dead_horn_coral_fan");
+            return z < 0 ? 116 : 121;
+        });
+        assertEquals(0xFF4C4C4C, pixels[64 * 128 + 64]);
+        assertEquals(0xFF414141, pixels[65 * 128 + 64]);
+    }
+
+    @Test
     void paintsACandleButLooksThroughTheSameCandleOnCake() {
         final int[] pixels = new int[128 * 128];
         MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {

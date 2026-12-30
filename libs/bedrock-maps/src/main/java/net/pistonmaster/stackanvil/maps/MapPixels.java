@@ -402,8 +402,8 @@ public final class MapPixels {
                     "petrified_oak_slab", "smithing_table", "standing_banner", "standing_sign", "stripped_oak_log",
                     "stripped_oak_wood", "trapdoor", "trapped_chest", "wooden_pressure_plate" -> 0x48778F;
             case "acacia_wood", "dead_brain_coral_wall_fan", "dead_bubble_coral_wall_fan", "dead_fire_coral_wall_fan",
-                    "dead_horn_coral_wall_fan", "dead_tube_coral_block", "dead_tube_coral_wall_fan", "dried_ghast",
-                    "gray_candle", "gray_carpet", "gray_concrete", "gray_glazed_terracotta", "gray_shulker_box",
+                    "dead_horn_coral_fan", "dead_horn_coral_wall_fan", "dead_tube_coral_block", "dead_tube_coral_wall_fan",
+                    "dried_ghast", "gray_candle", "gray_carpet", "gray_concrete", "gray_glazed_terracotta", "gray_shulker_box",
                     "gray_stained_glass", "gray_wool", "hard_gray_stained_glass", "stripped_acacia_wood",
                     "tinted_glass" -> 0x4C4C4C;
             case "brown_mushroom_block", "coarse_dirt", "dirt", "dirt_with_roots", "farmland", "granite",
