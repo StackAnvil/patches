@@ -29,6 +29,11 @@ apart. All four flag values from 0 to 3 retained water. A glass
 replacement between water and the fence left the fence dry. An
 explicit extra-layer clear after placement drained every fence.
 
+Protocol 2259 UpdateSubChunkBlocksChangedInfo ends after its
+standard and extra vectors. Reject truncation and trailing bytes
+before mutating either layer. A malformed second vector must not
+leave a valid primary change in the world or pending queue.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java b/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java
 index e7f09b4bdec633e9718f61931aab17b75f501733..2ee436724ba5332892fed5246f62af7bb4f4dfca 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java
@@ -139,10 +144,18 @@ index 5b71fd9d97f57332b9747914d071ca60adcb5b22..2c174cfd4dbb1530675155707673e359
          return this.javaPreWaterloggedBlockStates;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index 6776cd39064f41584c40d56a76cb9eda3252950f..733b6fc44cca444cb450e28211dfe156f40db4cc 100644
+index 6776cd39064f41584c40d56a76cb9eda3252950f..94546ef5c7e9e96609717a53dfad8c56cbb42036 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-@@ -81,6 +81,7 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -32,6 +32,7 @@ import com.viaversion.viaversion.api.protocol.packet.State;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+ import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.util.Key;
+ import com.viaversion.viaversion.libs.fastutil.ints.IntObjectPair;
+ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+@@ -81,6 +82,7 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  import java.nio.charset.StandardCharsets;
  import java.util.ArrayList;
  import java.util.HashMap;
@@ -150,7 +163,7 @@ index 6776cd39064f41584c40d56a76cb9eda3252950f..733b6fc44cca444cb450e28211dfe156
  import java.util.List;
  import java.util.OptionalLong;
  import java.util.Map;
-@@ -288,7 +289,7 @@ public final class WorldPackets {
+@@ -288,7 +290,7 @@ public final class WorldPackets {
                      try {
                          for (int i = 0; i < sectionCount; i++) {
                              sections[i].mergeWith(chunkTracker.handleBlockPalette(BedrockTypes.CHUNK_SECTION.read(dataBuf))); // chunk section
@@ -159,21 +172,38 @@ index 6776cd39064f41584c40d56a76cb9eda3252950f..733b6fc44cca444cb450e28211dfe156
                          }
                          if (gameSession.getBedrockVanillaVersion().isLowerThan("1.18.0")) {
                              final byte[] biomeData = new byte[256];
-@@ -478,10 +479,9 @@ public final class WorldPackets {
-             blockUpdatesArray[0] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // standard blocks
-             blockUpdatesArray[1] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // extra blocks
+@@ -472,16 +474,22 @@ public final class WorldPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_SUB_CHUNK_BLOCKS, null, wrapper -> {
+             wrapper.cancel(); // Need multiple packets because offsets can go over chunk boundaries
+-            final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
+-            wrapper.read(BedrockTypes.BLOCK_POSITION); // position | Seems to be unused by the Bedrock client
+             final BlockChangeEntry[][] blockUpdatesArray = new BlockChangeEntry[2][];
+-            blockUpdatesArray[0] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // standard blocks
+-            blockUpdatesArray[1] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // extra blocks
++            try {
++                wrapper.read(BedrockTypes.BLOCK_POSITION); // Entries carry absolute block positions.
++                blockUpdatesArray[0] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // standard blocks
++                blockUpdatesArray[1] = wrapper.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY); // extra blocks
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                return;
++            }
  
 -            final Map<BlockPosition, List<BlockChangeRecord>> blockChanges = new HashMap<>();
 -            final Map<BlockPosition, BlockEntity> blockEntities = new HashMap<>();
 -            final List<BlockPosition> changedPositions = new ArrayList<>();
 -            for (int layer = 0; layer < blockUpdatesArray.length; layer++) {
++            final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
 +            // Bedrock applies extras before standard blocks. Java needs one final state per position.
 +            final Map<BlockPosition, IntObjectPair<BlockEntity>> updates = new LinkedHashMap<>();
 +            for (int layer = blockUpdatesArray.length - 1; layer >= 0; layer--) {
                  for (BlockChangeEntry entry : blockUpdatesArray[layer]) {
                      final boolean removedJukebox = layer == 0 && isJukebox(chunkTracker.getJavaBlockState(entry.position()));
                      final IntObjectPair<BlockEntity> remappedBlock = chunkTracker.handleBlockChange(entry.position(), layer, entry.blockState());
-@@ -491,29 +491,21 @@ public final class WorldPackets {
+@@ -491,29 +499,21 @@ public final class WorldPackets {
                      if (removedJukebox && !isJukebox(remappedBlock.keyInt())) {
                          WorldEffectPackets.stopJukeboxSong(wrapper.user(), entry.position());
                      }
@@ -214,7 +244,7 @@ index 6776cd39064f41584c40d56a76cb9eda3252950f..733b6fc44cca444cb450e28211dfe156
  
              for (Map.Entry<BlockPosition, List<BlockChangeRecord>> entry : blockChanges.entrySet()) {
                  final BlockPosition chunkPosition = entry.getKey();
-@@ -525,12 +517,15 @@ public final class WorldPackets {
+@@ -525,12 +525,15 @@ public final class WorldPackets {
                  multiBlockChange.write(Types.VAR_LONG_BLOCK_CHANGE_ARRAY, changes.toArray(new BlockChangeRecord[0])); // block change records
                  multiBlockChange.send(BedrockProtocol.class);
              }
@@ -1018,10 +1048,10 @@ index 0000000000000000000000000000000000000000..e323032d6c0a4fb01a1acd04631ec511
 +]
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f7fb5b49967c6cf1891b0713ed7b4df1cfceb54b
+index 0000000000000000000000000000000000000000..57fdb4ac4523f8924c7c28a88bfe5492a435e8da
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,133 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1042,6 +1072,7 @@ index 0000000000000000000000000000000000000000..f7fb5b49967c6cf1891b0713ed7b4df1
 +package net.raphimc.viabedrock.protocol.packet;
 +
 +import com.google.common.collect.HashBiMap;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.BlockChangeRecord;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
@@ -1050,7 +1081,9 @@ index 0000000000000000000000000000000000000000..f7fb5b49967c6cf1891b0713ed7b4df1
 +import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.libs.fastutil.ints.IntObjectImmutablePair;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.MappingOverrides;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -1064,26 +1097,62 @@ index 0000000000000000000000000000000000000000..f7fb5b49967c6cf1891b0713ed7b4df1
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.mockito.ArgumentMatchers.eq;
 +import static org.mockito.ArgumentMatchers.isNull;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 +import static org.mockito.Mockito.inOrder;
 +import static org.mockito.Mockito.mock;
 +import static org.mockito.Mockito.mockStatic;
 +import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.verifyNoInteractions;
 +import static org.mockito.Mockito.when;
 +
 +class SubChunkBlockUpdatesTest {
 +
-+    @Test
-+    void publishesOneFinalSectionChangeAfterTemporaryBlockEntity() throws Exception {
++    private static PacketHandler handler() {
 +        final var protocol = mock(BedrockProtocol.class);
 +        WorldPackets.register(protocol);
 +        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
 +        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.UPDATE_SUB_CHUNK_BLOCKS), isNull(), handler.capture());
++        return handler.getValue();
++    }
 +
++    @Test
++    void rejectsTruncatedExtraLayerOrTrailingDataBeforeApplyingEitherLayer() throws Exception {
++        final var handler = handler();
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        final var tracker = mock(ChunkTracker.class);
++        when(user.get(ChunkTracker.class)).thenReturn(tracker);
++        final var pos = new BlockPosition(-3, 64, 12);
++        final var input = Unpooled.buffer();
++        try (var mappings = new MappingOverrides()) {
++            mappings.set("javaBlockStates", HashBiMap.create());
++            BedrockTypes.BLOCK_POSITION.write(input, pos);
++            BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY.write(input, new BlockChangeEntry[]{new BlockChangeEntry(pos, 5, 3, 42, 1)});
++            BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY.write(input, new BlockChangeEntry[]{new BlockChangeEntry(pos, 7, 3, 42, 2)});
++            final int size = input.readableBytes();
++            input.writeByte(1);
++            for (int length : new int[]{size + 1, size - 1}) {
++                handler.handle(new PacketWrapperImpl(ClientboundBedrockPackets.UPDATE_SUB_CHUNK_BLOCKS, input.slice(0, length), user));
++                verifyNoInteractions(tracker);
++            }
++
++            handler.handle(new PacketWrapperImpl(ClientboundBedrockPackets.UPDATE_SUB_CHUNK_BLOCKS, input.slice(0, size), user));
++            final var order = inOrder(tracker);
++            order.verify(tracker).handleBlockChange(pos, 1, 7);
++            order.verify(tracker).handleBlockChange(pos, 0, 5);
++        } finally {
++            input.release();
++        }
++    }
++
++    @Test
++    void publishesOneFinalSectionChangeAfterTemporaryBlockEntity() throws Exception {
 +        final var user = mock(UserConnection.class);
 +        final var tracker = mock(ChunkTracker.class);
 +        final var input = mock(PacketWrapper.class);
 +        final var output = mock(PacketWrapper.class);
 +        when(input.user()).thenReturn(user);
++        when(input.read(Types.REMAINING_BYTES)).thenReturn(new byte[0]);
 +        when(user.get(ChunkTracker.class)).thenReturn(tracker);
 +        when(input.create(ClientboundPackets26_4.SECTION_BLOCKS_UPDATE)).thenReturn(output);
 +        final BlockPosition pos = new BlockPosition(-17, -31, 32);
@@ -1097,7 +1166,7 @@ index 0000000000000000000000000000000000000000..f7fb5b49967c6cf1891b0713ed7b4df1
 +        try (var mappings = new MappingOverrides();
 +             var packets = mockStatic(PacketFactory.class)) {
 +            mappings.set("javaBlockStates", HashBiMap.create());
-+            handler.getValue().handle(input);
++            handler().handle(input);
 +            packets.verifyNoInteractions();
 +        }
 +        final var order = inOrder(tracker);
