@@ -3,14 +3,25 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 03:25:12 +0100
 Subject: [PATCH] fix(rendering): apply the spawner display actor scale
 
-On Bedrock 1.26.70.3 the spawner copies DisplayEntityScale to its preview actor at 0x143fb4ee4. Java 26.4.1 normalizes preview size by entity dimensions. Apply the server multiplier to the extracted render state after that calculation, leaving the actor and Java connections unchanged.
+Bedrock 1.26.70.3 copies DisplayEntityScale to the preview at
+0x143fb4ee4. DrawSpawnerDisplayActor at 0x143616300 uses the largest
+renderer extent for the divisor and caps the base scale at one.
+The stock creeper geometry declares visible bounds of 1 by 2.
+
+Fit the default geometry before applying the server multiplier. Keep
+Java's extracted size while resources load or if the model has no
+usable bounds. Leave Java connections and actual actor sizes alone.
+
+Anchor the actor one twentieth of the model height above the block.
+Apply the inverse pivot translation after tilting and before scaling,
+as observed at 0x14361737f, 0x14361756c, 0x143617641 and 0x14361766c.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockSpawnerRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockSpawnerRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b244fde4ae2e01507cf437482d3e0abaa597ce58
+index 0000000000000000000000000000000000000000..1aaeacfbf57fa1f25010f4a1fcecc672b20d83f5
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockSpawnerRenderer.java
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,83 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -34,30 +45,139 @@ index 0000000000000000000000000000000000000000..b244fde4ae2e01507cf437482d3e0aba
 +
 +package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
 +
++import com.mojang.blaze3d.vertex.PoseStack;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockEntityResources;
 +import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import com.viaversion.viafabricplus.bedrock.render.BedrockActorResources;
++import com.viaversion.viafabricplus.bedrock.render.BedrockSpawnerPreview;
++import net.minecraft.client.renderer.SubmitNodeCollector;
 +import net.minecraft.client.renderer.blockentity.SpawnerRenderer;
 +import net.minecraft.client.renderer.blockentity.state.SpawnerRenderState;
++import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 +import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
++import net.minecraft.client.renderer.state.level.CameraRenderState;
 +import net.minecraft.world.level.SpawnData;
 +import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
 +import net.minecraft.world.phys.Vec3;
++import org.spongepowered.asm.mixin.Final;
 +import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
 +import org.spongepowered.asm.mixin.injection.At;
 +import org.spongepowered.asm.mixin.injection.Inject;
 +import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 +
 +@Mixin(SpawnerRenderer.class)
 +public abstract class MixinBedrockSpawnerRenderer {
++
++    @Shadow
++    @Final
++    private EntityRenderDispatcher entityRenderer;
++
++    @Inject(method = "createRenderState()Lnet/minecraft/client/renderer/blockentity/state/SpawnerRenderState;", at = @At("HEAD"), cancellable = true)
++    private void viaFabricPlusBedrock$createPreview(final CallbackInfoReturnable<SpawnerRenderState> cir) {
++        if (BedrockInputPermissions.isBedrockConnection()) cir.setReturnValue(new BedrockSpawnerPreview());
++    }
 +
 +    @Inject(method = "extractRenderState(Lnet/minecraft/world/level/block/entity/SpawnerBlockEntity;Lnet/minecraft/client/renderer/blockentity/state/SpawnerRenderState;FLnet/minecraft/world/phys/Vec3;Lnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)V", at = @At("TAIL"))
 +    private void viaFabricPlusBedrock$scaleDisplayActor(final SpawnerBlockEntity spawner, final SpawnerRenderState state,
 +                                                       final float partialTick, final Vec3 camera, final ModelFeatureRenderer.CrumblingOverlay overlay,
 +                                                       final CallbackInfo ci) {
-+        if (state.displayEntity == null || !BedrockInputPermissions.isBedrockConnection()) return;
++        if (!(state instanceof BedrockSpawnerPreview preview) || state.displayEntity == null) return;
 +        final SpawnData data = spawner.getSpawner().nextSpawnData;
-+        if (data == null) return;
-+        final float scale = data.getEntityToSpawn().getFloatOr("viabedrock:display_scale", 1F);
-+        if (Float.isFinite(scale) && scale > 0) state.scale *= scale;
++        final String identifier = data == null ? "" : data.getEntityToSpawn().getStringOr("id", "");
++        final var definition = identifier.isEmpty() ? null : BedrockEntityResources.get(BedrockActorResources.get(), identifier);
++        preview.fit(definition == null ? null : definition.packs(), identifier,
++                data == null ? 1F : data.getEntityToSpawn().getFloatOr("viabedrock:display_scale", 1F));
++    }
++
++    @Inject(method = "submit(Lnet/minecraft/client/renderer/blockentity/state/SpawnerRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V", at = @At("HEAD"), cancellable = true)
++    private void viaFabricPlusBedrock$submitPreview(final SpawnerRenderState state, final PoseStack pose,
++                                                   final SubmitNodeCollector collector, final CameraRenderState camera, final CallbackInfo ci) {
++        if (!(state instanceof BedrockSpawnerPreview preview) || state.displayEntity == null || !preview.hasModelBounds()) return;
++        pose.pushPose();
++        try {
++            preview.transform(pose);
++            this.entityRenderer.submit(state.displayEntity, camera, 0D, 0D, 0D, pose, collector);
++        } finally {
++            pose.popPose();
++        }
++        ci.cancel();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSpawnerPreview.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSpawnerPreview.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fda080088a14484dba3fa27b3007c30276fc493
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSpawnerPreview.java
+@@ -0,0 +1,69 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.mojang.blaze3d.vertex.PoseStack;
++import com.mojang.math.Axis;
++import net.minecraft.client.renderer.blockentity.state.SpawnerRenderState;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++
++public final class BedrockSpawnerPreview extends SpawnerRenderState {
++
++    private float modelHeight;
++
++    public void fit(final ResourcePackStorage packs, final String identifier, final float multiplier) {
++        this.modelHeight = 0F;
++        final var bounds = bounds(packs, identifier);
++        if (bounds != null) {
++            final float base = (float) (1D / Math.max(1D, Math.max(bounds.width(), bounds.height())));
++            final float height = (float) bounds.height();
++            if (base > 0 && Float.isFinite(height)) {
++                this.scale = base;
++                this.modelHeight = height;
++            }
++        }
++        final float scaled = this.scale * multiplier;
++        if (Float.isFinite(scaled) && scaled > 0) this.scale = scaled;
++    }
++
++    public boolean hasModelBounds() {
++        return this.modelHeight > 0F;
++    }
++
++    public void transform(final PoseStack pose) {
++        pose.translate(0.5F, 0.4F + this.modelHeight / 20F, 0.5F);
++        pose.rotateDegrees(Axis.YP, this.spin);
++        pose.rotateDegrees(Axis.XP, -30F);
++        pose.translate(0F, -0.4F, 0F);
++        pose.scale(this.scale, this.scale, this.scale);
++    }
++
++    private static BedrockEntityRenderer.Bounds bounds(final ResourcePackStorage packs, final String identifier) {
++        if (packs == null) return null;
++        final var actor = packs.resources().entities().get(identifier);
++        if (actor == null) return null;
++        final String name = actor.resources().geometries().get("default");
++        if (name == null) return null;
++        final var geometry = packs.getModels().getEntityModel(name);
++        return geometry == null ? null : BedrockEntityRenderer.Bounds.read(geometry);
 +    }
 +}
 diff --git a/src/main/resources/viafabricplus-bedrock.accesswidener b/src/main/resources/viafabricplus-bedrock.accesswidener
@@ -82,3 +202,59 @@ index eb6b741b603f1e504cd1a1288d1decc5f0245225..2987eef702d4479dd62cde8ecc88321b
      "features.render.MixinBedrockNameTags",
      "features.render.MixinBedrockNameTagMetadata",
      "features.render.MixinBedrockNameTagRenderer",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResourcesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResourcesTest.java
+index 0cad0e8beb871b0ccbffb927e738133d14b269c1..5b252fc0218b04568428d839114d1c62f50c8783 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResourcesTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResourcesTest.java
+@@ -21,6 +21,11 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.appearance;
+ 
++import com.mojang.blaze3d.vertex.PoseStack;
++import net.minecraft.SharedConstants;
++import net.minecraft.server.Bootstrap;
++import com.viaversion.viafabricplus.bedrock.render.BedrockSpawnerPreview;
++import org.joml.Vector3f;
+ import com.google.gson.JsonParser;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+@@ -41,6 +46,39 @@ import org.mockito.Mockito;
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+ final class BedrockEntityResourcesTest {
++    @Test
++    void spawnerFitsVisibleModelBoundsBeforeApplyingTheServerScale() throws Exception {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++        final var pack = layer(Map.of(
++                "entity/test.json", bytes("""
++                        {"format_version":"1.10.0","minecraft:client_entity":{"description":{
++                          "identifier":"test:actor","geometry":{"default":"geometry.sample"}}}}
++                        """),
++                "models/entity/test.geo.json", bytes("""
++                        {"format_version":"1.12.0","minecraft:geometry":[{"description":{
++                          "identifier":"geometry.sample","visible_bounds_width":4,"visible_bounds_height":2,
++                          "texture_width":16,"texture_height":16},"bones":[{"name":"root"}]}]}
++                        """)));
++        final var definition = BedrockEntityResources.merge(BedrockResourceLibrary.empty(BaseGameVersion.CURRENT),
++                List.of(pack), "test:actor");
++        final var preview = new BedrockSpawnerPreview();
++        preview.fit(definition.packs(), "test:actor", 1.5F);
++        assertEquals(0.375F, preview.scale);
++        final var pose = new PoseStack();
++        preview.transform(pose);
++        final var feet = pose.last().pose().transformPosition(new Vector3f());
++        assertEquals(0.15359F, feet.y(), 0.00001F);
++        assertEquals(0.7F, feet.z(), 0.00001F);
++
++        preview.fit(definition.packs(), "test:actor", Float.NaN);
++        assertEquals(0.25F, preview.scale);
++        preview.scale = 0.3F;
++        preview.fit(null, "test:actor", 2F);
++        assertFalse(preview.hasModelBounds());
++        assertEquals(0.6F, preview.scale);
++    }
++
+     @Test
+     void keepsConditionalAndSharedControllerFilesAndSkipsUnrelatedActors() throws Exception {
+         final var pack = layer(Map.of(
