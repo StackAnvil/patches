@@ -14,13 +14,69 @@ exit. A non-immediate server exit kept the previous position. Both
 rider-initiated combinations instead searched beside the stationary
 pig, choosing north on a clear floor and south with the north column
 blocked. Perform that search while the passenger still holds its seat.
-Use stationary order because remote mounts lack local prediction.
+
+A 60 fps overhead capture on the same client with BDS 1.26.71.1
+shows a north exit for stationary and westbound minecarts and a
+south exit for an eastbound cart before MovePlayer corrects the
+rider. Use the latest admitted mount displacement for the search.
+Allow one tick for the unlink to follow the move. Expire the sample
+when updates stop, the mount teleports or the last rider leaves.
 
 Require matching membership and runtime identity. Leave local dismount
 requests to the client player.
 
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+index 6b1a0c71445b057b23376bc8a1f9f8e3f9f4e2a6..dda15845e3347534266d8185ca535902fc0c6c24 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+@@ -118,6 +118,8 @@ public class Entity {
+     private short lastReceivedMovementFlags = 0xFF;
+     private long lastReceivedInterpolationTicks;
+     private Position3f admittedPosition;
++    private Position3f passengerExitMotion = Position3f.ZERO;
++    private int passengerMotionAge;
+     private ActorSpatialCommand.Action spatialAction = ActorSpatialCommand.Action.MOVE;
+     private short admittedMovementFlags = 0xFF;
+     private long admittedInterpolationTicks;
+@@ -667,6 +669,10 @@ public class Entity {
+     public void admitSpatialUpdate(final Position3f position, final short flags, final long interpolationTicks) {
+         this.trackFall(position, (flags & 3) != 0);
+         this.spatialAction = ActorSpatialCommand.Action.MOVE;
++        if (!this.passengers.isEmpty()) {
++            this.passengerExitMotion = (flags & 2) == 0 && this.position != null ? position.subtract(this.position) : Position3f.ZERO;
++            this.passengerMotionAge = this.age;
++        }
+         this.admittedPosition = position;
+         this.admittedMovementFlags = flags;
+         this.admittedInterpolationTicks = interpolationTicks;
+@@ -680,6 +686,7 @@ public class Entity {
+ 
+     /** Retire interpolation independently of the absolute/delta receive cache and admitted history. */
+     public final void clearSpatialInterpolation() {
++        this.passengerExitMotion = Position3f.ZERO;
+         this.spatialAction = ActorSpatialCommand.Action.CLEAR_INTERPOLATION;
+         if (this.synchedEvents != null) {
+             this.synchedEvents.clearInterpolation();
+@@ -841,9 +848,17 @@ public class Entity {
+ 
+     public void removePassenger(final long passengerRuntimeId) {
+         this.passengers.remove(passengerRuntimeId);
++        if (this.passengers.isEmpty()) {
++            this.passengerExitMotion = Position3f.ZERO;
++        }
+         this.refreshVehiclePrediction();
+     }
+ 
++    /** The unlink can arrive in the next network tick. A stopped mount may never send another move. */
++    public Position3f passengerExitMotion() {
++        return this.age - this.passengerMotionAge <= 1 ? this.passengerExitMotion : Position3f.ZERO;
++    }
++
+     public List<Long> passengers() {
+         return Collections.unmodifiableList(this.passengers);
+     }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 01f581d48da9f14f85033248b218f2769d75f386..87fa46d82a705a3b4d5b48e3fff280364825b38c 100644
+index 01f581d48da9f14f85033248b218f2769d75f386..73c37bc42d4d5eb4c1dedcc1abe79a49e3e97988 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -32,6 +32,7 @@ import net.raphimc.viabedrock.api.model.container.Container;
@@ -55,7 +111,7 @@ index 01f581d48da9f14f85033248b218f2769d75f386..87fa46d82a705a3b4d5b48e3fff28036
 +                || !vehicle.passengers().contains(player.uniqueId())) {
 +            return null;
 +        }
-+        final Position3f exit = link.riderInitiated() ? player.dismountExit(vehicle, Position3f.ZERO) : vehicle.javaPosition();
++        final Position3f exit = link.riderInitiated() ? player.dismountExit(vehicle, vehicle.passengerExitMotion()) : vehicle.javaPosition();
 +        if (exit == null || !exit.isFinite()) {
 +            return null;
 +        }
@@ -162,7 +218,7 @@ index 425f78fe9f0de98d434e966a58eca706c63cecb9..f7309e489be5718bdfb1aae2f51c8945
          if (!(entity instanceof PlayerEntity)) {
              return;
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
-index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..719f96f7316aa99867fd40529a942e078ec21571 100644
+index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..eaa40504447c3013af6e709cc31ff264acc1b2d6 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
 @@ -30,6 +30,9 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
@@ -187,15 +243,16 @@ index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..719f96f7316aa99867fd40529a942e07
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
  import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
-@@ -52,6 +58,7 @@ import org.junit.jupiter.api.Test;
+@@ -52,6 +58,8 @@ import org.junit.jupiter.api.Test;
  
  import java.util.List;
  import java.util.UUID;
++import java.util.function.Consumer;
 +import java.util.function.Predicate;
  
  import static org.junit.jupiter.api.Assertions.*;
  import static org.mockito.ArgumentMatchers.any;
-@@ -247,6 +254,86 @@ final class PassengerOfBlockPacketsTest {
+@@ -247,6 +255,111 @@ final class PassengerOfBlockPacketsTest {
          assertEquals(101, other.mountEntityRuntimeId());
      }
  
@@ -245,7 +302,31 @@ index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..719f96f7316aa99867fd40529a942e07
 +                true, new Position3f(0.75F, 110F, 5.5F));
 +    }
 +
++    @Test
++    void eastboundRiderExitsSouthButTeleportsAndOldMotionDoNotSteerTheExit() throws Exception {
++        final Position3f north = new Position3f(1.75F, 110F, 5.5F);
++        assertRiderExit(pos -> false, false, new Position3f(1.75F, 110F, 7.5F), vehicle -> moveEast(vehicle, false));
++        assertRiderExit(pos -> false, false, north, vehicle -> moveEast(vehicle, true));
++        assertRiderExit(pos -> false, false, north, vehicle -> {
++            moveEast(vehicle, false);
++            vehicle.tick();
++            vehicle.tick();
++        });
++    }
++
++    private static void moveEast(final Entity vehicle, final boolean teleport) {
++        final Position3f destination = vehicle.position();
++        vehicle.setPosition(destination.subtract(0.25F, 0F, 0F));
++        vehicle.admitSpatialUpdate(destination, (short) (teleport ? 2 : 0), 0);
++        vehicle.setPosition(destination);
++    }
++
 +    private static void assertRiderExit(final Predicate<BlockPosition> wall, final boolean immediate, final Position3f expected) throws Exception {
++        assertRiderExit(wall, immediate, expected, vehicle -> { });
++    }
++
++    private static void assertRiderExit(final Predicate<BlockPosition> wall, final boolean immediate, final Position3f expected,
++                                        final Consumer<Entity> movement) throws Exception {
 +        final var context = new Context();
 +        final var tracker = new EntityTracker(context.user);
 +        when(context.user.get(EntityTracker.class)).thenReturn(tracker);
@@ -269,6 +350,7 @@ index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..719f96f7316aa99867fd40529a942e07
 +        try (var packets = mockStatic(PacketFactory.class);
 +             var actions = mockStatic(PlayerActionPacketFactory.class)) {
 +            assertNull(context.link(11, ActorLinkType.Riding));
++            movement.accept(vehicle);
 +            final ByteBuf input = Unpooled.buffer();
 +            BedrockTypes.ENTITY_LINK.write(input, new EntityLink(11, UNIQUE_ID, ActorLinkType.None, immediate, true, 0F));
 +            final ByteBuf output = context.translate(ClientboundBedrockPackets.SET_ENTITY_LINK, input);
@@ -282,7 +364,7 @@ index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..719f96f7316aa99867fd40529a942e07
      @Test
      void incompleteOrExtendedSeatDoesNotDetachTheRider() throws Exception {
          final var context = new Context();
-@@ -310,14 +397,24 @@ final class PassengerOfBlockPacketsTest {
+@@ -310,14 +423,24 @@ final class PassengerOfBlockPacketsTest {
              when(this.user.get(EntityTracker.class)).thenReturn(this.tracker);
          }
  
@@ -311,7 +393,7 @@ index eb020d4f3ba0702a3761345664d5f4653a7ce4a0..719f96f7316aa99867fd40529a942e07
                  this.protocol.translate(packet);
                  assertEquals(0, input.readableBytes());
                  if (packet.isCancelled()) {
-@@ -335,6 +432,7 @@ final class PassengerOfBlockPacketsTest {
+@@ -335,6 +458,7 @@ final class PassengerOfBlockPacketsTest {
      private static final class TestProtocol extends BedrockProtocol {
          private TestProtocol() {
              PassengerOfBlockPackets.register(this);
