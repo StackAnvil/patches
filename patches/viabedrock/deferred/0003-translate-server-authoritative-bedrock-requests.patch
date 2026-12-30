@@ -118,14 +118,14 @@ no load completion before those attempts. Wait for PLAYER_LOADED,
 which ClientPacketListener sends when its level tracker is ready.
 This keeps the loading screen independent of close confirmation.
 
-Refresh the hovered actor when PlayerHotbar selects a different item.
-In a protocol 2259 replay, Bedrock 1.26.70.3 sent InteractUpdate before
-MobEquipment on each of six changes. Repeating the selection and
-notifications without selection sent neither. Java 26.4.1 echoes the
-equipment on its next tick, after the tracker already changed slots.
-Compare the held items while applying the server selection so the
-server can refresh the interaction prompt without a second equipment
-packet.
+Refresh the hovered actor before reporting a changed held item.
+Bedrock 1.26.70.3 sent InteractUpdate before MobEquipment for six
+individual item changes and for a local MobEquipment selection.
+With the inventory open, selecting apple and then two stone stacks
+in one tick from another stone stack produced only one equipment
+report and no hover refresh. Keep the original item through a burst
+until Java reports the final equipment. Clear it on return to the
+original slot because Java can omit the echo in that case.
 
 Reject modal and data-driven forms over a virtual container. In a
 1.26.70.3 replay the client returned UserBusy even for an unknown screen,
@@ -7608,10 +7608,10 @@ index 9006e24896b2418dd903ad482e17dea60099753f..4c1a0f2bb1db9c3c4177534d39f44071
              return super.javaSlot(slot);
          }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
-index 5febfa2b03ff08fe1ec7b6ddadffa7600a8809ce..42e7849b002fff9ba2fd0af740fc7b658aeeeeb4 100644
+index 5febfa2b03ff08fe1ec7b6ddadffa7600a8809ce..0d0139e5d58d34b0581ac9bf68c989d9ff4d140f 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
-@@ -24,16 +24,21 @@ import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
+@@ -24,31 +24,84 @@ import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
  import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
  import com.viaversion.viaversion.api.type.Types;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
@@ -7633,8 +7633,9 @@ index 5febfa2b03ff08fe1ec7b6ddadffa7600a8809ce..42e7849b002fff9ba2fd0af740fc7b65
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  
  public class InventoryContainer extends Container {
-@@ -41,14 +46,61 @@ public class InventoryContainer extends Container {
+ 
      private byte selectedHotbarSlot = 0;
++    private PendingSelection pendingSelection;
  
      public InventoryContainer(final UserConnection user) {
 -        super(user, (byte) ContainerID.CONTAINER_ID_INVENTORY.getValue(), ContainerType.INVENTORY, null, null, 36);
@@ -7698,7 +7699,7 @@ index 5febfa2b03ff08fe1ec7b6ddadffa7600a8809ce..42e7849b002fff9ba2fd0af740fc7b65
      @Override
      public Item[] getJavaItems() {
          final InventoryTracker inventoryTracker = this.user.get(InventoryTracker.class);
-@@ -101,7 +153,8 @@ public class InventoryContainer extends Container {
+@@ -101,7 +154,8 @@ public class InventoryContainer extends Container {
      }
  
      public void sendSelectedHotbarSlotToClient() {
@@ -7708,23 +7709,25 @@ index 5febfa2b03ff08fe1ec7b6ddadffa7600a8809ce..42e7849b002fff9ba2fd0af740fc7b65
          setHeldSlot.write(Types.VAR_INT, (int) this.selectedHotbarSlot);
          setHeldSlot.send(BedrockProtocol.class);
      }
-@@ -114,31 +167,58 @@ public class InventoryContainer extends Container {
+@@ -110,39 +164,64 @@ public class InventoryContainer extends Container {
+         if (slot < 0 || slot >= 9) {
+             return false;
+         }
++        // A server burst may select several slots before Java reports one equipment change.
++        // Returning to the original slot can leave Java with nothing to report.
++        if (this.pendingSelection != null && slot == this.pendingSelection.previousSlot()) {
++            this.pendingSelection = null;
++        } else if (this.pendingSelection == null && slot != this.selectedHotbarSlot) {
++            this.pendingSelection = new PendingSelection(this.selectedHotbarSlot, this.getSelectedHotbarItem());
++        }
+         this.selectedHotbarSlot = (byte) slot;
          return true;
      }
  
 -    public void setSelectedHotbarSlot(final byte slot, final PacketWrapper mobEquipment) {
-+    public boolean applyServerHotbarSelection(final int slot) {
-+        final BedrockItem oldItem = this.getSelectedHotbarItem();
-+        if (!this.setSelectedHotbarSlot(slot)) {
-+            return false;
-+        }
-+        // Java reports equipment on its next tick, when both slots already refer to the new item.
-+        this.updateInteractionTarget(oldItem, this.getSelectedHotbarItem());
-+        return true;
-+    }
-+
+-        final BedrockItem oldItem = this.getItem(this.selectedHotbarSlot);
 +    public void setSelectedHotbarSlot(final int slot, final PacketWrapper mobEquipment) {
-         final BedrockItem oldItem = this.getItem(this.selectedHotbarSlot);
++        final BedrockItem oldItem = this.pendingSelection == null ? this.getSelectedHotbarItem() : this.pendingSelection.previousItem();
 +        if (!this.setSelectedHotbarSlot(slot)) {
 +            mobEquipment.cancel();
 +            return;
@@ -7751,20 +7754,20 @@ index 5febfa2b03ff08fe1ec7b6ddadffa7600a8809ce..42e7849b002fff9ba2fd0af740fc7b65
      }
  
 -    private void onSelectedHotbarSlotChanged(final BedrockItem oldItem, final BedrockItem newItem, final PacketWrapper mobEquipment) {
-+    private void updateInteractionTarget(final BedrockItem oldItem, final BedrockItem newItem) {
-         if (oldItem.isDifferent(newItem)) {
-             final PacketWrapper interact = PacketWrapper.create(ServerboundBedrockPackets.INTERACT, this.user);
-             ClientPlayerPackets.writeInteractUpdate(interact, this.user.get(EntityTracker.class).getClientPlayer());
-             interact.sendToServer(BedrockProtocol.class);
-         }
-+    }
- 
--        mobEquipment.write(BedrockTypes.UNSIGNED_VAR_LONG, this.user.get(EntityTracker.class).getClientPlayer().runtimeId()); // entity runtime id
+-        if (oldItem.isDifferent(newItem)) {
 +    private void onSelectedHotbarSlotChanged(
 +            final BedrockItem oldItem,
 +            final BedrockItem newItem,
 +            final PacketWrapper mobEquipment) {
-+        this.updateInteractionTarget(oldItem, newItem);
++        final BedrockItem previous = this.pendingSelection == null ? oldItem : this.pendingSelection.previousItem();
++        this.pendingSelection = null;
++        if (previous.isDifferent(newItem)) {
+             final PacketWrapper interact = PacketWrapper.create(ServerboundBedrockPackets.INTERACT, this.user);
+             ClientPlayerPackets.writeInteractUpdate(interact, this.user.get(EntityTracker.class).getClientPlayer());
+             interact.sendToServer(BedrockProtocol.class);
+         }
+-
+-        mobEquipment.write(BedrockTypes.UNSIGNED_VAR_LONG, this.user.get(EntityTracker.class).getClientPlayer().runtimeId()); // entity runtime id
 +        mobEquipment.write(
 +                BedrockTypes.UNSIGNED_VAR_LONG,
 +                this.user
@@ -7774,6 +7777,13 @@ index 5febfa2b03ff08fe1ec7b6ddadffa7600a8809ce..42e7849b002fff9ba2fd0af740fc7b65
          mobEquipment.write(this.user.get(ItemRewriter.class).newItemType(), newItem); // item
          mobEquipment.write(Types.BYTE, this.selectedHotbarSlot); // slot
          mobEquipment.write(Types.BYTE, this.selectedHotbarSlot); // selected slot
+         mobEquipment.write(Types.BYTE, this.containerId); // container id
+     }
+ 
++    private record PendingSelection(byte previousSlot, BedrockItem previousItem) {
++    }
++
+ }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventorySubContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventorySubContainer.java
 index fd2bae8bc153e9241ca0740b85859e9a57f75568..fc71bb2f009791e9f7dbeb94b75d43764e419e36 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventorySubContainer.java
@@ -12621,7 +12631,7 @@ index 01f581d48da9f14f85033248b218f2769d75f386..52a929ad3eeb28a6cdfea40f1abf796e
                  default -> {
                      ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received unsupported inventory transaction type: " + inventoryTransaction.transactionType());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index aeba5946020e218887ac8a0de86f32c924ec3e04..dd4a808821e5dfb0d02bf5533833f132567bafcd 100644
+index aeba5946020e218887ac8a0de86f32c924ec3e04..706ca8de102e892ccea2a493a5af8aeb811f358f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -17,16 +17,22 @@
@@ -13528,7 +13538,7 @@ index aeba5946020e218887ac8a0de86f32c924ec3e04..dd4a808821e5dfb0d02bf5533833f132
 +                    }
 +
 +                    final InventoryContainer inventory = wrapper.user().get(InventoryTracker.class).getInventoryContainer();
-+                    if (select && containerId == inventory.containerId() && inventory.applyServerHotbarSelection(slot)) {
++                    if (select && containerId == inventory.containerId() && inventory.setSelectedHotbarSlot(slot)) {
 +                        wrapper.write(Types.VAR_INT, slot);
 +                    } else {
 +                        wrapper.cancel();
@@ -42114,10 +42124,10 @@ index 0000000000000000000000000000000000000000..c11bdfcd89d1f5144be5a49616a0f622
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d66ca124f4d7065edcecebcd1693f3f96a00a8f6
+index 0000000000000000000000000000000000000000..2ce90999c40856c678827ea9a2c1a8a4bcbb299b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,224 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -42152,6 +42162,7 @@ index 0000000000000000000000000000000000000000..d66ca124f4d7065edcecebcd1693f3f9
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
@@ -42170,7 +42181,7 @@ index 0000000000000000000000000000000000000000..d66ca124f4d7065edcecebcd1693f3f9
 +class HotbarSelectionPacketTest {
 +
 +    @Test
-+    void serverSelectionRefreshesHoveredActorOnlyOnItemChangeAndLeavesEquipmentToJava() throws Exception {
++    void onlyTheFinalItemReportedByJavaRefreshesTheHoveredActor() throws Exception {
 +        final Fixture fixture = new Fixture();
 +        final BedrockItem[] items = fixture.inventory.getItems();
 +        for (int slot = 0; slot < 9; slot++) {
@@ -42185,18 +42196,34 @@ index 0000000000000000000000000000000000000000..d66ca124f4d7065edcecebcd1693f3f9
 +        when(entities.getClientPlayer()).thenReturn(player);
 +        when(player.hoveredActorRuntimeId()).thenReturn(174L);
 +        fixture.stores.put(EntityTracker.class, entities);
++        fixture.stores.put(ItemRewriter.class, mock(ItemRewriter.class));
++        final PacketWrapper equipment = mock(PacketWrapper.class);
 +        final PacketWrapper update = mock(PacketWrapper.class);
 +        try (var packets = mockStatic(PacketWrapper.class)) {
 +            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.INTERACT, fixture.user)).thenReturn(update);
-+            for (int slot : new int[]{8, 3, 0, 3, 3, 7}) {
++            for (int slot : new int[]{8, 3, 0}) {
 +                fixture.serverSelection(slot, true, true);
 +                assertEquals(slot, fixture.inventory.getSelectedHotbarSlot());
 +                assertSame(items[slot], fixture.inventory.getSelectedHotbarItem());
 +                assertArrayEquals(items, fixture.inventory.getItems());
 +            }
 +            fixture.serverSelection(1, false, false);
-+            verify(update, times(5)).write(BedrockTypes.UNSIGNED_VAR_LONG, 174L);
-+            verify(update, times(5)).sendToServer(BedrockProtocol.class);
++            fixture.serverSelection(8, true, true);
++            fixture.inventory.setSelectedHotbarSlot(0, equipment);
++            verifyNoInteractions(update);
++
++            fixture.serverSelection(3, true, true);
++            fixture.serverSelection(3, true, true);
++            fixture.serverSelection(7, true, true);
++            verifyNoInteractions(update);
++            fixture.inventory.setSelectedHotbarSlot(7, equipment);
++            verify(update).sendToServer(BedrockProtocol.class);
++
++            // Local MobEquipment selects the slot without a PlayerHotbar packet.
++            assertTrue(fixture.inventory.setSelectedHotbarSlot(4));
++            fixture.inventory.setSelectedHotbarSlot(4, equipment);
++            verify(update, times(2)).write(BedrockTypes.UNSIGNED_VAR_LONG, 174L);
++            verify(update, times(2)).sendToServer(BedrockProtocol.class);
 +            packets.verify(() -> PacketWrapper.create(ServerboundBedrockPackets.MOB_EQUIPMENT, fixture.user), never());
 +        }
 +    }
