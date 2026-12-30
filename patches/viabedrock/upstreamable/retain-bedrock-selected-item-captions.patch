@@ -1,0 +1,313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 05:32:38 +0100
+Subject: [PATCH] feat(hud): retain Bedrock selected item captions
+
+Bedrock 1.26.70.3 at GUI scale 2 displays the primary name and gray
+enchantments in stack order. Seven effects on a named sword include
+a gray curse and omit lore and attack damage. A plain golden apple
+is white, a named nether star italic aqua and enchanted elytra pink.
+
+Use the 95 explicit base grades in registration 0x1433d89b0. Resolve
+item and block references using 0x143540430 and 0x1447e7640. The
+getter 0x14322b1f0 reads +0x1cc and 0x14322b200 promotes enchanted
+grades 0, 1 and 2 to 2, 2 and 3. Keep the existing inventory hover
+sort and colors separate. Retain the caption only on outer stacks
+for clients that negotiated HUD inputs.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
+index a7b3f03d06105bbf93128243a466d44b83ee048b..b45375f6853b030415400ca643317ee6d6572559 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
+@@ -29,6 +29,7 @@ import java.util.function.Function;
+ public final class NativeItemHoverText {
+ 
+     public static final String RETAINED_TEXT_TAG = "viabedrock:hover_text";
++    public static final String SELECTED_TEXT_TAG = "viabedrock:selected_text";
+     private static final int MAX_TEXT = 32768;
+ 
+     private NativeItemHoverText() { }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/BuiltinItemDescriptions.java b/src/main/java/net/raphimc/viabedrock/protocol/model/BuiltinItemDescriptions.java
+index 3db29062fb53d4eec24c13cc55804a97b2fc8bd9..524caa0e3806a0d6a6f7e15ae4c8b7901d059236 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/model/BuiltinItemDescriptions.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/BuiltinItemDescriptions.java
+@@ -31,6 +31,8 @@ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+ import java.util.Comparator;
+ import java.util.List;
++import java.util.HashMap;
++import java.util.Map;
+ import java.util.function.Function;
+ import java.util.function.Predicate;
+ 
+@@ -54,7 +56,24 @@ final class BuiltinItemDescriptions {
+         };
+     }
+ 
++    static String selectedName(final String identifier, final String name, final boolean custom,
++                               final CompoundTag data, final Function<String, String> translate) {
++        final boolean enchanted = data != null && data.get("ench") instanceof ListTag<?>;
++        final int rarity = DATA.rarities().getOrDefault(identifier, 0);
++        final String color = switch (enchanted ? (rarity < 2 ? 2 : 3) : rarity) {
++            case 1 -> "§e";
++            case 2 -> "§b";
++            case 3 -> "§d";
++            default -> "§f";
++        };
++        return (custom ? "§o" : "") + color + name + enchantments(data, translate, true);
++    }
++
+     static String enchantments(final CompoundTag data, final Function<String, String> translate) {
++        return enchantments(data, translate, false);
++    }
++
++    private static String enchantments(final CompoundTag data, final Function<String, String> translate, final boolean selected) {
+         if (data == null || !(data.get("ench") instanceof ListTag<?> entries)) {
+             return "";
+         }
+@@ -69,20 +88,28 @@ final class BuiltinItemDescriptions {
+                 ordered.add(new Enchantment(id, level));
+             }
+         }
+-        ordered.sort(Comparator.comparingInt(entry -> DATA.enchantments().get(entry.id()).category()));
++        // The selected-item popup follows the stack's order, even for curses.
++        if (!selected) {
++            ordered.sort(Comparator.comparingInt(entry -> DATA.enchantments().get(entry.id()).category()));
++        }
+         final StringBuilder text = new StringBuilder();
+         for (final var entry : ordered) {
+-            if (!text.isEmpty()) {
+-                text.append('\n');
++            if (selected) {
++                text.append("§r\n§7");
++            } else {
++                if (!text.isEmpty()) {
++                    text.append('\n');
++                }
++                text.append("§r").append(entry.id() == 27 || entry.id() == 28 ? "§c" : "§9");
+             }
+             final var definition = DATA.enchantments().get(entry.id());
+-            text.append("§r").append(entry.id() == 27 || entry.id() == 28 ? "§c" : "§9").append(translate.apply(definition.key()));
++            text.append(translate.apply(definition.key()));
+             if (definition.maximumLevel() >= 2) {
+                 text.append(' ').append(entry.level() >= 1 && entry.level() <= 10
+                         ? translate.apply("enchantment.level." + entry.level()) : Integer.toString(entry.level()));
+             }
+         }
+-        return text.append("§r\n").toString();
++        return selected ? text.toString() : text.append("§r\n").toString();
+     }
+ 
+     private static String potion(final int auxiliary, final int mode, final float multiplier, final boolean arrow,
+@@ -190,7 +217,9 @@ final class BuiltinItemDescriptions {
+             final var potions = data.getAsJsonArray("potions").asList().stream()
+                     .map(entry -> entry.getAsJsonArray().asList().stream().map(JsonElement::getAsJsonObject).map(BuiltinItemDescriptions::effect).toList()).toList();
+             final var stews = data.getAsJsonArray("stews").asList().stream().map(JsonElement::getAsJsonObject).map(BuiltinItemDescriptions::effect).toList();
+-            return new Data(enchantments, potions, stews);
++            final Map<String, Integer> rarities = new HashMap<>();
++            data.getAsJsonObject("rarities").entrySet().forEach(entry -> rarities.put(entry.getKey(), entry.getValue().getAsInt()));
++            return new Data(enchantments, potions, stews, Map.copyOf(rarities));
+         } catch (final IOException error) {
+             throw new IllegalStateException("Failed to load native item descriptions", error);
+         }
+@@ -209,6 +238,7 @@ final class BuiltinItemDescriptions {
+ 
+     private record Effect(String key, int ticks, int amplifier, boolean displayAmplifier) { }
+ 
+-    private record Data(List<EnchantmentDefinition> enchantments, List<List<Effect>> potions, List<Effect> stews) { }
++    private record Data(List<EnchantmentDefinition> enchantments, List<List<Effect>> potions, List<Effect> stews,
++                        Map<String, Integer> rarities) { }
+ 
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverText.java b/src/main/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverText.java
+index 79ccdce46a3b656cef27b0a8759b5b86ccccdb6b..1e6db98b86b95b3e98c4dfa1530b1cac4b6d1f38 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverText.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverText.java
+@@ -29,6 +29,19 @@ public final class NativeEquipmentHoverText {
+ 
+     private NativeEquipmentHoverText() { }
+ 
++    public static String selected(final String identifier, final String name, final boolean custom,
++                                  final CompoundTag data, final Function<String, String> translate) {
++        if (identifier == null || name == null || name.isEmpty()) {
++            return null;
++        }
++        try {
++            final String text = BuiltinItemDescriptions.selectedName(identifier, name, custom, data, translate);
++            return text.length() <= 32768 ? text : null;
++        } catch (final IllegalArgumentException malformed) {
++            return null;
++        }
++    }
++
+     public static String describe(final boolean empty, final String identifier, final CompoundTag data,
+                                   final Function<String, String> translate) {
+         return describe(empty, identifier, data, translate, null);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+index add4ece7401e0e1affff6fbef8260cf267a93039..4d29d3f5bf3650affecf50caa214bfe518b6c4f6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+@@ -41,6 +41,7 @@ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.chunk.blockstate.BuiltinBlockNames;
+ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.NativeItemNames;
++import net.raphimc.viabedrock.api.model.NativeHudInputs;
+ import net.raphimc.viabedrock.api.model.NativeItemHoverText;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemVersion;
+ import net.raphimc.viabedrock.protocol.model.NativeEquipmentHoverText;
+@@ -404,7 +405,19 @@ public class ItemRewriter extends StoredObject {
+         if (javaItemMapping == null && this.registry.hasBlockPlacer(bedrockItem)) {
+             javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA).putBoolean(ItemDataRewriter.BEDROCK_BLOCK_PLACER_TAG, true);
+         }
+-        javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA).remove(NativeItemHoverText.RETAINED_TEXT_TAG);
++        final var customData = javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA);
++        customData.remove(NativeItemHoverText.SELECTED_TEXT_TAG);
++        final var hudChannels = this.user().get(ChannelStorage.class);
++        if (this.javaItemDepth == 1 && hudChannels != null
++                && (hudChannels.hasChannel(NativeHudInputs.CHANNEL) || hudChannels.hasChannel(NativeHudInputs.Kind.POPUP.channel()))) {
++            final String selected = NativeEquipmentHoverText.selected(identifier, this.itemPrimaryName(bedrockItem),
++                    this.registry.customName(identifier, bedrockTag) != null, bedrockTag,
++                    key -> this.user().get(ResourcePackStorage.class).getTexts().translate(key));
++            if (selected != null) {
++                customData.putString(NativeItemHoverText.SELECTED_TEXT_TAG, selected);
++            }
++        }
++        customData.remove(NativeItemHoverText.RETAINED_TEXT_TAG);
+         final List<String> restrictions = this.itemRestrictions(bedrockItem);
+         if (!restrictions.isEmpty()) {
+             appendJavaRestrictions(javaItem.dataContainer(), restrictions);
+diff --git a/src/main/resources/assets/viabedrock/data/bedrock/item_descriptions.json b/src/main/resources/assets/viabedrock/data/bedrock/item_descriptions.json
+index b6a67dd3b5c7f5ae0e9cba175cdcfb1dfac62bfe..20896c02f643484b8b852b3fa36f6dd84752c2d9 100644
+--- a/src/main/resources/assets/viabedrock/data/bedrock/item_descriptions.json
++++ b/src/main/resources/assets/viabedrock/data/bedrock/item_descriptions.json
+@@ -1,6 +1,103 @@
+ {
+   "format": 1,
+   "protocol": 2259,
++  "rarities": {
++    "minecraft:angler_pottery_sherd": 1,
++    "minecraft:archer_pottery_sherd": 1,
++    "minecraft:arms_up_pottery_sherd": 1,
++    "minecraft:beacon": 2,
++    "minecraft:blade_pottery_sherd": 1,
++    "minecraft:bolt_armor_trim_smithing_template": 1,
++    "minecraft:book": 1,
++    "minecraft:brewer_pottery_sherd": 1,
++    "minecraft:burn_pottery_sherd": 1,
++    "minecraft:chainmail_boots": 1,
++    "minecraft:chainmail_chestplate": 1,
++    "minecraft:chainmail_helmet": 1,
++    "minecraft:chainmail_leggings": 1,
++    "minecraft:coast_armor_trim_smithing_template": 1,
++    "minecraft:conduit": 1,
++    "minecraft:creeper_banner_pattern": 1,
++    "minecraft:danger_pottery_sherd": 1,
++    "minecraft:disc_fragment_5": 1,
++    "minecraft:dragon_breath": 1,
++    "minecraft:dragon_egg": 3,
++    "minecraft:dune_armor_trim_smithing_template": 1,
++    "minecraft:echo_shard": 1,
++    "minecraft:elytra": 3,
++    "minecraft:experience_bottle": 1,
++    "minecraft:explorer_pottery_sherd": 1,
++    "minecraft:eye_armor_trim_smithing_template": 2,
++    "minecraft:flow_armor_trim_smithing_template": 1,
++    "minecraft:flow_banner_pattern": 2,
++    "minecraft:flow_pottery_sherd": 1,
++    "minecraft:friend_pottery_sherd": 1,
++    "minecraft:goat_horn": 1,
++    "minecraft:guster_banner_pattern": 2,
++    "minecraft:guster_pottery_sherd": 1,
++    "minecraft:heart_of_the_sea": 1,
++    "minecraft:heart_pottery_sherd": 1,
++    "minecraft:heartbreak_pottery_sherd": 1,
++    "minecraft:heavy_core": 3,
++    "minecraft:host_armor_trim_smithing_template": 1,
++    "minecraft:howl_pottery_sherd": 1,
++    "minecraft:mace": 3,
++    "minecraft:miner_pottery_sherd": 1,
++    "minecraft:mojang_banner_pattern": 2,
++    "minecraft:mourner_pottery_sherd": 1,
++    "minecraft:music_disc_11": 1,
++    "minecraft:music_disc_13": 1,
++    "minecraft:music_disc_5": 1,
++    "minecraft:music_disc_blocks": 1,
++    "minecraft:music_disc_bounce": 1,
++    "minecraft:music_disc_cat": 1,
++    "minecraft:music_disc_chirp": 1,
++    "minecraft:music_disc_creator": 2,
++    "minecraft:music_disc_creator_music_box": 1,
++    "minecraft:music_disc_far": 1,
++    "minecraft:music_disc_flurry": 1,
++    "minecraft:music_disc_lava_chicken": 1,
++    "minecraft:music_disc_mall": 1,
++    "minecraft:music_disc_mellohi": 1,
++    "minecraft:music_disc_otherside": 2,
++    "minecraft:music_disc_pigstep": 2,
++    "minecraft:music_disc_precipice": 1,
++    "minecraft:music_disc_relic": 1,
++    "minecraft:music_disc_stal": 1,
++    "minecraft:music_disc_strad": 1,
++    "minecraft:music_disc_tears": 1,
++    "minecraft:music_disc_wait": 1,
++    "minecraft:music_disc_ward": 1,
++    "minecraft:nautilus_shell": 1,
++    "minecraft:nether_star": 2,
++    "minecraft:netherite_upgrade_smithing_template": 1,
++    "minecraft:ominous_bottle": 1,
++    "minecraft:piglin_banner_pattern": 1,
++    "minecraft:plenty_pottery_sherd": 1,
++    "minecraft:prize_pottery_sherd": 1,
++    "minecraft:raiser_armor_trim_smithing_template": 1,
++    "minecraft:recovery_compass": 1,
++    "minecraft:rib_armor_trim_smithing_template": 1,
++    "minecraft:scrape_pottery_sherd": 1,
++    "minecraft:sentry_armor_trim_smithing_template": 1,
++    "minecraft:shaper_armor_trim_smithing_template": 1,
++    "minecraft:sheaf_pottery_sherd": 1,
++    "minecraft:shelter_pottery_sherd": 1,
++    "minecraft:silence_armor_trim_smithing_template": 3,
++    "minecraft:skull_banner_pattern": 2,
++    "minecraft:skull_pottery_sherd": 1,
++    "minecraft:sniffer_egg": 1,
++    "minecraft:snort_pottery_sherd": 1,
++    "minecraft:snout_armor_trim_smithing_template": 1,
++    "minecraft:spire_armor_trim_smithing_template": 2,
++    "minecraft:tide_armor_trim_smithing_template": 1,
++    "minecraft:totem_of_undying": 1,
++    "minecraft:trident": 2,
++    "minecraft:vex_armor_trim_smithing_template": 2,
++    "minecraft:ward_armor_trim_smithing_template": 2,
++    "minecraft:wayfinder_armor_trim_smithing_template": 1,
++    "minecraft:wild_armor_trim_smithing_template": 1
++  },
+   "enchantments": [
+     {
+       "key": "enchantment.protect.all",
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
+index bb5b5306d06e2925714a323546a45afdfdc8bffe..d21f9c7eddbdc06a1de083c35033112acb7a4034 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
+@@ -42,6 +42,22 @@ final class NativeEquipmentHoverTextTest {
+             "attribute.name.generic.attackDamage", "Attack Damage", "attribute.name.generic.armor", "Armor",
+             "item.dyed", "Dyed");
+ 
++    @Test
++    void selectedLabelKeepsStackOrderAndOmitsAttributesAndLore() {
++        final var data = stack(17, 2);
++        data.getListTag("ench", CompoundTag.class).add(stack(9, 4).getListTag("ench", CompoundTag.class).get(0));
++        data.getListTag("ench", CompoundTag.class).add(stack(28, 1).getListTag("ench", CompoundTag.class).get(0));
++        assertEquals("§o§bTitle§r\n§7Unbreaking II§r\n§7Sharpness IV§r\n§7Curse of Vanishing",
++                NativeEquipmentHoverText.selected("minecraft:diamond_sword", "Title", true, data, key -> switch (key) {
++                    case "enchantment.durability" -> "Unbreaking";
++                    case "enchantment.curse.vanishing" -> "Curse of Vanishing";
++                    default -> TEXT.getOrDefault(key, key);
++                }));
++        assertEquals("§o§bSun", NativeEquipmentHoverText.selected("minecraft:nether_star", "Sun", true, null, Function.identity()));
++        assertEquals("§dElytra§r\n§7Protection II",
++                NativeEquipmentHoverText.selected("minecraft:elytra", "Elytra", false, stack(0, 2), TEXT::get));
++    }
++
+     @Test
+     void ordinaryNamesKeepLoreAndEquipmentWithoutCustomItalics() {
+         assertEquals("§fDiamant§r", NativeEquipmentHoverText.describe(false, "minecraft:diamond", null, Function.identity(), "Diamant"));
