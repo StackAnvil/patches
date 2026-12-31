@@ -38,4 +38,25 @@ final class CustomFormStateTest {
         assertTrue(state.responseValues().get(0).getAsBoolean());
         assertThrows(IllegalArgumentException.class, () -> state.select(0, 1));
     }
+
+    @Test
+    void multipleChoicesStayExpandedUntilTheHeaderCloses() {
+        final var state = new CustomFormState("""
+                {"type":"custom_form","content":[{"type":"multiselect","options":["A","B","C"]}]}
+                """, """
+                {"format":2,"inputs":[{"index":0,"type":"multiselect","options":["A","B","C"],"value":[2,0]}]}
+                """);
+        state.expand(0);
+        state.select(0, 0);
+        state.select(0, 1);
+        assertTrue(state.expanded().contains(0));
+        state.expand(0);
+        assertTrue(state.expanded().isEmpty());
+        assertEquals("[[1,2]]", state.responseValues().toString());
+        assertThrows(IllegalArgumentException.class, () -> state.select(0, 3));
+        state.expand(0);
+        state.select(0, 2);
+        state.select(0, 1);
+        assertEquals("[[]]", state.responseValues().toString());
+    }
 }

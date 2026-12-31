@@ -105,9 +105,20 @@ public class CustomFormState {
 
     public void select(final int index, final int option) {
         final var input = this.input(index);
-        if (!Set.of("dropdown", "step_slider").contains(this.type(index))
+        if (!Set.of("dropdown", "step_slider", "multiselect").contains(this.type(index))
                 || option < 0 || option >= input.getAsJsonArray("options").size())
             throw new IllegalArgumentException("Invalid custom form option");
+        if (this.type(index).equals("multiselect")) {
+            final boolean[] checked = new boolean[input.getAsJsonArray("options").size()];
+            for (final JsonElement entry : this.values.get(index).getAsJsonArray()) checked[entry.getAsInt()] = true;
+            checked[option] = !checked[option];
+            final JsonArray selection = new JsonArray();
+            for (int i = 0; i < checked.length; i++) {
+                if (checked[i]) selection.add(i);
+            }
+            this.values.set(index, selection);
+            return;
+        }
         this.values.set(index, new JsonPrimitive(option));
         this.expanded.remove(index);
     }

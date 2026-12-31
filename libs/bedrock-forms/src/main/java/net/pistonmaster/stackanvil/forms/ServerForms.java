@@ -29,7 +29,7 @@ import java.util.Set;
 /** Field defaults and wire responses for Bedrock server forms. */
 public final class ServerForms {
     public static final int MAX_BUTTONS = 1024;
-    public static final Set<String> CUSTOM_TYPES = Set.of("label", "header", "divider", "toggle", "input", "slider", "step_slider", "dropdown");
+    public static final Set<String> CUSTOM_TYPES = Set.of("label", "header", "divider", "toggle", "input", "slider", "step_slider", "dropdown", "multiselect");
     public static final Set<String> ACTION_TYPES = Set.of("button", "header", "label", "divider");
 
     private ServerForms() { }
@@ -88,6 +88,7 @@ public final class ServerForms {
                 case "label", "header", "divider" -> value.isJsonNull();
                 case "toggle" -> value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean();
                 case "input" -> value.isJsonPrimitive() && value.getAsJsonPrimitive().isString() && value.getAsString().length() <= 100;
+                case "multiselect" -> validSelection(options(element), value);
                 case "slider" -> validSliderValue(element, value);
                 case "dropdown", "step_slider" -> value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()
                         && value.getAsDouble() == value.getAsInt() && value.getAsInt() >= 0
@@ -100,6 +101,16 @@ public final class ServerForms {
             result.add(value.deepCopy());
         }
         return result;
+    }
+
+    private static boolean validSelection(final JsonArray options, final JsonElement value) {
+        if (!value.isJsonArray()) return false;
+        for (final JsonElement index : value.getAsJsonArray()) {
+            if (!index.isJsonPrimitive() || !index.getAsJsonPrimitive().isNumber()
+                    || index.getAsDouble() != index.getAsInt() || index.getAsInt() < 0
+                    || index.getAsInt() >= options.size()) return false;
+        }
+        return true;
     }
 
     private static boolean validSliderValue(final JsonObject element, final JsonElement value) {
@@ -118,6 +129,7 @@ public final class ServerForms {
             return element.get("default");
         }
         return switch (string(element, "type")) {
+            case "multiselect" -> new JsonArray();
             case "toggle" -> new JsonPrimitive(false);
             case "input" -> new JsonPrimitive("");
             case "slider" -> element.has("min") ? element.get("min") : JsonNull.INSTANCE;
