@@ -11,3 +11,5 @@ The local NetherNet fixture dropped the first wake request and forced a morning 
 Before the fix, Java ignored corrections between the local request and the server wake. In all eight repeated trials, both clients returned to the bed on correction and settled at the same bedside position. Both reported the same six heights during a full descent between corrections. An early correction can still skip the initial lift on Java.
 
 Across 16 bed entries per client, all 1,008 native and 1,004 Java sleeping frames reported zero motion. Each entry reported vertical collision once, on its first frame. The first movement away from the bed reported downward motion without adding the sideways distance to the exit.
+
+Across six native runs, all 81 wake actions refreshed the selected camera perspective once. Java sent 16 refreshes for 16 actions in each of two delayed wake runs. Both clients kept the selected rear perspective while asleep.
