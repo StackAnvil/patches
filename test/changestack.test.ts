@@ -91,6 +91,33 @@ new file mode 100644
     await commit("docs: update the upstream README");
     await run("sync");
     expect(await git(output, "show", "main:README.md")).toBe("# Read only\n\nupdated");
+    // A branch with a different tree merges published main as its second
+    // parent. The merge itself has no diff against its first parent.
+    const published = await git(source, "rev-parse", "HEAD");
+    const previous = await git(output, "rev-parse", "main");
+    await patch("downstream", "merged");
+    await git(source, "add", "patches");
+    const tree = await git(source, "write-tree");
+    const side = await git(source, "commit-tree", tree, "-p", published + "^", "-m", "side");
+    const merge = await git(
+      source,
+      "commit-tree",
+      tree,
+      "-p",
+      side,
+      "-p",
+      published,
+      "-m",
+      "merge",
+    );
+    await git(source, "update-ref", "HEAD", merge, published);
+    await run("backfill");
+    expect(await git(output, "rev-parse", "main^")).toBe(previous);
+    expect(await git(output, "show", "main:README.md")).toBe("# Read only\n\nmerged");
+    expect(await git(output, "show", "-s", "--format=%B", "main")).toContain(
+      "StackAnvil-Commit: " + merge,
+    );
+    await run("sync");
     await run("verify");
     const saved = await git(output, "rev-parse", "main");
     await writeFile(join(patches, "downstream/feature.patch"), "broken");

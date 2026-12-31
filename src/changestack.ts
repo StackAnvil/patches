@@ -92,17 +92,73 @@ export const replay = Effect.fn("replay")(function* (
   const ref = "refs/heads/main";
   const current = yield* git("for-each-ref", "--format=%(objectname)", ref);
   const prefix = `patches/${project}`;
-  const history = (yield* read(
-    "log",
-    "--first-parent",
-    "--reverse",
-    "--format=%H",
-    "HEAD",
-    "--",
-    "targets.json",
-    noticePath,
-    prefix,
-  )).split("\n");
+  const changes = (range: string) =>
+    read(
+      "log",
+      "--first-parent",
+      "--reverse",
+      "--format=%H",
+      range,
+      "--",
+      "targets.json",
+      noticePath,
+      prefix,
+    ).pipe(Effect.map((log) => log.split("\n").filter(Boolean)));
+
+  // A push can merge the previous main as a second parent. Follow the published
+  // lineage up to that point, then replay the merge itself, even when its tree
+  // matches its first parent and a path-limited git log would omit it.
+  const published = current
+    ? (yield* git(
+        "log",
+        "--first-parent",
+        "--format=%(trailers:key=StackAnvil-Commit,valueonly,separator=%x2C)",
+        current,
+      ))
+        .split("\n")
+        .filter(Boolean)
+    : [];
+  // A fresh clone has no mirror trailers for the two camera updates already
+  // published before the library branch became main.
+  if (project === "viabedrock" || project === "viafabricplus-bedrock") {
+    const camera =
+      project === "viabedrock"
+        ? "f35d29aaef8380264b700ba82ef6ae8cd9b000a4"
+        : "e75a9af8d9a8b16c737cd27248de45a2507977cc";
+    const latest = published[0];
+    if (
+      !published.includes(camera) &&
+      (yield* read("merge-base", "--is-ancestor", camera, "HEAD").pipe(Effect.isSuccess)) &&
+      (!latest ||
+        (yield* read("merge-base", "--is-ancestor", latest, camera).pipe(Effect.isSuccess)))
+    )
+      published.unshift(camera);
+  }
+  let end = "HEAD";
+  let lineage = new Set((yield* read("rev-list", "--first-parent", end)).split("\n"));
+  const suffix: string[] = [];
+  for (const sha of published) {
+    if (lineage.has(sha)) continue;
+    if (
+      !/^[a-f0-9]{40}$/u.test(sha) ||
+      !(yield* read("merge-base", "--is-ancestor", sha, end).pipe(Effect.isSuccess))
+    )
+      return yield* Effect.fail(`Cannot resume from ${current}: unrelated source ${sha}`);
+    const merge = required(
+      (yield* read(
+        "rev-list",
+        "--first-parent",
+        "--ancestry-path",
+        "--reverse",
+        `${sha}..${end}`,
+      )).split("\n")[0],
+      "merge",
+    );
+    suffix.unshift(merge, ...(yield* changes(`${merge}..${end}`)));
+    end = sha;
+    lineage = new Set((yield* read("rev-list", "--first-parent", end)).split("\n"));
+  }
+  const history = [...(yield* changes(end)), ...suffix];
   if (mode !== "backfill" && !current)
     return yield* Effect.fail(`Run backfill first for ${project}`);
   let tip = mode === "verify" ? "" : current;
