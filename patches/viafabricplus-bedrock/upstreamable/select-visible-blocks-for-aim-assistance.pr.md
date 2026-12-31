@@ -9,7 +9,14 @@ the selected block face, attack coordinates, server damage and misses.
 An excluded wall blocked the cow. Clearing assistance restored ordinary
 picking. A wider preset selected an off-center cow over an excluded floor.
 
-The comparison uses a single adult cow and full blocks. Native tag and
-family exclusions, multipart actors, liquids, debug cycling and control
-scheme differences still need checks. Translated block shapes can differ
-from native selection boxes.
+In a separate Survival world, both clients aimed at the top face of
+water and lava sources four blocks ahead. Each client filled a single
+empty bucket twice per fluid. The server replaced the selected slot
+and removed the source once per click. The transaction bodies matched
+apart from the request IDs. Before the fix, Java targeted the rendered
+water surface and sent a use in air.
+
+Native tag and family exclusions, multipart actors, flowing and
+waterlogged blocks, debug cycling and control scheme differences still
+need checks. Translated block shapes can differ from native selection
+boxes.
