@@ -422,6 +422,8 @@ public final class NativeCaptureSelfTest {
                     packs.accept(83, chunk);
                 } finally { chunk.release(); }
             }
+            // A late retransmission before STACK must leave the completed export available.
+            deliverPack(packs, name, Arrays.copyOf(bytes, split));
             ByteBuf stack = Unpooled.buffer();
             try {
                 stack.writeBoolean(false); BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(stack, 1);

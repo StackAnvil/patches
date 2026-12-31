@@ -34,6 +34,7 @@ final class NativeCapturePacks implements AutoCloseable {
         String selection;
         byte[] bytes;
         byte[] expectedHash;
+        int archiveSize;
         int chunkSize;
         BitSet received;
         ResourcePack parsed;
@@ -152,7 +153,8 @@ final class NativeCapturePacks implements AutoCloseable {
         byte[] hash = BedrockTypes.BYTE_ARRAY.read(input);
         if (size < 1 || size > MAX_PACK_BYTES || chunkSize < 1 || chunkSize > MAX_PACK_BYTES || pack.bytes != null || (hash.length != 0 && hash.length != 32)) throw new IOException("Invalid pack chunk description");
         reserve((int) size);
-        pack.bytes = new byte[(int) size]; pack.chunkSize = (int) chunkSize;
+        pack.archiveSize = (int) size;
+        pack.bytes = new byte[pack.archiveSize]; pack.chunkSize = (int) chunkSize;
         pack.expectedHash = hash; pack.received = new BitSet();
     }
 
@@ -162,8 +164,9 @@ final class NativeCapturePacks implements AutoCloseable {
         input.skipBytes(Long.BYTES); // Bedrock 1.26.70.3 uses the chunk index even if the byte offset disagrees.
         long offset = index * pack.chunkSize;
         byte[] data = BedrockTypes.BYTE_ARRAY.read(input);
-        if (pack.bytes == null || offset >= pack.bytes.length
-                || data.length != Math.min(pack.chunkSize, pack.bytes.length - offset)) throw new IOException("Invalid resource pack chunk");
+        if (offset >= pack.archiveSize
+                || data.length != Math.min(pack.chunkSize, pack.archiveSize - offset)) throw new IOException("Invalid resource pack chunk");
+        if (pack.bytes == null) return; // A late chunk cannot change a completed export.
         System.arraycopy(data, 0, pack.bytes, (int) offset, data.length);
         pack.received.set((int) index);
         int chunks = (int) (((long) pack.bytes.length + pack.chunkSize - 1) / pack.chunkSize);
