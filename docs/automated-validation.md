@@ -25,7 +25,7 @@ For upstream application checks, run:
 
 ```bash
 bun run stack health all --upstream --output dist/patch-health.json
-bun run stack health cubeconverter --upstream --output dist/cubeconverter-health.json
+bun run stack health viabedrock --upstream --output dist/viabedrock-health.json
 ```
 
 The command clones each selected upstream into a temporary directory. It leaves generated editing checkouts and saved patches untouched.

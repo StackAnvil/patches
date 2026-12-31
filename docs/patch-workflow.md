@@ -53,8 +53,7 @@ The [PaperSpigot 1.8.8 apply script](https://github.com/PaperMC/Paper-archive/bl
 | Independently test an upstreamable patch     | `bun run pr check <project>` applies the first patch to clean upstream. Add `--patch <file>` to check another patch.                                                                                                                                                                                      |
 
 StackAnvil keeps `setup`, `upstreamable`, `deferred`, and `downstream` separate in `series.json`. Full builds apply them in that order. Setup prepares StackAnvil builds. Upstreamable patches can become focused PRs. Deferred patches track work that another contributor already owns upstream, with a reason and PR link for each entry. Downstream patches record why a policy applies only to StackAnvil. The PR checkout applies the first upstreamable patch to the pinned upstream base.
-CubeConverter PRs include the complete feature, its regression tests, and required API migrations.
-For other projects, PR preparation excludes test sources, fixtures, test dependencies, and test-only Gradle configuration.
+PR preparation excludes test sources, fixtures, test dependencies, and test-only Gradle configuration.
 The saved patches and full-stack checkouts retain these local tests.
 After upstream merges a feature, remove its local tests when retiring the owning patch.
 Do not submit those tests as a separate upstream PR.
@@ -74,7 +73,7 @@ Exports omit the Git version footer and diffstats to reduce noise in GitHub comm
 Author details, commit messages, binary changes, and full blob hashes remain in the saved patches.
 Changes to blob hashes and hunk positions still appear when earlier patches change the affected source files.
 
-Paper's per-file source and resource patches solve the problem of editing decompiled Minecraft code. Our four patch targets are existing Git repositories, so they do not need that layer. We also apply patches one at a time instead of building a large `git am` argument list. This keeps conflict recovery tied to one explicit `series.json` entry and avoids the older Windows command-length issue. We do not add Paper-specific source markers to upstream code.
+Paper's per-file source and resource patches solve the problem of editing decompiled Minecraft code. Our three patch targets are existing Git repositories, so they do not need that layer. We also apply patches one at a time instead of building a large `git am` argument list. This keeps conflict recovery tied to one explicit `series.json` entry and avoids the older Windows command-length issue. We do not add Paper-specific source markers to upstream code.
 
 ## Daily commands
 
@@ -109,8 +108,7 @@ bun run pr sync viabedrock --patch 0085-resolve-server-effects-relative-to-their
 
 A successful `pr check` proves that the selected PR patch applies without setup.
 Use `pr build` to build that patch with the upstream build configuration.
-For CubeConverter, this also runs the included regression tests.
-For other projects, run the excluded regression tests through the full stack separately.
+Run the excluded regression tests through the full stack separately.
 Identify the validation scope in the PR notes.
 PR builds select the target JDK from `targets.json`, just like full builds.
 Set `STACKANVIL_JAVA_<version>` to select an installed JDK explicitly.
@@ -158,7 +156,6 @@ Use the same `--patch` option with `pr build` and `pr assign`. If a selected pat
 | ViaBedrock            | `RaphiMC` (RK_01), `Exterminate5573`         |
 | viafabricplus-bedrock | `RaphiMC`, `Exterminate5573`, `florianreuth` |
 | ViaProxy              | `RaphiMC` (RK_01)                            |
-| CubeConverter         | None                                         |
 
 New PRs open ready for review. If you manually convert a PR to a draft, the tool still assigns it and waits to request reviews. After you mark it ready, run `bun run pr assign <project>` or `bun run pr sync <project>`. Add `--patch <file>` to target a standalone PR. Assignment needs upstream triage or write access. Review requests need upstream write access. The command reports actions it could not complete, so an upstream maintainer can finish them.
 

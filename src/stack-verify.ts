@@ -23,7 +23,12 @@ export const runGit = (args: string[], cwd: string) =>
 /** Returns the projects whose committed stack a change to these repository paths can break. */
 export function affectedProjects(files: readonly string[], ids: readonly string[]): string[] {
   // A new pinned base changes what every patch applies to.
-  if (files.includes("targets.json")) return [...ids];
+  if (
+    files.some((file) =>
+      ["targets.json", "cubeconverter.json", "cubeconverter.init.gradle"].includes(file),
+    )
+  )
+    return [...ids];
   const changed = new Set(
     files
       .flatMap((file) => /^patches\/([^/]+)(?:\/|$)/u.exec(file)?.[1] ?? [])
@@ -161,6 +166,8 @@ export async function extractSnapshot(
             "bedrock-assets.json",
             "native/oreui-shaper",
             "libs",
+            "cubeconverter.json",
+            "cubeconverter.init.gradle",
             "libdatachannel.json",
             "viafabricplus.json",
           ]

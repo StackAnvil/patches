@@ -113,12 +113,7 @@ async function applies(directory: string, patch: string, reverse = false): Promi
   }
 }
 
-async function standaloneApply(
-  directory: string,
-  patch: string,
-  base: string,
-  project: string,
-): Promise<Check> {
+async function standaloneApply(directory: string, patch: string, base: string): Promise<Check> {
   // Earlier checks must not leave blobs behind. A fresh pr check clone lacks them, so a three-way
   // fallback that uses another patch's result would report a dependent patch as standalone.
   const objects = join(directory, ".git", "stackanvil-standalone-objects");
@@ -132,7 +127,7 @@ async function standaloneApply(
       }),
     );
   try {
-    const projected = projectPrPatch(await readFile(patch, "utf8"), project);
+    const projected = projectPrPatch(await readFile(patch, "utf8"));
     const prPatch = join(directory, ".git", "stackanvil-pr.patch");
     await writeFile(prPatch, projected.patch);
     // Match pr check's three-way application, with no setup or preceding patch in the source tree.
@@ -181,12 +176,7 @@ export async function inspectUpstream(
     await runGit(["checkout", "--detach", target.baseSha], directory);
     for (const patch of report.patches) {
       if (patch.group === "upstreamable" && patch.prerequisites.length === 0)
-        patch.standalone = await standaloneApply(
-          directory,
-          patchPath(patch),
-          target.baseSha,
-          report.project,
-        );
+        patch.standalone = await standaloneApply(directory, patchPath(patch), target.baseSha);
     }
     const commits: string[] = [];
     for (const patch of report.patches) {
@@ -230,7 +220,6 @@ export async function inspectUpstream(
           directory,
           patchPath(patch),
           report.upstreamSha,
-          report.project,
         );
     }
     for (const patch of report.patches) {

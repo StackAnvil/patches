@@ -2,9 +2,9 @@
 
 **Website:** [stackanvil.pistonmaster.net](https://stackanvil.pistonmaster.net) · [Player guide](https://stackanvil.pistonmaster.net/getting-started/) · [Build from source](https://stackanvil.pistonmaster.net/build-from-source/) · [Downloads](https://stackanvil.pistonmaster.net/releases/)
 
-StackAnvil is a place to test changes across ViaBedrock, viafabricplus-bedrock, CubeConverter, and ViaProxy. It uses a pinned upstream ViaFabricPlus build. Each upstream-sized feature lives in one patch. Contributors can try the full build while upstream reviews one feature at a time.
+StackAnvil is a place to test changes across ViaBedrock, viafabricplus-bedrock, and ViaProxy. It pins [CubeConverter source](cubeconverter.json) and a ViaFabricPlus build. Each upstream-sized feature lives in one patch. Contributors can try the full build while upstream reviews one feature at a time.
 
-We welcome bug reports, test results, and patches. You do not need to work on all four patch targets. Start with the project you know.
+We welcome bug reports, test results, and patches. You do not need to work on all three patch targets. Start with the project you know.
 
 ## Play from Java Edition
 
@@ -14,7 +14,7 @@ Use the [player guide](https://stackanvil.pistonmaster.net/getting-started/) to 
 
 ## Use the libraries in a project
 
-The four patched projects are published to the [StackAnvil Maven repository](https://stackanvil-maven.pistonmaster.net/) under the group ID `io.github.stackanvil`. The [Maven and Javadocs guide](https://stackanvil.pistonmaster.net/libraries/) gives the Gradle setup, artifact IDs, version links, and API references.
+The three patched projects and the CubeConverter build are published to the [StackAnvil Maven repository](https://stackanvil-maven.pistonmaster.net/) under the group ID `io.github.stackanvil`. The [Maven and Javadocs guide](https://stackanvil.pistonmaster.net/libraries/) gives the Gradle setup, artifact IDs, version links, and API references.
 
 ## How the stack works
 
@@ -31,7 +31,6 @@ The full build applies every group in that order. Our upstream PR branch starts 
 | --------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | ViaBedrock            | [ViaVersionAddons/ViaBedrock](https://github.com/ViaVersionAddons/ViaBedrock)                       | [`series.json`](patches/viabedrock/series.json)            |
 | viafabricplus-bedrock | [ViaVersionAddons/viafabricplus-bedrock](https://github.com/ViaVersionAddons/viafabricplus-bedrock) | [`series.json`](patches/viafabricplus-bedrock/series.json) |
-| CubeConverter         | [AlexProgrammerDE/CubeConverter](https://github.com/AlexProgrammerDE/CubeConverter)                 | [`series.json`](patches/cubeconverter/series.json)         |
 | ViaProxy              | [ViaVersion/ViaProxy](https://github.com/ViaVersion/ViaProxy)                                       | [`series.json`](patches/viaproxy/series.json)              |
 
 ## Try a stack
@@ -94,7 +93,7 @@ The sync command adds the project's default PR assignees when your GitHub accoun
 
 ## Builds and licenses
 
-[GitHub releases](https://github.com/StackAnvil/patches/releases) provide four StackAnvil patch-stack JARs, the Foundry companion mod, the pinned upstream ViaFabricPlus JAR, and a `.mrpack` for the Fabric client. The [Maven repository](https://stackanvil-maven.pistonmaster.net/) serves the StackAnvil release artifacts. A full build can contain features that are still under upstream review. Test it before using it in a production server.
+[GitHub releases](https://github.com/StackAnvil/patches/releases) provide three patched JARs, the CubeConverter build, the Foundry companion mod, the pinned upstream ViaFabricPlus JAR, and a `.mrpack` for the Fabric client. The [Maven repository](https://stackanvil-maven.pistonmaster.net/) serves the StackAnvil release artifacts. A full build can contain features that are still under upstream review. Test it before using it in a production server.
 
 Maintainers can use the [VFP Bedrock add-on publishing guide](docs/publishing-vfp-vb-addon.md) to manage the StackAnvil listings on mod platforms.
 

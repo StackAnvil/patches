@@ -265,7 +265,7 @@ export const sync = Effect.fn("sync")(function* (
   const projected =
     mode === "pr" && prSource !== undefined
       ? yield* Effect.tryPromise({
-          try: () => readFile(prSource, "utf8").then((patch) => projectPrPatch(patch, id)),
+          try: () => readFile(prSource, "utf8").then((patch) => projectPrPatch(patch)),
           catch: stackError,
         })
       : undefined;
@@ -362,7 +362,7 @@ export const assertPrProductionChanges = Effect.fn("assertPrProductionChanges")(
     dir,
   );
   const projected = yield* Effect.try({
-    try: () => projectPrPatch(diff, project),
+    try: () => projectPrPatch(diff),
     catch: (cause) => stackError(cause),
   });
   if (project)

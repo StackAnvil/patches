@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -9,7 +9,7 @@ import {
   prepareBuildInputs,
 } from "../src/build.ts";
 import { buildOrder } from "../src/dependencies.ts";
-import { getTargets } from "../src/model.ts";
+import { getTargets, root } from "../src/model.ts";
 
 const variables = [
   "STACKANVIL_JAVA_17",
@@ -135,6 +135,7 @@ test("a full build reports every missing input before the first Gradle build", a
   process.env["STACKANVIL_JAVA_17"] = await jdk("21.0.11");
   process.env["STACKANVIL_JAVA_25"] = await jdk("25.0.1");
   const targets = await getTargets();
+  await copyFile(join(root,"cubeconverter.json"),join(repository,"cubeconverter.json"));
   const result = prepareBuildInputs(buildOrder(targets, "all"), targets, repository);
   // CubeConverter and ViaBedrock come first in the order, but the add-on's inputs are still checked.
   await expect(result).rejects.toThrow("STACKANVIL_JAVA_17 must name a Java 17 JDK home");

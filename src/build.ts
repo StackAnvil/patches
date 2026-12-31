@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { Effect, Record as EffectRecord, Schema } from "effect";
 import { parseJson, encodeIndentedJson, optionalEnv, required } from "./guards.ts";
 import { cubeModuleNames } from "./artifact-names.ts";
+import { cubeConverterTarget, cubeSource, type CubeTarget } from "./cubeconverter.ts";
 import { buildOrder } from "./dependencies.ts";
 import { getTarget, getTargets, listArtifacts, root, type Target } from "./model.ts";
 import { command, scratchEnvironment } from "./process.ts";
@@ -307,8 +308,9 @@ function libraryArguments(repository: string, id: string): string[] {
   ];
 }
 
+type BuildTarget = Target | CubeTarget;
 interface BuildInputs {
-  target: Target;
+  target: BuildTarget;
   environment: NodeJS.ProcessEnv;
   gradleArguments: string[];
 }
@@ -330,7 +332,10 @@ export async function prepareBuildInputs(
   };
   // Check targets one at a time because the bundled asset checks read large archives.
   for (const id of order) {
-    const target = required(targets[id], `The ${id} target`);
+    const target =
+      id === "cubeconverter"
+        ? await cubeConverterTarget(repository)
+        : required(targets[id], `The ${id} target`);
     const environment = await buildEnvironment(target.java).catch(report);
     // Only the add-on's setup patch embeds the shaper, so PR builds do not need it.
     // Use this checkout (or the committed verification snapshot) for the composite build.
@@ -343,6 +348,9 @@ export async function prepareBuildInputs(
         target,
         environment,
         gradleArguments: [
+          ...(id === "cubeconverter"
+            ? ["--init-script", join(repository, "cubeconverter.init.gradle")]
+            : []),
           ...assetArguments,
           ...shaperArguments,
           ...libraryArguments(repository, id),
@@ -511,7 +519,7 @@ const runGradle = Effect.fn("runGradle")(function* (
   return yield* command(gradle.program, gradle.args, dir, environment);
 });
 
-const pomTask = (target: Target) =>
+const pomTask = (target: BuildTarget) =>
   `${target.artifactProject ?? ""}:generatePomFileFor${target.publication}Publication`;
 
 const buildOne = Effect.fn("buildOne")(function* (
@@ -521,8 +529,8 @@ const buildOne = Effect.fn("buildOne")(function* (
   buildId: string,
   libDataChannelVersion?: string,
 ) {
-  const dir = yield* sync(id);
   const { target } = input;
+  const dir = "sha256" in target ? yield* cubeSource(root, target) : yield* sync(id);
   yield* runGradle(
     id,
     input,
@@ -592,6 +600,7 @@ const buildOne = Effect.fn("buildOne")(function* (
     target: id,
     upstream: target.upstream,
     baseSha: target.baseSha,
+    ...("sha256" in target ? { sourceSha256: target.sha256 } : {}),
     coordinates: `${coordinate.group}:${coordinate.artifact}:${coordinate.version}`,
     dependencies: [
       ...target.dependsOn,
@@ -713,7 +722,7 @@ export async function prepareJavaChecks(
   const { built, libDataChannelVersion } = await Effect.runPromise(
     prepareDependencies(order, order.includes("viafabricplus-bedrock"), snapshot),
   );
-  return async (id: string, dir: string) => {
+  const check = async (id: string, dir: string) => {
     const input = required(inputs.get(id), id);
     const publish = [...inputs.values()].some(({ target }) => target.dependsOn.includes(id));
     const tasks = publish ? ["check", "assemble", pomTask(input.target)] : ["check"];
@@ -727,6 +736,15 @@ export async function prepareJavaChecks(
       built.set(id, coordinate);
     }
   };
+  const cube = inputs.get("cubeconverter")?.target;
+  if (cube && "sha256" in cube) {
+    await cubeSource(snapshot, cube).pipe(
+      Effect.flatMap((dir) => Effect.promise(() => check("cubeconverter", dir))),
+      Effect.scoped,
+      Effect.runPromise,
+    );
+  }
+  return check;
 }
 
 export const build = Effect.fn("build")(function* (id: string) {
@@ -749,7 +767,7 @@ export const build = Effect.fn("build")(function* (id: string) {
   );
   for (const [index, [target, input]] of [...inputs].entries()) {
     print(`Building ${target} (${index + 1}/${inputs.size})`);
-    yield* buildOne(target, input, built, buildId, libDataChannelVersion);
+    yield* Effect.scoped(buildOne(target, input, built, buildId, libDataChannelVersion));
   }
   const includeCompanion = order.includes("viafabricplus-bedrock");
   if (includeCompanion) {

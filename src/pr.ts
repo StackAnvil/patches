@@ -194,9 +194,7 @@ export function renderPrBody(
           "",
           provenance,
           "",
-          id === "cubeconverter"
-            ? "This PR includes the complete CubeConverter feature and its regression tests. StackAnvil setup remains excluded."
-            : "Test sources, fixtures, and test-only build configuration stay in StackAnvil's local stack and are excluded from this PR.",
+          "Test sources, fixtures, and test-only build configuration stay in StackAnvil's local stack and are excluded from this PR.",
           "",
           content,
         ];

@@ -314,16 +314,13 @@ function filterGradleDiff(
   };
 }
 
-/** CubeConverter publishes its complete feature; other projects retain tests locally. */
 export function projectPrPatch(
   patch: string,
-  project?: string,
   gradleRanges?: Map<string, [number, number][]>,
 ): PrPatch {
   const normalized = patch.replaceAll("\r\n", "\n");
   const start = normalized.search(/^diff --git /mu);
   if (start < 0) throw new Error("Patch has no file changes");
-  if (project === "cubeconverter") return { patch: normalized, omittedTests: false };
   const separator = normalized.lastIndexOf("\n---\n", start);
   const prefix =
     separator === -1

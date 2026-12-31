@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { Effect, type Layer, ManagedRuntime } from "effect";
 import {
   FetchHttpClient,
   HttpClient,
   type HttpClientError,
-  type HttpClientRequest,
+  HttpClientRequest,
   type HttpClientResponse,
 } from "effect/http";
 
@@ -41,4 +42,14 @@ export function sendRequest<A>(
   return client === FetchHttpClient.layer
     ? httpRuntime.runPromise(program)
     : program.pipe(Effect.provide(client), Effect.runPromise);
+}
+
+export async function downloadVerified(url: string, expectedSha: string): Promise<Buffer> {
+  const response = await sendRequest(HttpClientRequest.get(url), (result) => result.arrayBuffer);
+  if (!response.ok) throw new Error(`Could not download ${url}: HTTP ${response.status}`);
+  const bytes = Buffer.from(response.body);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  if (digest !== expectedSha)
+    throw new Error(`Checksum mismatch for ${url}: expected ${expectedSha}, got ${digest}`);
+  return bytes;
 }

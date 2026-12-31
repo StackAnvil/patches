@@ -1,6 +1,6 @@
 # Development environment
 
-Use this guide to build the four patch targets with pinned ViaFabricPlus and start a local Bedrock test server.
+Use this guide to build the three patch targets with pinned CubeConverter and ViaFabricPlus and start a local Bedrock test server.
 
 ## Build the stack
 
@@ -21,13 +21,23 @@ bun run build all
 bun run bundle
 ```
 
-`targets.json` records the build order. CubeConverter tracks `main` and builds both Gson variants from shared sources. The build tool selects its `:vv-json` module for ViaBedrock. The `artifactProject` field selects that module's JAR and matching POM. ViaProxy embeds the ViaBedrock build from this stack. The build tool publishes each JAR and POM to `.stackanvil/maven/` and passes that path to Gradle. The setup patches use the local artifacts when the path is present. Direct Gradle builds use the upstream dependencies. Artifacts and manifests go to `dist/`.
+`targets.json` records the build order. The build verifies the [CubeConverter source archive](../cubeconverter.json) before extraction. It builds the upstream source with [Gradle publication settings](../cubeconverter.init.gradle) and selects `:vv-json` for ViaBedrock. ViaProxy embeds the ViaBedrock build from this stack. The build tool publishes each JAR and POM to `.stackanvil/maven/` and passes that path to Gradle. The setup patches use the local artifacts when the path is present. Direct Gradle builds use the upstream dependencies. Artifacts and manifests go to `dist/`.
 
 The add-on setup includes one compatibility patch for the current ViaBedrock API. The upstream PR branch does not include setup patches.
 
 Local builds use the first eight characters of the Git commit in StackAnvil JAR names and mod versions. Published builds use the release version, as in `viafabricplus-bedrock-1.2.1-StackAnvil.0.0.123.jar`. The pinned ViaFabricPlus JAR keeps its upstream name and version.
 
 `bun run bundle` creates `dist/modpack/StackAnvil-<minecraft>-v<commit>.mrpack` with the verified ViaFabricPlus and Bedrock add-on JARs. Import it into a launcher that supports Modrinth modpacks. The pack pins the Minecraft and Fabric Loader versions in `javaTarget` in [`src/client-artifacts.ts`](../src/client-artifacts.ts). The bundle stops if the client JARs depend on another Minecraft version. Managed Prism instance names and the integration test server use the same Minecraft version.
+
+## Update CubeConverter
+
+Use a feature branch and open a pull request against [CubeConverter](https://github.com/AlexProgrammerDE/CubeConverter). Never push to `main` without explicit permission from the repository owner.
+
+Use the full commit SHA from `main`. To test an open PR, temporarily use its branch head SHA. After the merge, repeat these steps with the merged commit.
+
+1. Download `https://codeload.github.com/AlexProgrammerDE/CubeConverter/tar.gz/<commit>` and calculate the SHA-256 of the compressed archive.
+2. Update `commit` and `sha256` in [cubeconverter.json](../cubeconverter.json).
+3. Run `bun run build cubeconverter` to test the library. Run `bun run build all` to check its consumers.
 
 ## Bundled Bedrock resources
 

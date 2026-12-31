@@ -5,7 +5,9 @@ import { basename, join } from "node:path";
 import { Effect, Schema } from "effect";
 import { parseJson } from "./guards.ts";
 import { bundleModpack } from "./modpack.ts";
-import { root, targetIds } from "./model.ts";
+import { cubeConverterTarget } from "./cubeconverter.ts";
+import { releaseProjects } from "./dependencies.ts";
+import { root } from "./model.ts";
 import { verifyPinnedManifest, type ViaFabricPlusPin } from "./viafabricplus.ts";
 import { companionProject } from "./client-artifacts.ts";
 import {
@@ -27,6 +29,7 @@ const ArtifactManifestSchema = Schema.Struct({
     pomSha256: Schema.String,
   }).pipe(Schema.Array, Schema.optionalKey),
   baseSha: Schema.optionalKey(Schema.String),
+  sourceSha256: Schema.optionalKey(Schema.String),
   jenkinsBuild: Schema.optionalKey(Schema.Finite),
   apiSha256: Schema.optionalKey(Schema.String),
   artifacts: Schema.Struct({ file: Schema.String, sha256: Schema.String }).pipe(
@@ -54,6 +57,11 @@ export async function prepareReleaseAssets(
     const [artifact] = manifest.artifacts;
     if (manifest.target !== project || artifact === undefined || manifest.artifacts.length !== 1) {
       throw new Error(`Expected one ${project} release JAR in its build manifest`);
+    }
+    if (project === "cubeconverter") {
+      const pin = await cubeConverterTarget(root);
+      if (manifest.baseSha !== pin.baseSha || manifest.sourceSha256 !== pin.sha256)
+        throw new Error("CubeConverter build manifest does not match cubeconverter.json");
     }
     if (project === "viafabricplus") await verifyPinnedManifest(manifest, viaFabricPlusPin);
     if (
@@ -132,7 +140,7 @@ if (import.meta.main) {
       join(root, "artifacts"),
       join(root, "release"),
       await Effect.runPromise(git(["rev-parse", "HEAD"], root)),
-      await targetIds(),
+      await releaseProjects(),
     );
     print(files.join("\n"));
   } catch (error: unknown) {

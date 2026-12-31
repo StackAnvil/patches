@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { prepareReleaseAssets, prepareValidatedRelease } from "../src/release-assets.ts";
 import { buildArtifactEvidence, validationSteps, type ValidationReport } from "../src/validation.ts";
+import { cubeConverterTarget } from "../src/cubeconverter.ts";
+import { releaseProjects } from "../src/dependencies.ts";
 import { root } from "../src/model.ts";
 import type { ViaFabricPlusPin } from "../src/viafabricplus.ts";
 import { writeClientJar } from "./helpers/client-artifacts.ts";
@@ -16,7 +18,8 @@ test("release bundles verified client JARs and ignores stale launcher archives a
   try {
     const artifacts = join(directory, "artifacts");
     const output = join(directory, "release");
-    const projects = ["cubeconverter", "viabedrock", "viafabricplus-bedrock", "viaproxy"];
+    const projects = await releaseProjects();
+    const cube = await cubeConverterTarget(root);
     const pin = JSON.parse(await readFile(join(root, "viafabricplus.json"), "utf8")) as ViaFabricPlusPin;
     const companionJar = "stackanvil-foundry-companion-1-StackAnvil.0.0.123.jar";
     for (const project of [...projects, "viafabricplus", companionProject]) {
@@ -33,6 +36,7 @@ test("release bundles verified client JARs and ignores stale launcher archives a
       await writeFile(join(projectDir, "pom.xml"), "Maven metadata");
       await writeFile(join(projectDir, "manifest.json"), JSON.stringify({
         target: project,
+        ...(project === "cubeconverter" ? { baseSha: cube.baseSha, sourceSha256: cube.sha256 } : {}),
         ...(project === "viafabricplus" ? { baseSha: pin.commit, jenkinsBuild: pin.build, apiSha256: pin.apiSha256 } : {}),
         artifacts: [{ file, sha256 }],
       }));
@@ -104,6 +108,8 @@ test("release bundles verified client JARs and ignores stale launcher archives a
     await expect(prepareReleaseAssets(artifacts, output, projects, pin)).rejects.toThrow(/module/i);
     await writeFile(moduleManifest, JSON.stringify({ ...original, auxiliaryArtifacts: [helper, helper] }));
     await expect(prepareReleaseAssets(artifacts, output, projects, pin)).rejects.toThrow(/duplicate/i);
+    await writeFile(moduleManifest, JSON.stringify({ ...original, baseSha: "stale" }));
+    await expect(prepareReleaseAssets(artifacts, output, projects, pin)).rejects.toThrow(/cubeconverter.json/);
     await writeFile(moduleManifest, JSON.stringify(original));
     expect(await prepareReleaseAssets(artifacts, output, projects, pin)).not.toContain(releaseModule);
 

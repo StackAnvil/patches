@@ -113,21 +113,6 @@ class MockitoAgentArgumentProvider implements org.gradle.process.CommandLineArgu
         false,
       );
       await write(".git/saved.patch", saved);
-      const complete = projectPrPatch(saved, "cubeconverter");
-      expect(complete.omittedTests).toBe(false);
-      await write(".git/cubeconverter.patch", complete.patch);
-      await git(["reset", "--hard", base]);
-      await git(["am", "--3way", join(directory, ".git/cubeconverter.patch")]);
-      expect(await readFile(join(directory, "src/test/java/RegressionTest.java"), "utf8")).toBe(
-        "local regression\n",
-      );
-      expect(await readFile(join(directory, "src/test/resources/reference.bin"))).toEqual(
-        Buffer.from([0, 1, 255, 0]),
-      );
-      expect(await readFile(join(directory, "build.gradle"), "utf8")).toContain(
-        "junit-jupiter:6.1.3",
-      );
-      await Effect.runPromise(assertPrProductionChanges(directory, base, false, "cubeconverter"));
       await rejects(
         Effect.runPromise(assertPrProductionChanges(directory, base)),
         /include local tests/,
@@ -374,7 +359,7 @@ test("the Java baseline applies without replacing upstream's Maven version", asy
     await git(["add", "gradle.properties"]);
     await writeFile(path, setup.replace("java_version=17", "java_version=25"));
     const saved = await git(["diff", "--full-index"], false);
-    await writeFile(join(directory, ".git/pr.patch"), projectPrPatch(saved, "viabedrock").patch);
+    await writeFile(join(directory, ".git/pr.patch"), projectPrPatch(saved).patch);
     await git(["restore", "--source=HEAD", "--staged", "--worktree", "gradle.properties"]);
     await git(["apply", "--index", ".git/pr.patch"]);
     expect(await readFile(path, "utf8")).toBe(
@@ -397,7 +382,7 @@ test("a leading property applies when the branded version is the only context", 
     await git(["add", "gradle.properties"]);
     await writeFile(path, "java_version=25\n" + setup);
     const diff = await git(["diff", "--full-index"], false);
-    await writeFile(join(directory, ".git/pr.patch"), projectPrPatch(diff, "viabedrock").patch);
+    await writeFile(join(directory, ".git/pr.patch"), projectPrPatch(diff).patch);
     await writeFile(path, upstream);
     await git(["add", "gradle.properties"]);
     await git(["apply", "--index", ".git/pr.patch"]);

@@ -5,7 +5,8 @@ import { dirname, join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { Effect, Schema } from "effect";
 import { artifact, companionProject } from "./client-artifacts.ts";
-import { root, targetIds } from "./model.ts";
+import { releaseProjects } from "./dependencies.ts";
+import { root } from "./model.ts";
 import { git, scratchEnvironment } from "./process.ts";
 import type { ViaFabricPlusPin } from "./viafabricplus.ts";
 import { isOneOf } from "./guards.ts";
@@ -139,7 +140,7 @@ export async function buildArtifactEvidence(
 ): Promise<ArtifactEvidence[]> {
   const entries: ArtifactEvidence[] = [];
   for (const project of [
-    ...(options.projects ?? (await targetIds())),
+    ...(options.projects ?? (await releaseProjects())),
     "viafabricplus",
     companionProject,
   ]) {

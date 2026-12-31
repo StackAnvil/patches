@@ -10,5 +10,4 @@ export const projectNames: Record<string, string> = {
   viabedrock: "ViaBedrock",
   "viafabricplus-bedrock": "Bedrock add-on",
   viaproxy: "ViaProxy",
-  cubeconverter: "CubeConverter",
 };

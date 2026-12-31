@@ -6,7 +6,9 @@ import { getTarget, getTargets } from "../src/model.ts";
 test("dependent targets build after their patched dependencies", async () => {
   const order = buildOrder(await getTargets(), "viafabricplus-bedrock");
   expect(order.at(-1)).toBe("viafabricplus-bedrock");
-  expect(order.indexOf("cubeconverter")).toBeLessThan(order.indexOf("viabedrock"));
+  expect(order.slice(0, 2)).toEqual(["cubeconverter", "viabedrock"]);
+  expect(buildOrder(await getTargets(), "cubeconverter")).toEqual(["cubeconverter"]);
+  await expect(getTarget("cubeconverter")).rejects.toThrow(/Unknown target/);
   expect(order.indexOf("viabedrock")).toBeLessThan(order.indexOf("viafabricplus-bedrock"));
   expect(order).not.toContain("viafabricplus");
   const proxyOrder = buildOrder(await getTargets(), "viaproxy");
@@ -20,9 +22,9 @@ test("dependency cycles and unknown targets stop the build", async () => {
     buildOrder(
       {
         ...targets,
-        cubeconverter: {
-          ...required(targets["cubeconverter"], "The cubeconverter target"),
-          dependsOn: ["viabedrock"],
+        viabedrock: {
+          ...required(targets["viabedrock"], "The viabedrock target"),
+          dependsOn: ["viaproxy"],
         },
       },
       "all",

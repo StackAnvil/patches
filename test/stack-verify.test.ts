@@ -102,7 +102,9 @@ test("pushes that change a stack's patches or the pinned bases select the stacks
   expect(affectedProjects(["patches/viabedrock/series.json", "docs/x.md"], ids)).toEqual([
     "viabedrock",
   ]);
-  expect(affectedProjects(["targets.json"], ids)).toEqual(ids);
+  for (const file of ["targets.json", "cubeconverter.json", "cubeconverter.init.gradle"]) {
+    expect(affectedProjects([file], ids)).toEqual(ids);
+  }
   expect(affectedProjects(["docs/x.md", "patches/unknown/a.patch"], ids)).toEqual([]);
 });
 
@@ -255,6 +257,6 @@ test.each([
 });
 
 test("shared library conventions check every Java consumer", () => {
-  const targets = ["cubeconverter", "viabedrock", "viafabricplus-bedrock", "viaproxy"];
-  expect(affectedProjects(["libs/java-library.gradle"], targets)).toEqual(targets.slice(1));
+  const targets = ["viabedrock", "viafabricplus-bedrock", "viaproxy"];
+  expect(affectedProjects(["libs/java-library.gradle"], targets)).toEqual(targets);
 });

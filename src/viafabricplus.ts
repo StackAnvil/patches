@@ -1,11 +1,10 @@
 import { Schema } from "effect";
 import { HttpClientRequest } from "effect/http";
-import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { root } from "./model.ts";
 import { parseJson } from "./guards.ts";
-import { sendRequest } from "./http.ts";
+import { downloadVerified, sendRequest } from "./http.ts";
 
 const jenkins = "https://ci.viaversion.com/job/ViaFabricPlus";
 const maven = "https://repo.viaversion.com/com/viaversion/viafabricplus";
@@ -97,16 +96,6 @@ function verifyBuild(build: JenkinsBuild, pin: ViaFabricPlusPin, artifactPath: s
   }
 }
 
-async function download(url: string, expectedSha: string): Promise<Buffer> {
-  const response = await sendRequest(HttpClientRequest.get(url), (result) => result.arrayBuffer);
-  if (!response.ok) throw new Error(`Could not download ${url}: HTTP ${response.status}`);
-  const bytes = Buffer.from(response.body);
-  const digest = createHash("sha256").update(bytes).digest("hex");
-  if (digest !== expectedSha)
-    throw new Error(`Checksum mismatch for ${url}: expected ${expectedSha}, got ${digest}`);
-  return bytes;
-}
-
 export async function prepareViaFabricPlus(
   directory = root,
 ): Promise<{ output: string; pin: ViaFabricPlusPin }> {
@@ -125,10 +114,16 @@ export async function prepareViaFabricPlus(
   verifyBuild(parseJson(JenkinsBuildSchema, metadataResponse.body), pin, artifactPath);
 
   const [jar, pom, apiJar, apiPom] = await Promise.all([
-    download(`${jenkins}/${pin.build}/artifact/${artifactPath}`, pin.sha256),
-    download(`${maven}/${pin.version}/viafabricplus-${pin.mavenVersion}.pom`, pin.pomSha256),
-    download(`${apiMaven}/${pin.version}/viafabricplus-api-${pin.mavenVersion}.jar`, pin.apiSha256),
-    download(
+    downloadVerified(`${jenkins}/${pin.build}/artifact/${artifactPath}`, pin.sha256),
+    downloadVerified(
+      `${maven}/${pin.version}/viafabricplus-${pin.mavenVersion}.pom`,
+      pin.pomSha256,
+    ),
+    downloadVerified(
+      `${apiMaven}/${pin.version}/viafabricplus-api-${pin.mavenVersion}.jar`,
+      pin.apiSha256,
+    ),
+    downloadVerified(
       `${apiMaven}/${pin.version}/viafabricplus-api-${pin.mavenVersion}.pom`,
       pin.apiPomSha256,
     ),

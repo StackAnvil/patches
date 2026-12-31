@@ -71,7 +71,7 @@ export const prDependencies = Effect.fn("prDependencies")(function* (
   // Blame only the hunks that the upstream PR will actually use.
   const gradleRanges = new Map<string, [number, number][]>();
   const projected = yield* Effect.try({
-    try: () => projectPrPatch(diff, id, gradleRanges),
+    try: () => projectPrPatch(diff, gradleRanges),
     catch: (cause) => StackError.make({ message: String(cause), cause }),
   });
   const owners = new Map<string, Set<string>>();
