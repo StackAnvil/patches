@@ -1,0 +1,9 @@
+## Wake controls
+
+Bedrock ignores early wake input while the player settles into bed. Use the local sleep timer for Escape and Leave Bed. Java Feel keeps both controls available immediately. The fade approximates the measured change in button contrast. The screen keeps Java's layout.
+
+## Verification
+
+- Ran matching night and morning cycles on a local NetherNet server with Bedrock 1.26.70.3 and Java 26.4.1.
+- Timed Escape from the bed click. Both clients ignored five presses through 1,600 ms and requested a wake at 1,650, 1,700 and 1,800 ms. Java Feel accepted all eight presses.
+- Clicked the button location at eight delays. Both clients ignored three clicks and accepted five, including a click during the fade. A forced morning wake still closed the screen after early input.

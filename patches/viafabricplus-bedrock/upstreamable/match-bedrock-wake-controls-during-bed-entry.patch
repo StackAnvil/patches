@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:41:14 +0100
+Subject: [PATCH] fix(input): match Bedrock wake controls during bed entry
+
+Java 26.4.1 InBedChatScreen offers Leave Bed and sends a wake
+request from onClose as soon as the screen opens. On Bedrock
+1.26.70.3 (2259) a timed right click and Escape sequence kept
+the player asleep through 1600 ms. Requests at 1650, 1700 and
+1800 ms reached the server 32, 33 and 35 input frames after
+StartSleeping. The button was already clickable during its fade in.
+
+Use the sleep timer to gate Escape and clicks together. Approximate
+the measured button contrast ramp from about one second after entry
+to just over two seconds with a quadratic fade.
+Keep server wakeups independent of both controls and leave immediate
+waking available with Java Feel or on a Java connection.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinBedrockSleepControls.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinBedrockSleepControls.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..79f609a3c76cf1220a138c22d1d2b6774c009bf4
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinBedrockSleepControls.java
+@@ -0,0 +1,83 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.input;
++
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import com.viaversion.viafabricplus.bedrock.settings.base.FeelFeature;
++import net.minecraft.client.gui.components.Button;
++import net.minecraft.client.gui.screens.ChatScreen;
++import net.minecraft.client.gui.screens.InBedChatScreen;
++import net.minecraft.client.player.LocalPlayer;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(InBedChatScreen.class)
++public abstract class MixinBedrockSleepControls extends ChatScreen {
++    @Shadow private Button leaveBedButton;
++
++    @Unique private boolean bedrockFading;
++
++    protected MixinBedrockSleepControls() {
++        super("", false);
++    }
++
++    @Unique
++    private LocalPlayer bedrockSleeper() {
++        final var player = this.minecraft.player;
++        if (player == null || !player.isSleeping() || !BedrockInputPermissions.isBedrockConnection()
++                || !FeelFeature.NATIVE_SLEEP_CONTROLS.enabled()) return null;
++        return player;
++    }
++
++    @Inject(method = "init", at = @At("TAIL"), require = 1)
++    private void initBedrockWakeButton(final CallbackInfo ci) {
++        this.updateBedrockWakeButton();
++    }
++
++    @Override
++    public void tick() {
++        super.tick();
++        this.updateBedrockWakeButton();
++    }
++
++    @Unique
++    private void updateBedrockWakeButton() {
++        final LocalPlayer player = this.bedrockSleeper();
++        if (player == null && !this.bedrockFading) return;
++        // The native button fades in after the first second in bed.
++        final float progress = player == null ? 1F : Math.clamp((player.getSleepTimer() - 20) / 24F, 0F, 1F);
++        this.bedrockFading = progress < 1F;
++        this.leaveBedButton.setVisible(progress > 0);
++        this.leaveBedButton.setAlpha(progress * progress);
++    }
++
++    @Inject(method = "sendWakeUp", at = @At("HEAD"), cancellable = true, require = 1)
++    private void waitForBedrockWakeControls(final CallbackInfo ci) {
++        // Escape and clicks become effective partway through the fade.
++        final LocalPlayer player = this.bedrockSleeper();
++        if (player != null && player.getSleepTimer() < 32) ci.cancel();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/settings/ActionListEntry.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/settings/ActionListEntry.java
+index 233665e0b1618007a3499c8b2f304d9df64c6900..d9eefd8a78ab49f78f13aedc342eac72ca8c9cc7 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/settings/ActionListEntry.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/settings/ActionListEntry.java
+@@ -57,6 +57,7 @@ public final class ActionListEntry extends VFPListEntry {
+                     NATIVE_ACTIONBAR, NATIVE_CHAT, NATIVE_SIDEBAR,
+                     NATIVE_DEATH_SCREEN, NATIVE_INVENTORY_SCREENS, NATIVE_WORLD_ACTORS, NATIVE_FOG -> "feel_fallback";
+             case NATIVE_USE_CONTROLS -> "feel_use_controls";
++            case NATIVE_SLEEP_CONTROLS -> "feel_sleep_controls";
+             default -> "feel_missing";
+         };
+         this.hint = Component.translatable("bedrock_settings.viafabricplus." + (feature.reconnect() ? "feel_reconnect" : "feel_now"))
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java
+index 96adf85b3492ae51c7662847e9576cb6200a17f3..0c5d75793c8ef4387a5a75a41b0172af045ad2f4 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java
+@@ -56,6 +56,7 @@ public enum FeelFeature {
+     NATIVE_PARTICLES,
+     NATIVE_FOG,
+     NATIVE_CAMERA(false),
++    NATIVE_SLEEP_CONTROLS(false),
+     NATIVE_USE_CONTROLS(false);
+ 
+     public static final Session SESSION = new Session();
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+index a7ec6ed0f7283119409ea27ade6264104be4bc7b..16621a580a8743c49ecd1647593f25babe5f0c5f 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
++++ b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+@@ -94,6 +94,8 @@
+   "bedrock_settings.viafabricplus.native_particles": "Bedrock particle effects",
+   "bedrock_settings.viafabricplus.native_fog": "Bedrock fog",
+   "bedrock_settings.viafabricplus.native_toasts": "Bedrock notifications and recipe toasts",
++  "bedrock_settings.viafabricplus.native_sleep_controls": "Bedrock wake-up timing",
++  "bedrock_settings.viafabricplus.feel_sleep_controls": "Wait during bed entry before using Escape or Leave Bed. Turn off to wake immediately.",
+   "bedrock_settings.viafabricplus.native_use_controls": "Bedrock item use timing and edge placement",
+   "bedrock_settings.viafabricplus.native_camera": "Bedrock camera and field of view",
+   "bedrock_settings.viafabricplus.feel_pending": "%s (reconnect)",
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 5b95b1a61aa6e8d217e507fc830c7d825b916115..2d49318f7eea4b69733122793a36e6d226aec616 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -276,6 +276,7 @@
+     "features.input.MixinKeyboardInput",
+     "features.input.MixinLocalPlayerInput",
+     "features.input.MixinClientInput",
++    "features.input.MixinBedrockSleepControls",
+     "features.input.MixinMouseHandler",
+     "features.input.MixinInputPermissionConnection",
+     "features.input.MixinMinecraftInputPermissions",
