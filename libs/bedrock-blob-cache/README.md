@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-blob-cache:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-blob-cache:1.0.0")
 }
 ```
 

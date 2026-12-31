@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-bridge:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-bridge:0.1.1")
 }
 ```
 

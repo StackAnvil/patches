@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-audio:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-audio:1.0.0")
 }
 ```
 
@@ -43,7 +43,7 @@ Run `./gradlew check` in this directory or `bun run build viafabricplus-bedrock`
 The stack build uses the local Gradle project. The add-on handles WAV, Vorbis, resource selection and playback.
 
 Run `./gradlew publishToMavenLocal` for a standalone consumer. The local coordinate is
-`net.pistonmaster.stackanvil:bedrock-audio:0.3.0-local`. Gradle includes Concentus at runtime.
+`net.pistonmaster.stackanvil:bedrock-audio:1.0.0-local`. Gradle includes Concentus at runtime.
 From the repository root, run `bun run libs versions`. Read the `bedrock-audio` entry in `libs/build/releases.properties` for the development version.
 
 See [LICENSE](LICENSE) and the [third-party notices](src/main/resources/META-INF/licenses/).

@@ -13,7 +13,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-commands:0.2.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-commands:1.0.0")
 }
 ```
 

@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-resource-packs:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-resource-packs:1.0.0")
 }
 ```
 

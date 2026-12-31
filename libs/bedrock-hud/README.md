@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-hud:0.4.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-hud:1.0.0")
 }
 ```
 

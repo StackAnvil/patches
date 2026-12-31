@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-social:0.1.1")
+    implementation("net.pistonmaster.stackanvil:bedrock-social:1.0.0")
 }
 ```
 

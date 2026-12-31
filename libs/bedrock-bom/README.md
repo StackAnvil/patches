@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation(platform("net.pistonmaster.stackanvil:bedrock-bom:0.3.0"))
+    implementation(platform("net.pistonmaster.stackanvil:bedrock-bom:1.0.0"))
     implementation("net.pistonmaster.stackanvil:bedrock-actors")
     implementation("net.pistonmaster.stackanvil:bedrock-animation")
 }
@@ -31,7 +31,7 @@ Add the same repository URL to your Maven repositories. Import the BOM under `de
     <dependency>
       <groupId>net.pistonmaster.stackanvil</groupId>
       <artifactId>bedrock-bom</artifactId>
-      <version>0.3.0</version>
+      <version>1.0.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

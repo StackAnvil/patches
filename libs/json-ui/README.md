@@ -18,7 +18,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:json-ui:0.6.0")
+    implementation("net.pistonmaster.stackanvil:json-ui:1.0.0")
 }
 ```
 
