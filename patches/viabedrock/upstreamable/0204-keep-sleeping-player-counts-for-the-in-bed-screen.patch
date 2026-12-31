@@ -69,8 +69,24 @@ StartSleeping, including one where sleep metadata arrived before
 release. Three 180 ms holds sent StopItemUseOn on wake instead.
 Process release before taking over a remaining hold at tick end.
 
+A local 1.26.70.3 NetherNet fixture withheld the first StopSleeping
+request while keeping the night active. The next movement frame
+already used the bedside position. StopItemUseOn preceded the
+server WakeUp, which still received its own StopSleeping reply.
+Repeated input did not issue another request.
+
+Apply the local wake with Java 26.4.1's wake animation, which invokes
+Player.stopSleepInBed(false, false). Track the outstanding confirmation
+separately. End any surviving hold on the next input frame or earlier
+if the server replies before that frame.
+
+Use the standing origin for correction replay as well as teleports
+after a local wake. The fixture received five movement corrections
+before the sleeping flag cleared. Reading the old anchor would place
+the replay box 1.27626 blocks too high.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..d94fff4720e685145b1ce04cf50122c0af192db1 100644
+index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac5452b413 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -56,6 +56,7 @@ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
@@ -81,17 +97,18 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..d94fff4720e685145b1ce04cf50122c0
  import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
  import net.raphimc.viabedrock.protocol.storage.CommandsStorage;
  import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
-@@ -82,6 +83,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -82,6 +83,10 @@ public class ClientPlayerEntity extends PlayerEntity {
      private LastDeathLocation lastDeathLocation = LastDeathLocation.NONE;
      private DimensionChangeInfo dimensionChangeInfo;
      private boolean showingCredits;
 +    private BlockPosition sleepingUseResult;
 +    private boolean reportedSleeping;
++    private boolean wakeRequested;
 +    private boolean sleepStartPending;
      private boolean wasInsideUnloadedChunk;
      private int respawnTeleportId;
  
-@@ -214,7 +218,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -214,7 +219,7 @@ public class ClientPlayerEntity extends PlayerEntity {
  
          wrapper.write(Types.VAR_INT, this.pendingTeleportId); // teleport id
          wrapper.write(Types.DOUBLE, relatives.contains(Relative.X) ? 0D : (double) position.x()); // x
@@ -100,7 +117,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..d94fff4720e685145b1ce04cf50122c0
          wrapper.write(Types.DOUBLE, relatives.contains(Relative.Z) ? 0D : (double) position.z()); // z
          wrapper.write(Types.DOUBLE, (double) velocity.x()); // velocity x
          wrapper.write(Types.DOUBLE, (double) velocity.y()); // velocity y
-@@ -224,6 +228,52 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -224,6 +229,73 @@ public class ClientPlayerEntity extends PlayerEntity {
          wrapper.write(Types.INT, EnumUtil.getIntBitmaskFromEnumSet(relatives, Relative::ordinal)); // flags
      }
  
@@ -120,25 +137,46 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..d94fff4720e685145b1ce04cf50122c0
 +    }
 +
 +    public boolean inBed() {
-+        return this.sleepStartPending || this.reportedSleeping;
++        return this.sleepStartPending || this.reportedSleeping && !this.wakeRequested;
 +    }
 +
 +    // A request from the Leave Bed button is separate from the server-confirmed transition.
++    public boolean requestWake() {
++        if (!this.inBed()) {
++            return false;
++        }
++        this.flushSleepStart();
++        this.wakeRequested = true;
++        this.sendPlayerActionPacketToServer(PlayerActionType.StopSleeping);
++        return true;
++    }
++
 +    public void reportSleeping(final boolean sleeping) {
 +        if (sleeping) {
 +            this.sleepStartPending = !this.reportedSleeping;
-+        } else if (this.inBed()) {
-+            this.flushSleepStart();
++        } else if (this.sleepStartPending || this.reportedSleeping) {
++            if (this.sleepStartPending) {
++                this.flushSleepStart();
++            }
++            this.wakeRequested = false;
 +            this.reportedSleeping = false;
 +            this.sendPlayerActionPacketToServer(PlayerActionType.StopSleeping);
-+            if (this.sleepingUseResult != null) {
-+                this.sendPlayerActionPacketToServer(PlayerActionType.StopItemUseOn, this.sleepingUseResult, 0);
-+                this.sleepingUseResult = null;
-+            }
++            this.releaseBedUse();
++        }
++    }
++
++    private void releaseBedUse() {
++        if (this.sleepingUseResult != null) {
++            this.sendPlayerActionPacketToServer(PlayerActionType.StopItemUseOn, this.sleepingUseResult, 0);
++            this.sleepingUseResult = null;
 +        }
 +    }
 +
 +    public void flushSleepStart() {
++        // With a delayed response the local wake ends the hold on the next input frame.
++        if (this.wakeRequested) {
++            this.releaseBedUse();
++        }
 +        if (!this.sleepStartPending) {
 +            return;
 +        }
@@ -153,7 +191,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..d94fff4720e685145b1ce04cf50122c0
      public void sendPlayerActionPacketToServer(final PlayerActionType action) {
          this.sendPlayerActionPacketToServer(action, 0);
      }
-@@ -248,7 +298,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -248,7 +320,7 @@ public class ClientPlayerEntity extends PlayerEntity {
  
      /** Apply a matching completed frame through the same admission gates as Java movement. */
      public boolean updatePredictionPosition(final Position3f javaPosition) {
@@ -162,7 +200,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..d94fff4720e685145b1ce04cf50122c0
          if (!this.preMove(newPosition, null, this.onGround, false)) {
              return false;
          }
-@@ -268,7 +318,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -268,7 +340,7 @@ public class ClientPlayerEntity extends PlayerEntity {
      }
  
      public void updatePlayerPosition(final double x, final double y, final double z, final short flags) {
@@ -171,7 +209,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..d94fff4720e685145b1ce04cf50122c0
          final boolean newOnGround = (flags & MovePlayerFlag.ON_GROUND.getBit()) != 0;
  
          if (!this.preMove(newPosition, null, newOnGround)) {
-@@ -281,7 +331,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -281,7 +353,7 @@ public class ClientPlayerEntity extends PlayerEntity {
      }
  
      public void updatePlayerPosition(final double x, final double y, final double z, final float yaw, final float pitch, final short flags) {
@@ -218,10 +256,35 @@ index 03123a4df9286fe10739a50a3d554c5e9124a63f..09892da6a3ea57985ebbe91b03fa868c
                  throw CancelException.generate();
              }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 37bae43f5a64275ae57c5781e8ddd1c9686be66f..2cd0c9633df715a5851fee4d65bb01e1ac801f01 100644
+index 37bae43f5a64275ae57c5781e8ddd1c9686be66f..d7a1add88870e2df46d4d5dfde7fbd5ba72977cc 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-@@ -791,6 +791,7 @@ public final class ClientPlayerPackets {
+@@ -366,7 +366,7 @@ public final class ClientPlayerPackets {
+                         state.write(Types.STRING, PlayerCorrection.CHANNEL);
+                         state.write(PlayerCorrection.TYPE, new PlayerCorrection(clientPlayer.javaId(), clientPlayer.javaUuid(),
+                                 clientPlayer.nativeActorSnapshot().lifetime(), wrapper.get(Types.VAR_INT, 0), -1, timing,
+-                                position, correctedVelocity, new Position2f(0F, 0F), null, clientPlayer.eyeOffset(), 0F, onGround));
++                                position, correctedVelocity, new Position2f(0F, 0F), null, clientPlayer.movementEyeOffset(), 0F, onGround));
+                         state.send(BedrockProtocol.class);
+                         // Replay is deferred; the next tick-end packet still owns any completed input.
+                         break;
+@@ -565,7 +565,14 @@ public final class ClientPlayerPackets {
+             wrapper.read(Types.VAR_INT); // data
+ 
+             switch (action) {
+-                case STOP_SLEEPING -> clientPlayer.sendPlayerActionPacketToServer(PlayerActionType.StopSleeping);
++                case STOP_SLEEPING -> {
++                    if (clientPlayer.requestWake()) {
++                        final PacketWrapper wake = wrapper.create(ClientboundPackets26_4.ANIMATE);
++                        wake.write(Types.VAR_INT, clientPlayer.javaId());
++                        wake.write(Types.UNSIGNED_BYTE, (short) AnimateAction.WAKE_UP.ordinal());
++                        wake.send(BedrockProtocol.class);
++                    }
++                }
+                 case START_SPRINTING, STOP_SPRINTING -> {
+                     // Sprint edges are the net change at the next sent input (see ClientPlayerEntity#takeSprintTransition).
+                     // Java stops sprinting on the death screen and can restart from the kept actor data on respawn.
+@@ -791,6 +798,7 @@ public final class ClientPlayerPackets {
              final boolean completedPrediction = prediction != null && vehicle == null
                      && clientPlayer.isInitiallySpawned() && !clientPlayer.isDead() && clientPlayer.dimensionChangeInfo() == null
                      && clientPlayer.updatePredictionPosition(prediction.position());
@@ -434,10 +497,10 @@ index f38fad1a005dbd3a7e4143c0ce24020a8a49a31f..b42517b64f42ba115cc7c88cf87b7585
          final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SleepingPlayersTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SleepingPlayersTextTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f23274c2e3be3e709dec6b88eb9590c86aa12220
+index 0000000000000000000000000000000000000000..17cadff3b1ecfc42badcdf551c6d83a9d5654afc
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SleepingPlayersTextTest.java
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,141 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -474,6 +537,40 @@ index 0000000000000000000000000000000000000000..f23274c2e3be3e709dec6b88eb9590c8
 +import static org.mockito.Mockito.*;
 +
 +class SleepingPlayersTextTest {
++
++    @Test
++    void leaveBedReleasesUseBeforeDelayedConfirmationAndIgnoresRepeatedRequests() {
++        final ClientPlayerEntity player = mock(ClientPlayerEntity.class);
++        final UserConnection user = mock(UserConnection.class);
++        final BlockUseStorage use = new BlockUseStorage();
++        final BlockPosition result = new BlockPosition(0, 119, 3);
++        use.hold();
++        use.begin(1, result, new Position3f(0.5F, 0.5F, 0.5F));
++        when(player.user()).thenReturn(user);
++        when(user.get(BlockUseStorage.class)).thenReturn(use);
++        doCallRealMethod().when(player).reportSleeping(anyBoolean());
++        doCallRealMethod().when(player).inBed();
++        doCallRealMethod().when(player).flushSleepStart();
++
++        doCallRealMethod().when(player).requestWake();
++        player.reportSleeping(true);
++        player.flushSleepStart();
++        assertTrue(player.requestWake());
++        assertFalse(player.inBed());
++        assertFalse(player.requestWake());
++        verify(player, never()).sendPlayerActionPacketToServer(PlayerActionType.StopItemUseOn, result, 0);
++        player.flushSleepStart();
++        player.flushSleepStart();
++        verify(player).sendPlayerActionPacketToServer(PlayerActionType.StopSleeping);
++        verify(player).sendPlayerActionPacketToServer(PlayerActionType.StopItemUseOn, result, 0);
++
++        player.reportSleeping(false);
++        player.reportSleeping(false);
++        verify(player, times(2)).sendPlayerActionPacketToServer(PlayerActionType.StopSleeping);
++        verify(player).sendPlayerActionPacketToServer(PlayerActionType.StopItemUseOn, result, 0);
++        player.reportSleeping(true);
++        assertTrue(player.inBed());
++    }
 +
 +    @Test
 +    void wakeAnimationAndMetadataAcknowledgeOneExitAndAllowReentry() {
