@@ -16,6 +16,14 @@ including the registered swing duration and the effect precedence
 at 0x14377efd0. This needs the item component reader and local
 player tick path independently of offhand input support.
 
+Reject unknown sources before actor dispatch. In a controlled
+Bedrock 1.26.70.3 protocol 2259 session an unknown ActorSwingSource
+ended the connection with packet 156, malformed type 0, severity 2
+and packet ID 44. Redact nonempty invalid strings in diagnostics
+as for party destination intents. A separate pair of 22 recognized
+requests across both hands returned the selected hand, zero data
+and the source, including none for an absent field.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index 20b200d4c33e38b4420680ade7df55db173c4d71..6c09610cf836dfee114d82843a49650adb2e9df1 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -94,10 +102,10 @@ index 9d070b3be15cc8a916f61051f9b5e5d0ba64b921..18e56b00e82ae6ebd67074a591bdeef6
  
              if (clientPlayer.blockBreakingInfo() != null) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index bb095ef38c55ff781efa5735e94eb7d839120b54..0bb736e75c766eca82564b3a51d02b2f80afbe8a 100644
+index bb095ef38c55ff781efa5735e94eb7d839120b54..78c6e3b82e8148e487a406c6f00c3f2e6b4f356a 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-@@ -61,6 +61,7 @@ import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
+@@ -61,9 +61,11 @@ import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
  import net.raphimc.viabedrock.api.util.MathUtil;
  import net.raphimc.viabedrock.api.util.PacketFactory;
  import net.raphimc.viabedrock.api.util.RegistryUtil;
@@ -105,7 +113,11 @@ index bb095ef38c55ff781efa5735e94eb7d839120b54..0bb736e75c766eca82564b3a51d02b2f
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.PlayerActionPacketFactory;
-@@ -1061,7 +1062,7 @@ public final class EntityPackets {
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
+ import net.raphimc.viabedrock.protocol.data.enums.Direction;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+@@ -1061,9 +1063,24 @@ public final class EntityPackets {
              final AnimatePacketPayload_Action action = AnimatePacketPayload_Action.getByValue(wrapper.read(Types.UNSIGNED_BYTE), AnimatePacketPayload_Action.NoAction); // action
              final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
              final float data = wrapper.read(BedrockTypes.FLOAT_LE);
@@ -113,8 +125,25 @@ index bb095ef38c55ff781efa5735e94eb7d839120b54..0bb736e75c766eca82564b3a51d02b2f
 +            final String source = wrapper.read(BedrockTypes.OPTIONAL_STRING); // swing source
              final HandSlot hand = HandSlot.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
  
++            // The wire decoder checks the optional enum before dispatching to an actor.
++            final ActorSwingSource cause = source == null ? ActorSwingSource.None : ActorSwingSource.getByName(source);
++            if (cause == null) {
++                wrapper.cancel();
++                final PacketWrapper warning = wrapper.create(ServerboundBedrockPackets.PACKET_VIOLATION_WARNING);
++                warning.write(BedrockTypes.VAR_INT, PacketViolationType.PacketMalformed.getValue());
++                warning.write(BedrockTypes.VAR_INT, PacketViolationSeverity.TerminatingConnection.getValue());
++                warning.write(BedrockTypes.VAR_INT, ClientboundBedrockPackets.ANIMATE.getId());
++                warning.write(BedrockTypes.STRING, "This value is bound to 'ActorSwingSource' and expects one of the following strings: "
++                        + "'none', 'build', 'mine', ... (6 others). Found: '" + (source.isEmpty() ? "" : "<invalid>") + "'\nreadNoHeader failed! packetId: " + ClientboundBedrockPackets.ANIMATE.getId());
++                warning.sendToServer(BedrockProtocol.class);
++                BedrockProtocol.kickForIllegalState(wrapper.user(), "Malformed swing source.");
++                return;
++            }
++
              final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(entityRuntimeId);
-@@ -1084,6 +1085,16 @@ public final class EntityPackets {
+             if (entity == null) {
+                 wrapper.cancel();
+@@ -1084,6 +1101,13 @@ public final class EntityPackets {
                          wrapper.cancel();
                          return;
                      }
@@ -123,10 +152,7 @@ index bb095ef38c55ff781efa5735e94eb7d839120b54..0bb736e75c766eca82564b3a51d02b2f
 +                            wrapper.cancel();
 +                            return;
 +                        }
-+                        final ActorSwingSource cause = source == null ? ActorSwingSource.None : ActorSwingSource.getByName(source);
-+                        if (cause != null) {
-+                            ActorSwingPacketFactory.sendSwing(wrapper.user(), entityRuntimeId, cause, hand);
-+                        }
++                        ActorSwingPacketFactory.sendSwing(wrapper.user(), entityRuntimeId, cause, hand);
 +                    }
                      wrapper.setPacketType(ClientboundPackets26_4.SWING_ANIMATION);
                      wrapper.write(Types.VAR_INT, hand.getValue()); // hand
@@ -163,10 +189,10 @@ index a699b6b7c3ac597997b5130345c81c9b9244179f..fb3c2d5b8a82f3681a3f17de17e40b93
          return this.registry.identifier(id);
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
-index 381a622461e9d2bfd4d477ea383040621969adff..8ffda33cc2b85e4595b5a674ecd4d9cb3f1547c0 100644
+index 381a622461e9d2bfd4d477ea383040621969adff..1947a60d06873ec2d3e7fd9974c3ab943efba6c4 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
-@@ -24,7 +24,15 @@ import com.viaversion.viaversion.api.type.Types;
+@@ -24,16 +24,27 @@ import com.viaversion.viaversion.api.type.Types;
  import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
  import io.netty.buffer.Unpooled;
@@ -182,7 +208,10 @@ index 381a622461e9d2bfd4d477ea383040621969adff..8ffda33cc2b85e4595b5a674ecd4d9cb
  import net.raphimc.viabedrock.api.model.entity.LivingEntity;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
-@@ -34,6 +42,8 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  import org.junit.jupiter.api.Test;
  import org.mockito.ArgumentCaptor;
  
@@ -191,10 +220,46 @@ index 381a622461e9d2bfd4d477ea383040621969adff..8ffda33cc2b85e4595b5a674ecd4d9cb
  import static org.junit.jupiter.api.Assertions.*;
  import static org.mockito.Mockito.*;
  
-@@ -71,6 +81,45 @@ final class SwingPacketTest {
+@@ -71,6 +82,81 @@ final class SwingPacketTest {
          assertTrue(swing(handler.getValue(), user, 0, null).isCancelled());
      }
  
++    @Test
++    void unknownSwingSourceReportsMalformedAnimateAndDisconnectsBeforeStartingTheSwing() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var protocol = mock(BedrockProtocol.class);
++        EntityPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.ANIMATE), eq(ClientboundPackets26_4.ANIMATE), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        final var player = mock(ClientPlayerEntity.class);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(tracker.getEntityByRid(7)).thenReturn(player);
++        final var input = Unpooled.buffer();
++        try (var disconnect = mockStatic(BedrockProtocol.class)) {
++            input.writeByte(1).writeByte(7).writeFloatLE(7F);
++            BedrockTypes.OPTIONAL_STRING.write(input, "fixture");
++            input.writeByte(0);
++            final var packet = spy(new PacketWrapperImpl(ClientboundBedrockPackets.ANIMATE, input, user));
++            final var warning = spy(new PacketWrapperImpl(ServerboundBedrockPackets.PACKET_VIOLATION_WARNING, null, user));
++            doReturn(warning).when(packet).create(ServerboundBedrockPackets.PACKET_VIOLATION_WARNING);
++            doNothing().when(warning).sendToServer(BedrockProtocol.class);
++            handler.getValue().handle(packet);
++            assertTrue(packet.isCancelled());
++            verify(player, never()).startSwing(any());
++            verify(warning).sendToServer(BedrockProtocol.class);
++            assertEquals(0, warning.get(BedrockTypes.VAR_INT, 0));
++            assertEquals(2, warning.get(BedrockTypes.VAR_INT, 1));
++            assertEquals(44, warning.get(BedrockTypes.VAR_INT, 2));
++            assertEquals("This value is bound to 'ActorSwingSource' and expects one of the following strings: "
++                    + "'none', 'build', 'mine', ... (6 others). Found: '<invalid>'\nreadNoHeader failed! packetId: 44", warning.get(BedrockTypes.STRING, 0));
++            disconnect.verify(() -> BedrockProtocol.kickForIllegalState(eq(user), anyString()));
++        } finally {
++            input.release();
++        }
++    }
++
 +    @Test
 +    void localRepliesKeepTheSourceAndOnlyRestartAfterHalfThePreviousHandsDuration() throws Exception {
 +        Class.forName(StructuredDataKey.class.getName());
