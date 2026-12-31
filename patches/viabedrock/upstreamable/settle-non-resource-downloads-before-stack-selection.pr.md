@@ -14,3 +14,7 @@ the download and disconnected when the server selected it as a
 resource. Both entered gameplay when the server omitted the add-on.
 The native details panel reports InitialConnection-58. Java shows the
 same failure title and Rabbit help text on its disconnect screen.
+
+The same fixture shortened the last chunk by one byte. Both clients
+disconnected with Rabbit before acknowledging the archive. Java
+detected the short chunk before a delayed earlier chunk arrived.
