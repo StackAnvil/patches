@@ -16,7 +16,12 @@ and removed the source once per click. The transaction bodies matched
 apart from the request IDs. Before the fix, Java targeted the rendered
 water surface and sent a use in air.
 
-Native tag and family exclusions, multipart actors, flowing and
+With custom camera presets, excluding the stone tag blocked both stone
+and andesite. Excluding the stone identifier alone allowed andesite.
+Iron stayed selectable. Both clients agreed after each switch, but
+Java briefly dropped an allowed target during some transitions.
+
+Custom tags, actor families, multipart actors, flowing and
 waterlogged blocks, debug cycling and control scheme differences still
 need checks. Translated block shapes can differ from native selection
 boxes.
