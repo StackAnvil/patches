@@ -15,7 +15,7 @@ resource. Both entered gameplay when the server omitted the add-on.
 The native details panel reports InitialConnection-58. Java shows the
 same failure title and Rabbit help text on its disconnect screen.
 
-The fixture also delayed chunk zero and shortened the final chunk
+The fixture also delayed chunk zero and shortened a middle or final chunk
 by one byte. Both clients received all 24 chunks, then showed the
 Rabbit error without acknowledging the archive.
 
