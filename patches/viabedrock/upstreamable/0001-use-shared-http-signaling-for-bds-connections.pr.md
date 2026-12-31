@@ -9,18 +9,12 @@ It uses the core identity's token and key for both signaling and game login.
 The saved packet then follows normal login validation and online-mode verification.
 Disconnect, unexpected input, and the configured deadline cancel the wait.
 
-Three `EmbeddedChannel` tests cover packet consumption, read control, deadline cancellation, disconnect cleanup, and unexpected input.
-The route case covers login, transfer, status, online accounts, LAN discovery, both Xbox providers, and Java targets.
-The tests replace the network callback and do not establish game-login acceptance.
+Five plugin tests cover route selection, deferred packet forwarding, disconnect cleanup, unexpected input, and the login deadline.
+The tests substitute a callback for the network connection.
 
 Earlier native BDS 1.26.51.1 captures establish the empty capability response and signed identity requirements.
 The rebased build does not establish a fresh native join or transfer reconnect.
 
-This patch still requires the [core HTTP signaling and identity API](../../viabedrock/upstreamable/0090-accept-bds-http-capability-responses.pr.md).
-The updated upstream ViaProxy dependency does not contain that unmerged API.
-The standalone PR check therefore stops at its recorded prerequisite.
-The full StackAnvil build uses the locally patched core.
-
-The rebased full build passes all four proxy tests.
+The plugin requires the [core HTTP signaling and identity API](0090-accept-bds-http-capability-responses.pr.md) in the same project.
 
 [Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viaproxy/upstreamable/0001-use-shared-http-signaling-for-bds-connections.patch#L6-L26)

@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 02:31:38 +0100
+Subject: [PATCH] fix(bedrock): use shared HTTP signaling for BDS connections
+
+Use ViaBedrock HTTP signaling for ordinary Bedrock addresses. BDS 1.26.51.1
+accepts capability responses without JSON metadata and rejects unsigned
+offline offers.
+
+For account-free HTTP joins, wait for one Java LoginHello and reuse the
+signed identity for signaling and game login. Cancel the bounded wait on
+disconnect or malformed input. Preserve proxy authentication and keep LAN,
+Xbox and online identity handling separate.
+
+diff --git a/viaproxy/build.gradle b/viaproxy/build.gradle
+index 630ce4b928ceebb94b224477cae5587bb9c73140..c713998f75f913caec04cd4a2efed6f1d7de6e30 100644
+--- a/viaproxy/build.gradle
++++ b/viaproxy/build.gradle
+@@ -61,7 +61,14 @@ configurations {
+     }
+ }
+ 
++test {
++    useJUnitPlatform()
++}
++
+ dependencies {
++    testImplementation "org.junit.jupiter:junit-jupiter:6.1.3"
++    testRuntimeOnly "org.junit.platform:junit-platform-launcher:6.1.3"
++
+     viaProxy("net.raphimc:ViaProxy:3.5.2-SNAPSHOT") {
+         transitive = false
+     }
+diff --git a/viaproxy/src/main/java/net/raphimc/viabedrock/viaproxy/BedrockProxyConnection.java b/viaproxy/src/main/java/net/raphimc/viabedrock/viaproxy/BedrockProxyConnection.java
+index e25227d25eb5722c6e9f04589286033abefbb20d..10f590eb0c07ccb54d4751176bece948ccffb48f 100644
+--- a/viaproxy/src/main/java/net/raphimc/viabedrock/viaproxy/BedrockProxyConnection.java
++++ b/viaproxy/src/main/java/net/raphimc/viabedrock/viaproxy/BedrockProxyConnection.java
+@@ -17,20 +17,28 @@
+  */
+ package net.raphimc.viabedrock.viaproxy;
+ 
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
+ import io.netty.bootstrap.Bootstrap;
+ import io.netty.channel.Channel;
++import io.netty.channel.ChannelFuture;
+ import io.netty.channel.ChannelInitializer;
+ import io.netty.channel.ChannelOption;
+ import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
+ import net.raphimc.minecraftauth.bedrock.model.MinecraftMultiplayerToken;
++import net.raphimc.netminecraft.constants.ConnectionState;
+ import net.raphimc.netminecraft.util.EventLoops;
+ import net.raphimc.netminecraft.util.TransportType;
+ import net.raphimc.viabedrock.api.BedrockProtocolVersion;
++import net.raphimc.viabedrock.netty.nethernet.BedrockHttpSignaling;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
+ import net.raphimc.viabedrock.viaproxy.address.NetherNetLanAddress;
+ import net.raphimc.viabedrock.viaproxy.address.NetherNetXboxAddress;
+ import net.raphimc.viabedrock.viaproxy.address.NetherNetXboxJsonRpcAddress;
+ import net.raphimc.viaproxy.ViaProxy;
++import net.raphimc.viaproxy.proxy.client2proxy.Client2ProxyHandler;
+ import net.raphimc.viaproxy.proxy.session.ProxyConnection;
++import net.raphimc.viaproxy.proxy.util.ChannelUtil;
+ import net.raphimc.viaproxy.saves.impl.accounts.BedrockAccount;
+ import net.raphimc.viaproxy.util.logging.Logger;
+ import org.cloudburstmc.netty.channel.nethernet.NetherNetChannelFactory;
+@@ -39,13 +47,61 @@ import org.cloudburstmc.netty.channel.nethernet.signaling.*;
+ import org.cloudburstmc.netty.util.nethernet.OperatorIdentity;
+ 
+ import java.io.IOException;
++import java.net.InetSocketAddress;
++import java.net.SocketAddress;
+ 
+ public class BedrockProxyConnection extends ProxyConnection {
+ 
++    private AuthData pendingIdentity;
++    private OfflineHttpLogin login;
++
+     public BedrockProxyConnection(final ChannelInitializer<Channel> channelInitializer, final Channel c2p) {
+         super(channelInitializer, c2p);
+     }
+ 
++    static boolean requiresHttpIdentityLogin(final SocketAddress address, final ProtocolVersion version, final ConnectionState state, final boolean online) {
++        return state == ConnectionState.LOGIN && BedrockProtocolVersion.BEDROCK_LATEST.equals(version)
++                && address instanceof InetSocketAddress && !(address instanceof NetherNetLanAddress) && !online;
++    }
++
++    @Override
++    public ChannelFuture connectToServer(final SocketAddress address, final ProtocolVersion version) {
++        if (!requiresHttpIdentityLogin(address, version, this.getC2pConnectionState(), this.getUserOptions().account() instanceof BedrockAccount)) {
++            return super.connectToServer(address, version);
++        }
++
++        // ViaProxy has paused reads for the backend connection. The HTTP offer needs the Java name first.
++        final Channel client = this.getC2P();
++        final var result = client.newPromise();
++        this.login = new OfflineHttpLogin(result, ViaProxy.getConfig().getBackend().getConnectTimeout(), hello -> {
++            this.pendingIdentity = AuthData.createSelfSigned(hello.name);
++            return super.connectToServer(address, version);
++        });
++        client.pipeline().addBefore(client.pipeline().context(Client2ProxyHandler.class).name(), null, this.login);
++        ChannelUtil.restoreAutoRead(client);
++        return result;
++    }
++
++    @Override
++    public void setUserConnection(final UserConnection userConnection) {
++        super.setUserConnection(userConnection);
++        if (this.pendingIdentity != null) {
++            userConnection.put(this.pendingIdentity);
++            this.pendingIdentity = null;
++        }
++    }
++
++    @Override
++    public void setP2sConnectionState(final ConnectionState state) {
++        super.setP2sConnectionState(state);
++        if (state == ConnectionState.LOGIN && this.login != null) {
++            // The handshake write succeeded. Run on the frontend loop before ViaProxy resumes reads.
++            final OfflineHttpLogin pending = this.login;
++            this.login = null;
++            this.getC2P().eventLoop().execute(pending::forward);
++        }
++    }
++
+     @Override
+     public void initialize(final TransportType transportType, final Bootstrap bootstrap) {
+         if (!BedrockProtocolVersion.BEDROCK_LATEST.equals(this.getServerVersion())) {
+@@ -67,12 +123,14 @@ public class BedrockProxyConnection extends ProxyConnection {
+                 final String authorization = auth.getMinecraftSession().getUpToDate().getAuthorizationHeader();
+                 netherNetSignaling = this.getServerAddress() instanceof NetherNetXboxAddress ? new NetherNetXboxSignaling(authorization) : new NetherNetXboxRpcSignaling(authorization);
+             } else {
+-                netherNetSignaling = new NetherNetHTTPClientSignaling();
++                netherNetSignaling = new BedrockHttpSignaling();
+             }
+ 
+             if (auth != null) {
+                 final MinecraftMultiplayerToken multiplayerToken = auth.getMinecraftMultiplayerToken().getUpToDate();
+                 identity = OperatorIdentity.fromToken(auth.getSessionKeyPair(), multiplayerToken.getToken(), "https://authorization.franchise.minecraft-services.net/");
++            } else if (this.pendingIdentity != null) {
++                identity = OperatorIdentity.fromToken(this.pendingIdentity.getSessionKeyPair(), this.pendingIdentity.getMultiplayerToken(), "self");
+             } else {
+                 identity = null;
+             }
+diff --git a/viaproxy/src/main/java/net/raphimc/viabedrock/viaproxy/OfflineHttpLogin.java b/viaproxy/src/main/java/net/raphimc/viabedrock/viaproxy/OfflineHttpLogin.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4b7280cd21693404a6522f4b0c7a7c45fd55206
+--- /dev/null
++++ b/viaproxy/src/main/java/net/raphimc/viabedrock/viaproxy/OfflineHttpLogin.java
+@@ -0,0 +1,95 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.viaproxy;
++
++import io.netty.channel.ChannelFuture;
++import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelInboundHandlerAdapter;
++import io.netty.channel.ChannelPromise;
++import io.netty.util.ReferenceCountUtil;
++import net.raphimc.netminecraft.packet.impl.login.C2SLoginHelloPacket;
++import net.raphimc.viaproxy.proxy.util.ChannelUtil;
++
++import java.util.concurrent.ScheduledFuture;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
++import java.util.function.Function;
++
++final class OfflineHttpLogin extends ChannelInboundHandlerAdapter {
++
++    private final ChannelPromise result;
++    private final int timeout;
++    private final Function<C2SLoginHelloPacket, ChannelFuture> connect;
++    private ScheduledFuture<?> deadline;
++    private C2SLoginHelloPacket hello;
++
++    OfflineHttpLogin(final ChannelPromise result, final int timeout, final Function<C2SLoginHelloPacket, ChannelFuture> connect) {
++        this.result = result;
++        this.timeout = timeout;
++        this.connect = connect;
++    }
++
++    @Override
++    public void handlerAdded(final ChannelHandlerContext ctx) {
++        this.deadline = ctx.executor().schedule(() -> {
++            this.result.tryFailure(new TimeoutException("Timed out waiting for Bedrock login"));
++        }, this.timeout, TimeUnit.MILLISECONDS);
++    }
++
++    @Override
++    public void channelRead(final ChannelHandlerContext ctx, final Object message) {
++        if (this.hello != null || this.result.isDone() || !(message instanceof C2SLoginHelloPacket packet)) {
++            ReferenceCountUtil.release(message);
++            this.result.tryFailure(new IllegalStateException("Expected one LoginHello before the offline Bedrock connection"));
++            ctx.close();
++            return;
++        }
++        this.deadline.cancel(false);
++        this.hello = packet;
++        ChannelUtil.disableAutoRead(ctx.channel());
++        try {
++            this.connect.apply(packet).addListener(future -> {
++                if (future.isSuccess()) {
++                    this.result.trySuccess();
++                } else {
++                    this.result.tryFailure(future.cause());
++                }
++            });
++        } catch (final RuntimeException e) {
++            this.result.tryFailure(e);
++        }
++    }
++
++    void forward() {
++        final ChannelHandlerContext ctx = this.result.channel().pipeline().context(this);
++        if (ctx != null && ctx.channel().isActive() && this.hello != null) {
++            final C2SLoginHelloPacket packet = this.hello;
++            this.hello = null;
++            ctx.pipeline().remove(this);
++            ctx.fireChannelRead(packet);
++        }
++    }
++
++    @Override
++    public void handlerRemoved(final ChannelHandlerContext ctx) {
++        this.deadline.cancel(false);
++        this.hello = null;
++        this.result.cancel(false);
++    }
++
++}
+diff --git a/viaproxy/src/test/java/net/raphimc/viabedrock/viaproxy/OfflineHttpIdentityLoginTest.java b/viaproxy/src/test/java/net/raphimc/viabedrock/viaproxy/OfflineHttpIdentityLoginTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6698584ae65b1fe3e41d871be2fc63ad5d8106b3
+--- /dev/null
++++ b/viaproxy/src/test/java/net/raphimc/viabedrock/viaproxy/OfflineHttpIdentityLoginTest.java
+@@ -0,0 +1,116 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.viaproxy;
++
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import io.netty.channel.embedded.EmbeddedChannel;
++import net.raphimc.netminecraft.constants.ConnectionState;
++import net.raphimc.netminecraft.constants.IntendedState;
++import net.raphimc.netminecraft.packet.impl.login.C2SLoginHelloPacket;
++import net.raphimc.netminecraft.packet.impl.status.C2SStatusRequestPacket;
++import net.raphimc.viabedrock.api.BedrockProtocolVersion;
++import net.raphimc.viabedrock.viaproxy.address.NetherNetLanAddress;
++import net.raphimc.viabedrock.viaproxy.address.NetherNetXboxAddress;
++import net.raphimc.viabedrock.viaproxy.address.NetherNetXboxJsonRpcAddress;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++import java.net.InetSocketAddress;
++import java.net.SocketAddress;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class OfflineHttpIdentityLoginTest {
++
++    private final EmbeddedChannel channel = new EmbeddedChannel();
++    private final List<C2SLoginHelloPacket> received = new ArrayList<>();
++
++    private OfflineHttpLogin install() {
++        final var pending = new OfflineHttpLogin(this.channel.newPromise(), 500, hello -> {
++            this.received.add(hello);
++            return this.channel.newSucceededFuture();
++        });
++        this.channel.pipeline().addLast(pending);
++        return pending;
++    }
++
++    @AfterEach
++    void release() {
++        this.channel.finishAndReleaseAll();
++    }
++
++    @Test
++    void onlyOfflineBedrockHttpLoginAndTransferRequireAnEarlyIdentity() {
++        final SocketAddress http = new InetSocketAddress("127.0.0.1", 19132);
++        final List<SocketAddress> nonHttp = List.of(new NetherNetLanAddress("127.0.0.1", 19132), new NetherNetXboxAddress("123"), new NetherNetXboxJsonRpcAddress("123"));
++        for (final IntendedState state : List.of(IntendedState.LOGIN, IntendedState.TRANSFER)) {
++            assertTrue(BedrockProxyConnection.requiresHttpIdentityLogin(http, BedrockProtocolVersion.BEDROCK_LATEST, state.getConnectionState(), false));
++            assertFalse(BedrockProxyConnection.requiresHttpIdentityLogin(http, BedrockProtocolVersion.BEDROCK_LATEST, state.getConnectionState(), true));
++            for (final SocketAddress address : nonHttp) {
++                assertFalse(BedrockProxyConnection.requiresHttpIdentityLogin(address, BedrockProtocolVersion.BEDROCK_LATEST, state.getConnectionState(), false));
++            }
++            assertFalse(BedrockProxyConnection.requiresHttpIdentityLogin(http, ProtocolVersion.v26_4, state.getConnectionState(), false));
++        }
++        assertFalse(BedrockProxyConnection.requiresHttpIdentityLogin(http, BedrockProtocolVersion.BEDROCK_LATEST, ConnectionState.STATUS, false));
++    }
++
++    @Test
++    void forwardsOneHelloOnlyAfterTheBackendHandshake() {
++        final var pending = this.install();
++        final var hello = new C2SLoginHelloPacket();
++        assertFalse(this.channel.writeInbound(hello));
++        assertEquals(List.of(hello), this.received);
++        assertFalse(this.channel.config().isAutoRead());
++        this.channel.advanceTimeBy(1, TimeUnit.SECONDS);
++        this.channel.runScheduledPendingTasks();
++        pending.forward();
++        pending.forward();
++        assertSame(hello, this.channel.readInbound());
++        assertNull(this.channel.readInbound());
++    }
++
++    @Test
++    void disconnectDropsTheWaitWithoutConnecting() {
++        final var result = this.channel.newPromise();
++        this.channel.pipeline().addLast(new OfflineHttpLogin(result, 500, packet -> fail()));
++        this.channel.close();
++        assertTrue(result.isCancelled());
++    }
++
++    @Test
++    void unexpectedPacketClosesTheClientWithoutConnecting() {
++        this.install();
++        this.channel.writeInbound(new C2SStatusRequestPacket());
++        assertFalse(this.channel.isActive());
++        assertTrue(this.received.isEmpty());
++    }
++
++    @Test
++    void missingHelloFailsTheConnectionWithinTheBackendTimeout() {
++        final var result = this.channel.newPromise();
++        this.channel.pipeline().addLast(new OfflineHttpLogin(result, 500, packet -> fail()));
++        this.channel.advanceTimeBy(1, TimeUnit.SECONDS);
++        this.channel.runScheduledPendingTasks();
++        assertInstanceOf(TimeoutException.class, result.cause());
++    }
++
++}

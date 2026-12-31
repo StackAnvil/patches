@@ -294,7 +294,7 @@ function libraryArguments(repository: string, id: string): string[] {
           "persona",
           "oreui",
         ]
-      : id === "viabedrock" || id === "viaproxy"
+      : id === "viabedrock"
         ? sharedBedrockLibraries
         : [];
   return [
@@ -690,7 +690,7 @@ const prepareDependencies = Effect.fn("prepareDependencies")(function* (
   }
   // The NetherNet natives come from the pinned release of the StackAnvil libdatachannel-java fork
   let libDataChannelVersion: string | undefined;
-  if (order.includes("viaproxy") || order.includes("viafabricplus-bedrock")) {
+  if (order.includes("viabedrock") || order.includes("viafabricplus-bedrock")) {
     print("Fetching pinned libdatachannel-java release");
     const pin = yield* Effect.promise(() => readLibDataChannelPin(directory));
     yield* Effect.promise(() =>
