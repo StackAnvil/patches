@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:52:13 +0100
+Subject: [PATCH] fix(resource-packs): settle non-resource downloads before
+ stack selection
+
+A requested archive with a non-resource descriptor could finish
+parsing without settling its offer. The server then waited forever
+for DownloadingFinished.
+
+On Bedrock 1.26.70.3 over NetherNet, an offered pack returned as
+Addon (protocol 2259 type 1) still triggers DownloadingFinished.
+Selecting it as a resource in the following stack disconnects the
+client before ResourcePackStackFinished. Track those identities
+per connection and reject their use as resources without caching
+their contents or blocking unrelated packs.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+index db6fb80927678778389b59cd64910e2d0f3a3733..9418ce15203a36a51dbabc648697d92a9866ed50 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+@@ -290,8 +290,8 @@ public final class ResourcePackPackets {
+                 () -> user.getChannel().isActive() && user.get(ResourcePackDownloadTracker.class) == downloadTracker
+                         && user.get(ResourcePackLoadStateTracker.class) == loadStateTracker,
+                 downloadTracker, key, download, resourcePack -> {
+-                    if (download.type() == PackType.Resources && loadStateTracker != null) {
+-                        loadStateTracker.addRemoteResourcePack(resourcePack);
++                    if (loadStateTracker != null) {
++                        loadStateTracker.acceptDownload(download.type(), resourcePack);
+                     }
+                 }, error -> failDownload(user, loadStateTracker, error));
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
+index 20785bba77601ca2827819be1310cc534cc20e6f..e218e1b9bb3b00bcb71688ef82b45030f3631858 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
+@@ -32,6 +32,7 @@ import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
+ import net.raphimc.viabedrock.api.resourcepack.http.BedrockPackDownloader;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PackType;
+ import net.raphimc.viabedrock.protocol.packet.ResourcePackClientResponse;
+ import net.raphimc.viabedrock.protocol.provider.BuiltinResourcePackProvider;
+ import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider;
+@@ -51,6 +52,7 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+     private final Map<PackManifest.Id, Info> requests = new HashMap<>();
+     private final Map<PackManifest.Id, ResourcePack> resourcePacks = new ConcurrentHashMap<>();
+     private final Set<PackManifest.Id> remoteResourcePacks = ConcurrentHashMap.newKeySet();
++    private final Set<PackManifest.Id> nonResourceDownloads = ConcurrentHashMap.newKeySet();
+     private final PackSession<PackManifest.Id> session;
+     private final ExecutorService executor = new ForkJoinPool(Runtime.getRuntime().availableProcessors(), pool -> {
+         final ForkJoinWorkerThread thread = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
+@@ -73,6 +75,16 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+         return this.requests.get(key);
+     }
+ 
++    public void acceptDownload(final PackType type, final ResourcePack resourcePack) {
++        if (type == PackType.Resources) {
++            this.addRemoteResourcePack(resourcePack);
++        } else if (this.requests.containsKey(resourcePack.key())) {
++            // A completed transfer can satisfy INFO without providing a resource for STACK.
++            this.nonResourceDownloads.add(resourcePack.key());
++            this.finishRequest(resourcePack.key());
++        }
++    }
++
+     public void addRemoteResourcePack(final ResourcePack resourcePack) {
+         // Persist all downloads during stack preparation, away from the event loop.
+         this.remoteResourcePacks.add(resourcePack.key());
+@@ -100,8 +112,12 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+ 
+     public void addLocalResourcePack(final ResourcePack resourcePack) {
+         this.resourcePacks.put(resourcePack.key(), resourcePack);
+-        if (this.session.accept(resourcePack.key())) {
+-            ViaBedrock.getPlatform().getLogger().log(Level.INFO, "All resource packs have been loaded");
++        this.finishRequest(resourcePack.key());
++    }
++
++    private void finishRequest(final PackManifest.Id key) {
++        if (this.session.accept(key)) {
++            ViaBedrock.getPlatform().getLogger().log(Level.INFO, "Finished processing requested resource packs");
+             this.session.finish();
+         }
+     }
+@@ -213,6 +229,9 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+             if (this.resourcePacks.containsKey(key)) {
+                 continue;
+             }
++            if (this.nonResourceDownloads.contains(key)) {
++                throw new IllegalStateException("Server selected a non-resource download as a resource pack: " + key);
++            }
+             if (BedrockProtocol.MAPPINGS.getBedrockResourcePacks().containsKey(key)) {
+                 this.resourcePacks.put(key, BedrockProtocol.MAPPINGS.getBedrockResourcePacks().get(key));
+             } else {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java
+index 5c8e30d1dfd682bb5ce274dc1dcd8f7d336cb6b4..c0a19f72946000c04a354c6c6ab348441666ac9f 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java
+@@ -24,6 +24,7 @@ import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
+ import org.mockito.MockedStatic;
+ import java.util.logging.Logger;
+ import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PackType;
+ import net.raphimc.viabedrock.protocol.provider.impl.InMemoryResourcePackProvider;
+ import org.junit.jupiter.api.Test;
+ 
+@@ -134,6 +135,32 @@ class ResourcePackLoadStateTrackerTest {
+         tracker.onRemove();
+     }
+ 
++    @Test
++    void downloadedAddonSettlesItsOfferButCannotSupplyResources() throws Exception {
++        final ResourcePack addon = pack(new byte[]{1});
++        final ResourcePack resources = pack(new byte[]{2});
++        final var tracker = new ResourcePackLoadStateTracker(null, new ResourcePackLoadStateTracker.Info[]{
++            new ResourcePackLoadStateTracker.Info(addon.key(), new byte[0], "", null),
++            new ResourcePackLoadStateTracker.Info(resources.key(), new byte[0], "", null)});
++        try (MockedStatic<ViaBedrock> viaBedrock = mockStatic(ViaBedrock.class)) {
++            final ViaBedrockPlatform platform = mock(ViaBedrockPlatform.class);
++            when(platform.getLogger()).thenReturn(Logger.getAnonymousLogger());
++            viaBedrock.when(ViaBedrock::getPlatform).thenReturn(platform);
++
++            tracker.acceptDownload(PackType.Resources, resources);
++            assertFalse(tracker.loadedFuture().isDone());
++            tracker.acceptDownload(PackType.Addon, addon);
++            tracker.loadedFuture().get(5, TimeUnit.SECONDS);
++
++            tracker.loadUnrequestedResourcePacks(new PackManifest.Id[]{resources.key()});
++            assertSame(resources, tracker.getResourcePack(resources.key()));
++            assertNull(tracker.getResourcePack(addon.key()));
++            assertThrows(IllegalStateException.class, () -> tracker.loadUnrequestedResourcePacks(new PackManifest.Id[]{addon.key()}));
++        } finally {
++            tracker.onRemove();
++        }
++    }
++
+     private static ResourcePack pack(final byte[] payload) {
+         final InMemoryContent content = new InMemoryContent();
+         content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID()
