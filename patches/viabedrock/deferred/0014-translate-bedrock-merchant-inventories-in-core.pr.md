@@ -18,7 +18,9 @@ This patch implements `UPDATE_TRADE` and Java trade selection in ViaBedrock core
 
 The reference client and dedicated server were Bedrock **1.26.51.1**, build **51061372**, protocol **2193**. Native traffic and screenshots were recorded on a muted virtual display. Captures remain private.
 
-`UPDATE_TRADE` opened the native screen without `CONTAINER_OPEN`. The packet used `Size=0` and trading-player ID `-1`. Ingredient container names were 47 and 48, with physical slots 4 and 5. Result requests used `CreatedOutput`, slot 50, and the request ID as the output stack ID.
+`UPDATE_TRADE` opened the native screen without `CONTAINER_OPEN`. The single-player capture showed `Size=0` and `LastTradingPlayer=-1`. Ingredient container names were 47 and 48, with physical slots 4 and 5. Result requests used `CreatedOutput`, slot 50, and the request ID as the output stack ID.
+
+In multiplayer, `LastTradingPlayer` can identify the previous customer. Comparing it with the connected player’s ID caused ViaBedrock to close valid merchant screens. In the reported two-account test, both players could open every villager after the fix.
 
 A native Hero of the Village comparison showed `buyA.Count=16` and `buyCountA=24`. These fields contain the resolved and base prices respectively. The Java first-cost modifier preserves that relationship.
 
@@ -29,6 +31,8 @@ The dedicated server accepted a two-craft request with `CraftRecipe`, `CraftResu
 References: [Mojang protocol 2193 release metadata](https://github.com/Mojang/bedrock-protocol-docs/releases/tag/v1.26.51) and [an independent native trade implementation](https://github.com/Ieckseyr/HologramLib/blob/main/src/trade/TradeOfferNbt.h).
 
 ## Verification and remaining checks
+
+The multiplayer regression test sends `UPDATE_TRADE` with different IDs for the villager, the previous customer, and the connected player. It checks that Java opens the merchant screen and receives offers without a Bedrock `CONTAINER_CLOSE`.
 
 The full core suite passed: 371 tests, no failures or skips. Checkstyle passed. Targeted cases cover offer parsing, prices, required NBT, shared ingredients, stack splitting, slot mappings, packet encoding, rejection, duplicate acknowledgements, and offer replacement.
 

@@ -19,6 +19,10 @@ Its accepted requests use ingredient names 47/48 at slots 4/5 and
 CreatedOutput slot 50 with the request ID. Hero of the Village confirms
 buyA.Count is the resolved price and buyCountA is the base price.
 
+Read LastTradingPlayer as merchant history. In multiplayer it can
+identify a previous customer. Checking it against the connected player
+closed valid screens when a second player opened the same villager.
+
 Return trade inputs and the cursor before sending ContainerClose, as the
 native client does. Serialize each return behind inventory responses so
 new destination stack IDs are known before the next transfer. Closing
@@ -1412,10 +1416,10 @@ index 8007c9bbd4d55d0693840fb33bea00c30783db33..4eb820ee4ec532412c24ff9b1d5580d9
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/TradePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/TradePackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e2f673c9f4ae2ed3453bd866e27be916d451fb7
+index 0000000000000000000000000000000000000000..fe048cac3bea34076de515c25fa8bfe488993f57
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/TradePackets.java
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,186 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1492,7 +1496,6 @@ index 0000000000000000000000000000000000000000..0e2f673c9f4ae2ed3453bd866e27be91
 +                return;
 +            }
 +            if (update.type() != ContainerType.TRADE || actor == null
-+                    || update.playerId() != -1 && update.playerId() != entities.getClientPlayer().uniqueId()
 +                    || current == null && inventory.isAnyScreenOpen()
 +                    || current != null && (current.containerId() != update.containerId() || current.traderId() != update.traderId())) {
 +                wrapper.cancel();
@@ -1581,7 +1584,7 @@ index 0000000000000000000000000000000000000000..0e2f673c9f4ae2ed3453bd866e27be91
 +        packet.write(Types.INT, 0);
 +    }
 +
-+    record Update(byte containerId, ContainerType type, int tier, long traderId, long playerId,
++    record Update(byte containerId, ContainerType type, int tier, long traderId,
 +                  String title, boolean newTradeUi, boolean economy, CompoundTag data) {
 +
 +        static Update read(final PacketWrapper wrapper) {
@@ -1590,7 +1593,7 @@ index 0000000000000000000000000000000000000000..0e2f673c9f4ae2ed3453bd866e27be91
 +            wrapper.read(BedrockTypes.VAR_INT); // legacy size, zero for native economy trades
 +            final int tier = wrapper.read(BedrockTypes.VAR_INT);
 +            final long trader = wrapper.read(BedrockTypes.VAR_LONG);
-+            final long player = wrapper.read(BedrockTypes.VAR_LONG);
++            wrapper.read(BedrockTypes.VAR_LONG); // LastTradingPlayer can identify a previous customer.
 +            final String title = wrapper.read(BedrockTypes.STRING);
 +            final boolean newUi = wrapper.read(Types.BOOLEAN);
 +            final boolean economy = wrapper.read(Types.BOOLEAN);
@@ -1598,7 +1601,7 @@ index 0000000000000000000000000000000000000000..0e2f673c9f4ae2ed3453bd866e27be91
 +            if (!(tag instanceof CompoundTag compound)) {
 +                throw new IllegalArgumentException("Trade data is not a compound");
 +            }
-+            return new Update(id, type, tier, trader, player, title, newUi, economy, compound);
++            return new Update(id, type, tier, trader, title, newUi, economy, compound);
 +        }
 +    }
 +
@@ -2491,6 +2494,78 @@ index 0000000000000000000000000000000000000000..cec842f08b9b6b8f46a090595fc310ff
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeContainerOpeningPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeContainerOpeningPacketTest.java
+index 3041cabed1ee23ece444d52907015d77abe13dc8..cb38be742ded5c7d37600bc95c81841a375b6c2c 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeContainerOpeningPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeContainerOpeningPacketTest.java
+@@ -19,6 +19,7 @@ package net.raphimc.viabedrock.protocol.packet;
+ 
+ import com.google.common.collect.HashBiMap;
+ import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.minecraft.chunks.PaletteType;
+ import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
+@@ -31,6 +32,7 @@ import net.raphimc.viabedrock.api.chunk.datapalette.BedrockDataPalette;
+ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
+ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.NativeContainerData;
++import net.raphimc.viabedrock.api.model.container.entity.MerchantContainer;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
+@@ -786,6 +788,43 @@ class NativeContainerOpeningPacketTest {
+         return wrapper;
+     }
+ 
++    @Test
++    void opensMerchantWhenAnotherPlayerTradedLast() throws Exception {
++        try (var fixture = new OpeningFixture();
++             var packets = mockStatic(PacketFactory.class)) {
++            fixture.actor("minecraft:villager_v2", "Librarian", EntityDataTypesBedrock.STRING);
++            final var offers = mock(PacketWrapper.class);
++            fixture.wrappers.when(() -> PacketWrapper.create(ClientboundPackets26_4.MERCHANT_OFFERS, fixture.user)).thenReturn(offers);
++            final var input = Unpooled.buffer();
++            try {
++                input.writeByte(8);
++                input.writeByte(ContainerType.TRADE.getValue());
++                BedrockTypes.VAR_INT.write(input, 0);
++                BedrockTypes.VAR_INT.write(input, 1);
++                BedrockTypes.VAR_LONG.write(input, 123L);
++                BedrockTypes.VAR_LONG.write(input, 42L); // The connected player has ID 1.
++                BedrockTypes.STRING.write(input, "Librarian");
++                input.writeBoolean(true);
++                input.writeBoolean(true);
++                final var data = new CompoundTag();
++                data.put("Recipes", new ListTag<>(CompoundTag.class));
++                BedrockTypes.NETWORK_TAG.write(input, data);
++                final PacketWrapper packet = spy(new PacketWrapperImpl(ClientboundBedrockPackets.UPDATE_TRADE, input, fixture.user));
++                doNothing().when(packet).send(BedrockProtocol.class);
++                fixture.protocol.translate(packet);
++
++                final var merchant = assertInstanceOf(MerchantContainer.class, fixture.inventory.getCurrentContainer());
++                assertEquals(123L, merchant.traderId());
++                assertEquals(BedrockProtocol.MAPPINGS.getJavaMenuId("minecraft:merchant"), packet.get(Types.VAR_INT, 1));
++                verify(packet).send(BedrockProtocol.class);
++                verify(offers).send(BedrockProtocol.class);
++                packets.verify(() -> PacketFactory.sendBedrockContainerClose(fixture.user, (byte) 8, ContainerType.NONE), never());
++            } finally {
++                input.release();
++            }
++        }
++    }
++
+     private static final class OpeningFixture implements AutoCloseable {
+ 
+         private static final BlockPosition POSITION = new BlockPosition(0, 64, 0);
+@@ -930,6 +969,7 @@ class NativeContainerOpeningPacketTest {
+ 
+         private TestProtocol() {
+             InventoryPackets.register(this);
++            TradePackets.register(this);
+         }
+ 
+         private void translate(final PacketWrapper packet) throws Exception {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/Protocol2225InventoryTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/Protocol2225InventoryTest.java
 index d3599ecfd7261fb38732df430c8497e44da3ba5e..d3255f050672f75d77079e8558a1b4c0e5206f68 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/Protocol2225InventoryTest.java
@@ -2515,7 +2590,7 @@ index d3599ecfd7261fb38732df430c8497e44da3ba5e..d3255f050672f75d77079e8558a1b4c0
          try (var fixture = new Fixture()) {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/TradePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/TradePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a34f5dd9c43b3edf768e1d8ca005b1135e557d6
+index 0000000000000000000000000000000000000000..1a6551c32f5e93ffe3308e150031856e677f9287
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/TradePacketTest.java
 @@ -0,0 +1,157 @@
@@ -2633,7 +2708,7 @@ index 0000000000000000000000000000000000000000..1a34f5dd9c43b3edf768e1d8ca005b11
 +            assertEquals(ContainerType.TRADE, update.type());
 +            assertEquals(1, update.tier());
 +            assertEquals(-8589934485L, update.traderId());
-+            assertEquals(-1L, update.playerId());
++            assertEquals("entity.villager.librarian", update.title());
 +            assertTrue(update.newTradeUi());
 +            assertTrue(update.economy());
 +            assertEquals(offers, update.data());
