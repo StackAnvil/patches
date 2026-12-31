@@ -5,12 +5,17 @@ Subject: [PATCH] feat(sound): decode pack audio and translations
 
 Keep sound decoding and caption lookup separate from packet delivery.
 
+Retain the source position across caption updates. Bedrock 1.26.70.3
+stores it at 0x141c0cf8a and projects it again at 0x14677ca54 while
+the caption remains visible. Turning can change the arrow without a
+second sound. Keep the same duration and ordering during a turn.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/SoundCaptions.java b/src/main/java/net/raphimc/viabedrock/api/model/SoundCaptions.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f5b3cb88c839d33728c546d2ac57913a050476df
+index 0000000000000000000000000000000000000000..4966e1c8ba2e321ea1f9e9b745e556c480511f38
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/SoundCaptions.java
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,110 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -77,14 +82,14 @@ index 0000000000000000000000000000000000000000..f5b3cb88c839d33728c546d2ac57913a
 +    public void advance(final long nowNanos) {
 +        if (this.updatedAt != null) {
 +            final float elapsed = (float) (nowNanos - this.updatedAt) / 1_000_000_000F;
-+            this.captions.replaceAll(caption -> new Caption(caption.text, caption.direction, caption.ownSound, caption.seconds - elapsed));
++            this.captions.replaceAll(caption -> new Caption(caption.text, caption.source, caption.ownSound, caption.seconds - elapsed));
 +        }
 +        this.updatedAt = nowNanos;
 +    }
 +
-+    public void refresh(final String text, final Direction direction, final boolean ownSound, final int durationMillis) {
++    public void refresh(final String text, final Position3f source, final boolean ownSound, final int durationMillis) {
 +        this.captions.removeIf(caption -> caption.seconds <= 0);
-+        final Caption replacement = new Caption(text, direction, ownSound, (float) durationMillis / 1000F);
++        final Caption replacement = new Caption(text, source, ownSound, (float) durationMillis / 1000F);
 +        for (int index = 0; index < this.captions.size(); index++) {
 +            if (this.captions.get(index).text.equals(text)) {
 +                this.captions.set(index, replacement);
@@ -107,7 +112,11 @@ index 0000000000000000000000000000000000000000..f5b3cb88c839d33728c546d2ac57913a
 +        NONE, LEFT, RIGHT
 +    }
 +
-+    public record Caption(String text, Direction direction, boolean ownSound, float seconds) {
++    public record Caption(String text, Position3f source, boolean ownSound, float seconds) {
++
++        public Direction direction(final Position3f player, final Position3f forward, final Position3f up) {
++            return SoundCaptions.direction(this.source, player, forward, up, this.ownSound);
++        }
 +
 +        public float opacity() {
 +            final float fade = Math.max(0, Math.min(1, 1 - this.seconds));
@@ -222,10 +231,10 @@ index 0000000000000000000000000000000000000000..982c6c2f4f657207167c4726c4c4560a
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/SoundCaptionsTest.java b/src/test/java/net/raphimc/viabedrock/api/model/SoundCaptionsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0a2b72196d58a5edaf46436177684a4fb1f5553a
+index 0000000000000000000000000000000000000000..db4b8a25940628171faee5c653538ca774d0297e
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/SoundCaptionsTest.java
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,95 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -288,33 +297,36 @@ index 0000000000000000000000000000000000000000..0a2b72196d58a5edaf46436177684a4f
 +    void refreshesLocalizedDuplicatesWithoutReorderingAndExpiresByElapsedTime() {
 +        final var state = new SoundCaptions();
 +        state.advance(1_000_000_000L);
-+        state.refresh("first", LEFT, true, 1500);
-+        state.refresh("second", NONE, false, 4000);
++        state.refresh("first", Position3f.ZERO, true, 1500);
++        state.refresh("second", Position3f.ZERO, false, 4000);
 +        state.advance(1_500_000_000L);
-+        state.refresh("first", RIGHT, false, 2000);
++        state.refresh("first", new Position3f(-1, 0, 0), false, 2000);
 +        final var first = state.visible(false).get(0);
-+        assertEquals(RIGHT, first.direction());
++        final Position3f up = new Position3f(0, 1, 0);
++        assertEquals(RIGHT, first.direction(Position3f.ZERO, new Position3f(0, 0, 1), up));
++        assertEquals(LEFT, first.direction(Position3f.ZERO, new Position3f(0, 0, -1), up));
++        assertEquals(NONE, first.direction(Position3f.ZERO, new Position3f(-1, 0, 0), up));
 +        assertFalse(first.ownSound());
 +        assertEquals(2, first.seconds());
 +        assertEquals(2, state.visible(true).size());
 +        state.advance(3_500_000_000L);
 +        assertEquals(1, state.visible(false).size());
 +        assertEquals(1.5F, state.visible(false).get(0).seconds());
-+        state.refresh("first", LEFT, true, 1500);
++        state.refresh("first", Position3f.ZERO, true, 1500);
 +        assertEquals("second", state.visible(false).get(0).text());
 +        assertEquals(1, state.visible(true).size());
 +        state.clear();
 +        state.advance(9_000_000_000L);
-+        state.refresh("first", NONE, false, 1500);
++        state.refresh("first", Position3f.ZERO, false, 1500);
 +        assertEquals(1.5F, state.visible(false).get(0).seconds());
 +    }
 +
 +    @Test
 +    void usesOneSecondQuarticFadeWithinTheTotalDuration() {
-+        assertEquals(1, new SoundCaptions.Caption("", NONE, false, 1.5F).opacity());
-+        assertEquals(1, new SoundCaptions.Caption("", NONE, false, 1).opacity());
-+        assertEquals(.9375F, new SoundCaptions.Caption("", NONE, false, .5F).opacity());
-+        assertEquals(0, new SoundCaptions.Caption("", NONE, false, 0).opacity());
++        assertEquals(1, new SoundCaptions.Caption("", Position3f.ZERO, false, 1.5F).opacity());
++        assertEquals(1, new SoundCaptions.Caption("", Position3f.ZERO, false, 1).opacity());
++        assertEquals(.9375F, new SoundCaptions.Caption("", Position3f.ZERO, false, .5F).opacity());
++        assertEquals(0, new SoundCaptions.Caption("", Position3f.ZERO, false, 0).opacity());
 +    }
 +
 +}
