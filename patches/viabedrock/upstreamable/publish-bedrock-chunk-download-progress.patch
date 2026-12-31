@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:28:35 +0100
+Subject: [PATCH] feat(resource-packs): publish Bedrock chunk download progress
+
+Bedrock 1.26.70.3 displays the completed pack count and received
+archive bytes while waiting for missing chunks. Publish a single
+immutable snapshot from the connection event loop so a platform
+screen never reads the mutable chunk table.
+
+Count accepted bytes only, including a short final chunk that
+arrives early. Detach replaced downloads and keep completed totals
+until the last concurrent transfer leaves the tracker.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
+index 6239623d51c09b1783dd6779ba0fa748640fd06f..937a37f1a2fa2220ffc2b8fc900fd559ceba38d3 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
+@@ -34,6 +34,7 @@ public class ResourcePackDownloadTracker implements StorableObject {
+ 
+     private final Map<String, Download> downloads = new HashMap<>();
+     private final DownloadBudget budget;
++    private volatile Progress progress;
+ 
+     public ResourcePackDownloadTracker() {
+         this(MAX_DOWNLOADED_BYTES);
+@@ -62,6 +63,17 @@ public class ResourcePackDownloadTracker implements StorableObject {
+             this.release(-delta);
+         }
+         this.downloads.put(key, download);
++        download.tracker = this;
++        final Progress previous = this.progress;
++        if (previous == null) {
++            this.progress = new Progress(0, 1, 0, size);
++        } else if (replaced == null) {
++            this.progress = new Progress(previous.completed, previous.total + 1, previous.receivedBytes, previous.totalBytes + size);
++        } else {
++            replaced.tracker = null;
++            this.progress = new Progress(previous.completed - (replaced.isComplete() ? 1 : 0), previous.total,
++                    previous.receivedBytes - replaced.receivedBytes, previous.totalBytes + delta);
++        }
+         return download;
+     }
+ 
+@@ -78,17 +90,51 @@ public class ResourcePackDownloadTracker implements StorableObject {
+         return this.downloads.get(key);
+     }
+ 
++    /** The event loop publishes only immutable counts to the connecting screen. */
++    public Progress progress() {
++        return this.progress;
++    }
++
+     public void remove(final String key) {
+-        this.downloads.remove(key);
++        final Download removed = this.downloads.remove(key);
++        if (removed == null) {
++            return;
++        }
++        removed.tracker = null;
++        if (this.downloads.isEmpty()) {
++            this.progress = null;
++        } else if (!removed.isComplete()) {
++            final Progress previous = this.progress;
++            this.progress = new Progress(previous.completed, previous.total - 1, previous.receivedBytes - removed.receivedBytes,
++                    previous.totalBytes - removed.data().length);
++        }
++    }
++
++    public record Progress(int completed, int total, long receivedBytes, long totalBytes) {
+     }
+ 
+     /** Chunk assembly is owned by the event loop; a completed buffer is read only by its decoder. */
+     public static final class Download extends PackDownload<PackType> {
+ 
++        private ResourcePackDownloadTracker tracker;
++        private long receivedBytes;
++
+         public Download(final byte[] hash, final boolean premium, final PackType type, final long chunkSize, final boolean[] receivedChunks, final byte[] data) {
+             super(hash, premium, type, chunkSize, receivedChunks, data);
+         }
+ 
++        @Override
++        public boolean acceptDataChunk(final long chunk, final byte[] data) {
++            final boolean complete = super.acceptDataChunk(chunk, data);
++            if (this.tracker != null) {
++                this.receivedBytes += data.length;
++                final Progress previous = this.tracker.progress;
++                this.tracker.progress = new Progress(previous.completed + (complete ? 1 : 0), previous.total,
++                        previous.receivedBytes + data.length, previous.totalBytes);
++            }
++            return complete;
++        }
++
+         /** Retained for integrations using synchronous decoding; packet handlers use acceptDataChunk. */
+         public ResourcePack processDataChunk(final long chunk, final byte[] data) {
+             return this.acceptDataChunk(chunk, data) ? this.verifyAndParse() : null;
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
+index fff9af01508c7558992d0e03927777c373391446..25df8e2f7e0a05005330230e21401e8fb1d9507e 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
+@@ -43,6 +43,29 @@ import static org.mockito.Mockito.*;
+ 
+ class ResourcePackDownloadTrackerTest {
+ 
++    @Test
++    void progressCountsAcceptedBytesAndForgetsReplacedTransfers() {
++        final var tracker = new ResourcePackDownloadTracker();
++        final var stale = tracker.add("a", 5, 3, new byte[32], false, PackType.Resources);
++        tracker.add("b", 7, 4, new byte[32], false, PackType.Resources);
++        assertFalse(tracker.get("a").acceptDataChunk(1, new byte[2]));
++        final var partial = tracker.progress();
++        assertThrows(IllegalStateException.class, () -> tracker.get("a").acceptDataChunk(1, new byte[2]));
++        assertEquals(new ResourcePackDownloadTracker.Progress(0, 2, 2, 12), tracker.progress());
++
++        tracker.add("a", 3, 3, new byte[32], false, PackType.Resources);
++        assertTrue(stale.acceptDataChunk(0, new byte[3]));
++        assertTrue(tracker.get("a").acceptDataChunk(0, new byte[3]));
++        tracker.remove("a");
++        assertEquals(new ResourcePackDownloadTracker.Progress(1, 2, 3, 10), tracker.progress());
++        assertEquals(2, partial.receivedBytes());
++        assertFalse(tracker.get("b").acceptDataChunk(0, new byte[4]));
++        assertTrue(tracker.get("b").acceptDataChunk(1, new byte[3]));
++        assertEquals(new ResourcePackDownloadTracker.Progress(2, 2, 10, 10), tracker.progress());
++        tracker.remove("b");
++        assertNull(tracker.progress());
++    }
++
+     @Test
+     void trailingPackDataCannotReplaceTheDownloadOrConsumeAnOutstandingChunk() throws Exception {
+         final var protocol = new PackProtocol();
