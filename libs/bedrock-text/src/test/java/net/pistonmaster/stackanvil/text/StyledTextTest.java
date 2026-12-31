@@ -30,4 +30,23 @@ final class StyledTextTest {
         assertEquals(run.colors()[0], run.colors()[1]);
         assertEquals(0, run.colors()[2]);
     }
+
+    @Test
+    void wrapKeepsWideCharactersAndTheirColorsTogetherEvenOnNarrowLines() {
+        var lines = StyledText.wrap(String::length, StyledText.format("§cA\uD83D\uDE42§rB"), 1);
+        assertEquals(3, lines.size());
+        assertEquals("A", lines.get(0).text());
+        assertEquals("\uD83D\uDE42", lines.get(1).text());
+        int red = lines.get(0).colors()[0];
+        assertArrayEquals(new int[]{red, red}, lines.get(1).colors());
+        assertEquals("B", lines.get(2).text());
+        assertEquals(0, lines.get(2).colors()[0]);
+    }
+
+    @Test
+    void ellipsisReplacesTheEntireCharacterWhenOnlyHalfWouldFit() {
+        String label = "A\uD83D\uDE42BC";
+        assertEquals("A…", StyledText.ellipsize(String::length, label, 3));
+        assertEquals("A\uD83D\uDE42…", StyledText.ellipsize(String::length, label, 4));
+    }
 }

@@ -111,8 +111,12 @@ public final class StyledText {
             }
             if (cut <= lineStart) {
                 // break-word: the longest prefix that fits, at least one character.
-                cut = lineStart + 1;
-                while (cut < end && measure.width(value.substring(lineStart, cut + 1)) <= width) cut++;
+                cut = value.offsetByCodePoints(lineStart, 1);
+                while (cut < end) {
+                    final int next = value.offsetByCodePoints(cut, 1);
+                    if (measure.width(value.substring(lineStart, next)) > width) break;
+                    cut = next;
+                }
                 lines.add(text.sub(lineStart, cut));
                 lineStart = cut;
             } else {
@@ -125,7 +129,8 @@ public final class StyledText {
 
     public static String ellipsize(final Measure measure, final String text, final float width) {
         if (measure.width(text) <= width) return text;
-        for (int end = text.length() - 1; end > 0; end--) {
+        for (int end = text.length(); end > 0;) {
+            end = text.offsetByCodePoints(end, -1);
             final String candidate = text.substring(0, end) + "…";
             if (measure.width(candidate) <= width) return candidate;
         }
