@@ -18,6 +18,8 @@ Prerequisites:
 
 ## Validation and remaining limits
 
+In a local NetherNet fixture, a red wall marked the foot of the bed and a blue wall marked the head. Bedrock 1.26.70.3 and Java 26.4.1 faced the red wall during all eight sleep entries in each third-person view. Both restored the selected view on wake without changing player rotation in the Escape comparison. Camera motion during delayed movement corrections still differs.
+
 Run the affected project checks and the specific reproduction described by this patch.
 
 Official Bedrock 1.26.60.5/BDS 1.26.60.6 controls on protocol 2225 compare a detached-camera blend with a clear immediately followed by that blend. Two native clear/set trials start at player height; the ordinary blend retains the rendered detached height. Complete packet journals retain distinct CLEAR and SET instructions. The pre-fix installed direct route retains the stale detached height after clear. Two client-frame regressions cover the queued clear/set boundary and the ordinary blend.

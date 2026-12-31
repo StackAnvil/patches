@@ -12,4 +12,4 @@ Before the fix, Java ignored corrections between the local request and the serve
 
 Across 16 bed entries per client, all 1,008 native and 1,004 Java sleeping frames reported zero motion. Each entry reported vertical collision once, on its first frame. The first movement away from the bed reported downward motion without adding the sideways distance to the exit.
 
-Across six native runs, all 81 wake actions refreshed the selected camera perspective once. Java sent 16 refreshes for 16 actions in each of two delayed wake runs. Both clients kept the selected rear perspective while asleep.
+Across six native runs, all 81 wake actions refreshed the selected camera perspective once. Java sent 16 refreshes for 16 actions in each of two delayed wake runs. Both clients kept the selected third-person setting while asleep. The packet does not distinguish front and rear views.
