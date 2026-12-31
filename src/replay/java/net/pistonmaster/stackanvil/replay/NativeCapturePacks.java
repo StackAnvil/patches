@@ -159,9 +159,10 @@ final class NativeCapturePacks implements AutoCloseable {
     private void chunk(ByteBuf input) throws Exception {
         Pack pack = get(BedrockTypes.STRING.read(input));
         long index = input.readUnsignedIntLE();
-        long offset = input.readLongLE();
+        input.skipBytes(Long.BYTES); // Bedrock 1.26.70.3 uses the chunk index even if the byte offset disagrees.
+        long offset = index * pack.chunkSize;
         byte[] data = BedrockTypes.BYTE_ARRAY.read(input);
-        if (pack.bytes == null || index > Integer.MAX_VALUE || offset != index * pack.chunkSize || offset < 0 || offset >= pack.bytes.length
+        if (pack.bytes == null || offset >= pack.bytes.length
                 || data.length != Math.min(pack.chunkSize, pack.bytes.length - offset)) throw new IOException("Invalid resource pack chunk");
         System.arraycopy(data, 0, pack.bytes, (int) offset, data.length);
         pack.received.set((int) index);

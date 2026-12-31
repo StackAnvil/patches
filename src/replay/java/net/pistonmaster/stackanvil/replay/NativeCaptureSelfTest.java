@@ -63,8 +63,9 @@ public final class NativeCaptureSelfTest {
         offlineSignalingIdentity(source, original);
         if (!NativeCaptureIdentity.offlineClientKey(source).equals(original.getPublic())) throw new AssertionError("Offline client key changed");
         for (boolean bareInfo : List.of(false, true)) {
-            for (boolean bareChunk : List.of(false, true)) packExport(bareInfo, bareChunk);
+            for (boolean bareChunk : List.of(false, true)) packExport(bareInfo, bareChunk, false);
         }
+        packExport(false, false, true);
         transportFraming();
         transferRedirect();
         packIdentityRejections();
@@ -379,7 +380,7 @@ public final class NativeCaptureSelfTest {
         throw new AssertionError("Accepted an unauthenticated native identity");
     }
 
-    private static void packExport(boolean bareInfo, boolean bareChunk) throws Exception {
+    private static void packExport(boolean bareInfo, boolean bareChunk, boolean repeatOffset) throws Exception {
         Path recording = Files.createTempDirectory("stackanvil-native-pack-test");
         UUID id = UUID.randomUUID(); String name = id + "_1.0.0", contentId = "test-content";
         byte[] key = "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8);
@@ -412,11 +413,11 @@ public final class NativeCaptureSelfTest {
                 BedrockTypes.BYTE_ARRAY.write(descriptor, MessageDigest.getInstance("SHA-256").digest(bytes));
                 packs.accept(82, descriptor);
             } finally { descriptor.release(); }
-            // Reversed delivery must still assemble, validate, and decrypt the whole pack.
+            // Bedrock 1.26.70.3 assembles reversed chunks by index even when both offsets are zero.
             for (int index : new int[]{1, 0}) {
                 ByteBuf chunk = Unpooled.buffer();
                 try {
-                    BedrockTypes.STRING.write(chunk, bareChunk ? id.toString().toUpperCase(Locale.ROOT) : name); chunk.writeIntLE(index).writeLongLE((long) index * split);
+                    BedrockTypes.STRING.write(chunk, bareChunk ? id.toString().toUpperCase(Locale.ROOT) : name); chunk.writeIntLE(index).writeLongLE(repeatOffset ? 0L : (long) index * split);
                     BedrockTypes.BYTE_ARRAY.write(chunk, Arrays.copyOfRange(bytes, index * split, Math.min(bytes.length, (index + 1) * split)));
                     packs.accept(83, chunk);
                 } finally { chunk.release(); }
