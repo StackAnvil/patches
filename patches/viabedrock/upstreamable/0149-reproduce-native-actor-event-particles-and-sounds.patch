@@ -128,9 +128,14 @@ views at yaw 90 and -90 on the local 2259 server.
 Bedrock 1.26.70.3 SelectPlayerHurtSound (0x14337c070) checks contact
 against the stored sweet berry bush before the 1.17 world gate. BDS
 1.26.71.1 sends cause 1 without a block or a separate sound on bush
-damage. For remote players, resolve the block at the current feet
-position. Keep ordinary hurt when that block is absent or unrelated.
-This cannot identify a previous contact after the actor moves away.
+damage. VisitBlocksInBounds at 0x1451e4d80 insets each face by
+0.001 before flooring the cell bounds. CollectActorBlockContacts
+at 0x1450d6130 includes sweet berry bushes. A BDS 1.26.71.1 player
+at x=0.8 took four movement hits from a bush at x=1 with air at
+the feet. Check the tracked player box for local and remote hurt.
+Use standing dimensions when metadata is missing and check only
+the feet for oversized boxes. Delayed damage after moving away
+and mixed contacts remain ambiguous.
 
 For the local player, Java 26.4.1 selects damage audio through
 DamageType.effects. Its sweet_berry_bush registry entry uses poking
@@ -313,7 +318,7 @@ index 81b75549e1ca8c98bc3fae32a443af38a59fd2f1..0e9f41a8c9959307718f8818d056b2ab
      public void tick() {
          super.tick();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index 65176af51c3b6eb2541c8578767cfbbaaab98633..55c17afaaa8f354740ba37f71714b4f68b8d103c 100644
+index 65176af51c3b6eb2541c8578767cfbbaaab98633..2264d6c9feb1685131c116527b5588adc2b27fa8 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -20,8 +20,10 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -727,7 +732,7 @@ index 65176af51c3b6eb2541c8578767cfbbaaab98633..55c17afaaa8f354740ba37f71714b4f6
      private EntityPackets() {
      }
  
-@@ -967,4 +1274,82 @@ public final class EntityPackets {
+@@ -967,4 +1274,105 @@ public final class EntityPackets {
          return 0;
      }
  
@@ -768,14 +773,37 @@ index 65176af51c3b6eb2541c8578767cfbbaaab98633..55c17afaaa8f354740ba37f71714b4f6
 +        if (cause != SharedTypes_Legacy_ActorDamageCause.Contact) {
 +            return false;
 +        }
-+        // The actor event omits the contacting block. Use the tracked block at the player's feet.
 +        final Position3f feet = entity.javaPosition();
 +        final ChunkTracker chunks = entity.user().get(ChunkTracker.class);
 +        if (feet == null || chunks == null) {
 +            return false;
 +        }
-+        final BlockPosition position = new BlockPosition(MathUtil.floor(feet.x()), MathUtil.floor(feet.y()), MathUtil.floor(feet.z()));
-+        final var block = entity.user().get(BlockStateRewriter.class).blockState(chunks.getBlockState(position));
++        // Contact events omit the block. Bedrock visits the player's box with each face inset by 0.001.
++        final var bounds = entity.boundingBoxDimensions();
++        final float halfWidth = bounds.width().orElse(0.6F) / 2F;
++        final float height = bounds.height().orElse(1.8F);
++        final BlockStateRewriter blocks = entity.user().get(BlockStateRewriter.class);
++        // Keep oversized server-supplied dimensions from forcing an unbounded chunk scan.
++        if (halfWidth > 8F || height > 16F) {
++            return isBerryBush(chunks, blocks, MathUtil.floor(feet.x()), MathUtil.floor(feet.y()), MathUtil.floor(feet.z()));
++        }
++        final int maxX = MathUtil.floor(feet.x() + halfWidth - 0.001F);
++        final int maxY = MathUtil.floor(feet.y() + height - 0.001F);
++        final int maxZ = MathUtil.floor(feet.z() + halfWidth - 0.001F);
++        for (long x = MathUtil.floor(feet.x() - halfWidth + 0.001F); x <= maxX; x++) {
++            for (long y = MathUtil.floor(feet.y() + 0.001F); y <= maxY; y++) {
++                for (long z = MathUtil.floor(feet.z() - halfWidth + 0.001F); z <= maxZ; z++) {
++                    if (isBerryBush(chunks, blocks, (int) x, (int) y, (int) z)) {
++                        return true;
++                    }
++                }
++            }
++        }
++        return false;
++    }
++
++    private static boolean isBerryBush(final ChunkTracker chunks, final BlockStateRewriter blocks, final int x, final int y, final int z) {
++        final var block = blocks.blockState(chunks.getBlockState(new BlockPosition(x, y, z)));
 +        return block != null && "minecraft:sweet_berry_bush".equals(block.namespacedIdentifier());
 +    }
 +
@@ -829,10 +857,10 @@ index ff3f69bc657cc3d5e1d4ef78ca2b27de60077a74..dfe7d783941dc1f2063b027c9c348149
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8e8f28f62650b8d21c50b3c0aca7d6bb709fa1d1
+index 0000000000000000000000000000000000000000..7c5458d31d1aeabd9396203a4b5bb23aa2851786
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java
-@@ -0,0 +1,618 @@
+@@ -0,0 +1,624 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -904,6 +932,7 @@ index 0000000000000000000000000000000000000000..8e8f28f62650b8d21c50b3c0aca7d6bb
 +import java.util.ArrayList;
 +import java.util.List;
 +import java.util.Map;
++import java.util.Optional;
 +import java.util.Set;
 +import java.util.concurrent.TimeUnit;
 +import java.util.concurrent.atomic.AtomicInteger;
@@ -1186,8 +1215,9 @@ index 0000000000000000000000000000000000000000..8e8f28f62650b8d21c50b3c0aca7d6bb
 +        when(entities.getClientPlayer()).thenReturn(player);
 +        when(entities.getEntityByRid(7L)).thenReturn(player);
 +        when(player.user()).thenReturn(user);
-+        when(player.javaPosition()).thenReturn(new Position3f(0.5F, 63F, 1.5F));
-+        when(chunks.getBlockState(new BlockPosition(0, 63, 1))).thenReturn(42);
++        when(player.boundingBoxDimensions()).thenReturn(new Entity.BoundingBoxDimensions(Optional.empty(), Optional.empty()));
++        when(player.javaPosition()).thenReturn(new Position3f(0.8F, 63F, 1.5F));
++        when(chunks.getBlockState(new BlockPosition(1, 63, 1))).thenReturn(42);
 +        when(blocks.blockState(42)).thenReturn(BlockState.fromString("minecraft:sweet_berry_bush[growth=3]"));
 +
 +        final var packet = actorEvent(user, 7, 2, 1);
@@ -1211,7 +1241,8 @@ index 0000000000000000000000000000000000000000..8e8f28f62650b8d21c50b3c0aca7d6bb
 +        when(user.get(BlockStateRewriter.class)).thenReturn(blocks);
 +        when(entities.getEntityByRid(7L)).thenReturn(player);
 +        when(player.user()).thenReturn(user);
-+        when(player.javaPosition()).thenReturn(new Position3f(-0.2F, 63F, 1.5F));
++        when(player.boundingBoxDimensions()).thenReturn(new Entity.BoundingBoxDimensions(Optional.of(0.6F), Optional.of(1.8F)));
++        when(player.javaPosition()).thenReturn(new Position3f(0.2F, 63F, 1.5F));
 +        when(chunks.getBlockState(new BlockPosition(-1, 63, 1))).thenReturn(42, 43);
 +        when(blocks.blockState(42)).thenReturn(BlockState.fromString("minecraft:sweet_berry_bush[growth=3]"));
 +        when(blocks.blockState(43)).thenReturn(BlockState.fromString("minecraft:air"));
@@ -1221,7 +1252,10 @@ index 0000000000000000000000000000000000000000..8e8f28f62650b8d21c50b3c0aca7d6bb
 +        assertTrue(actorEvent(user, 7, 81, 1).isCancelled());
 +        verify(player).playSound("block.sweet_berry_bush.hurt");
 +        assertTrue(actorEvent(user, 7, 81, 1).isCancelled());
-+        verify(player, times(2)).playSound("hurt");
++        when(chunks.getBlockState(new BlockPosition(-1, 63, 1))).thenReturn(42);
++        when(player.javaPosition()).thenReturn(new Position3f(0.2995F, 63F, 1.5F));
++        assertTrue(actorEvent(user, 7, 81, 1).isCancelled());
++        verify(player, times(3)).playSound("hurt");
 +    }
 +
 +    @Test
