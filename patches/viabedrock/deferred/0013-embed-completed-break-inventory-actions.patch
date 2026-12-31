@@ -45,6 +45,12 @@ a break at the flame instead emitted playerBreakBlock on the server
 in both survival and creative. Close the gesture on the next input
 without predicting damage to the support. Let the server report air.
 
+For a held Survival attack, Bedrock 1.26.70.3 sent one Continue
+when an intervening block entered the crosshair and one Continue
+when the original target returned. An air gap caused Abort and
+a fresh Start. Replace Java's adjacent Abort and Start only when
+the current input continues the matching active target.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerMiningInput.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerMiningInput.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..6a486225ad9f2669102d31c26d98bbae21664adf
@@ -215,7 +221,7 @@ index 0fea9f84eb550e59a27031ee50f1ee073eeed13d..c46f0f0f62decf1302eabe1571a10ece
                  && !this.user.get(InventoryRequestTracker.class).isPredictingClick()) {
              final PacketWrapper mobEquipment =
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc423772cd 100644
+index b7488449c68d87de611037ecf1dab395cebf36f8..d25316711d9b5bbf674cf2c3ae06dd2bca88d500 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -52,6 +52,7 @@ import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
@@ -250,13 +256,14 @@ index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc
      private Set<InputFlag> inputFlags = EnumSet.noneOf(InputFlag.class);
      private Set<InputFlag> prevInputFlags = EnumSet.noneOf(InputFlag.class);
      private boolean horizontalCollision;
-@@ -145,6 +152,16 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -145,6 +152,17 @@ public class ClientPlayerEntity extends PlayerEntity {
      private int swingTicks;
      private boolean flightLegacyFriction;
      private BlockBreakingInfo blockBreakingInfo;
 +    private BlockBreakingInfo blockBreakingAfterClose;
 +    private BlockBreakingInfo completedBlockBreaking;
 +    private boolean nativeMiningInput;
++    private BlockPosition continuingMiningTarget;
 +    private boolean nextInstantBreak;
 +    private boolean holdingFrame;
 +    private EntityTracker.ItemFrame attackedFrame;
@@ -267,7 +274,7 @@ index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc
      private long hoveredActorRuntimeId;
      private Position3f hoveredActorPosition;
      private Entity pendingHoverRefresh;
-@@ -525,6 +542,143 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -525,6 +543,161 @@ public class ClientPlayerEntity extends PlayerEntity {
          this.authInputBlockActions.add(blockAction);
      }
  
@@ -286,10 +293,23 @@ index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc
 +        this.completedBlockBreaking = completed;
 +    }
 +
-+    public boolean continueCompletedBlockBreaking(final BlockBreakingInfo next) {
-+        if (!this.hasNativeMiningInput() || this.completedBlockBreaking == null) {
++    public boolean continueBlockBreaking(final BlockBreakingInfo next) {
++        if (!this.hasNativeMiningInput()) {
 +            return false;
 +        }
++        if (this.completedBlockBreaking == null) {
++            // Java aborts the old block immediately before starting the new one on a held retarget.
++            if (this.continuingMiningTarget == null || this.continuingMiningTarget.equals(next.position())
++                    || this.authInputBlockActions.isEmpty()) {
++                return false;
++            }
++            final AuthInputBlockAction previous = this.authInputBlockActions.getLast();
++            if (previous.action() != PlayerActionType.AbortDestroyBlock || !this.continuingMiningTarget.equals(previous.position())) {
++                return false;
++            }
++            this.authInputBlockActions.removeLast();
++        }
++        this.continuingMiningTarget = null;
 +        this.completedBlockBreaking = null;
 +        this.setBlockBreakingInfo(next);
 +        this.addAuthInputBlockAction(new AuthInputBlockAction(PlayerActionType.ContinueDestroyBlock,
@@ -346,12 +366,16 @@ index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc
 +        this.holdingFrame |= input.holdingFrame();
 +        this.nextInstantBreak = input.instantBreak() && this.hasNativeMiningInput();
 +        if (!input.continuing() || !this.hasNativeMiningInput()) {
++            this.continuingMiningTarget = null;
 +            this.cancelCompletedBlockBreaking();
++        } else if (this.blockBreakingInfo != null) {
++            this.continuingMiningTarget = this.blockBreakingInfo.position();
 +        }
 +    }
 +
 +    public void disableNativeMiningInput() {
 +        this.nativeMiningInput = false;
++        this.continuingMiningTarget = null;
 +        this.holdingFrame = false;
 +        this.nextInstantBreak = false;
 +        this.cancelCompletedBlockBreaking();
@@ -390,6 +414,7 @@ index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc
 +    }
 +
 +    public void completeAuthInputFrame() {
++        this.continuingMiningTarget = null;
 +        this.authInputData.clear();
 +        this.authInputBlockActions.clear();
 +        this.setAuthInputItemInteraction(null);
@@ -411,7 +436,7 @@ index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc
      @Override
      public void setPosition(final Position3f position) {
          this.trackFall(null, true);
-@@ -1216,7 +1370,14 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -1216,7 +1389,14 @@ public class ClientPlayerEntity extends PlayerEntity {
          return this.blockBreakingInfo;
      }
  
@@ -426,7 +451,7 @@ index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc
          this.blockBreakingInfo = blockBreakingInfo;
      }
  
-@@ -1224,6 +1385,32 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -1224,6 +1404,32 @@ public class ClientPlayerEntity extends PlayerEntity {
          return this.foodUseFeed;
      }
  
@@ -459,7 +484,7 @@ index b7488449c68d87de611037ecf1dab395cebf36f8..8dabcbd230cfe97b2f8baa45e7032afc
      public void setRequestedDismount(final boolean requestedDismount) {
          this.requestedDismount = requestedDismount;
      }
-@@ -1333,7 +1520,12 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -1333,7 +1539,12 @@ public class ClientPlayerEntity extends PlayerEntity {
      public record DimensionChangeInfo(Long loadingScreenId) {
      }
  
@@ -502,7 +527,7 @@ index b06bf25ae4480af7682e87ee46df9aaa89055056..6c6c59c3150236d914ab5c8c2b3c9eef
              implements ItemStackRequestAction {
          @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index c657983b3f905539a75cd19ec75d86bd3a32c3ea..a91bafae032a1d3a7ba83b6e0873ec3cd5485eb1 100644
+index c657983b3f905539a75cd19ec75d86bd3a32c3ea..0e371bb11c70ed43c6541019b229619289074513 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -19,6 +19,9 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -582,7 +607,7 @@ index c657983b3f905539a75cd19ec75d86bd3a32c3ea..a91bafae032a1d3a7ba83b6e0873ec3c
 +    static void queueStartDestroyAction(final ClientPlayerEntity clientPlayer,
 +            final BlockPosition position, final Direction direction, final boolean creative) {
 +        final var target = new ClientPlayerEntity.BlockBreakingInfo(position, direction, clientPlayer.takeInstantBreak());
-+        if (!creative && clientPlayer.continueCompletedBlockBreaking(target)) {
++        if (!creative && clientPlayer.continueBlockBreaking(target)) {
 +            return;
 +        }
 +        if (!creative && clientPlayer.isClosingCompletedBlockBreak()) {
@@ -1254,10 +1279,10 @@ index 69d29c43767f0cfa5e079910c52dc05e0d50fb4e..691e550205fd516fee01149f11532ffe
          final ClientPlayerEntity player = player();
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MiningInputPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MiningInputPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..06707bec60ff4066e7408bf73f1e8be030e0379b
+index 0000000000000000000000000000000000000000..8382eb8eddeea7f846c4a73bae494c4e17d183fa
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MiningInputPacketTest.java
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,229 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1410,6 +1435,35 @@ index 0000000000000000000000000000000000000000..06707bec60ff4066e7408bf73f1e8be0
 +        } finally {
 +            tags.set(BedrockProtocol.MAPPINGS, previous);
 +        }
++    }
++
++    @Test
++    void heldMiningContinuesAcrossTargetsUntilRelease() throws Exception {
++        final var user = survivalConnection();
++        final var player = user.get(EntityTracker.class).getClientPlayer();
++        final BlockPosition first = new BlockPosition(0, 111, 3);
++        final BlockPosition nearer = new BlockPosition(0, 111, 2);
++        ClientPlayerPackets.queueStartDestroyAction(player, first, Direction.NORTH, false);
++        player.completeAuthInputFrame();
++
++        accept(user, new PlayerMiningInput(true));
++        player.setBlockBreakingInfo(null);
++        player.addAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(
++                PlayerActionType.AbortDestroyBlock, first, Direction.NORTH.ordinal()));
++        ClientPlayerPackets.queueStartDestroyAction(player, nearer, Direction.EAST, false);
++        assertEquals(List.of(new ClientPlayerEntity.AuthInputBlockAction(
++                PlayerActionType.ContinueDestroyBlock, nearer, Direction.EAST.ordinal())), player.authInputBlockActions());
++        assertEquals(nearer, player.blockBreakingInfo().position());
++        player.completeAuthInputFrame();
++
++        accept(user, new PlayerMiningInput(true));
++        accept(user, new PlayerMiningInput(false));
++        player.setBlockBreakingInfo(null);
++        player.addAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(
++                PlayerActionType.AbortDestroyBlock, nearer, Direction.DOWN.ordinal()));
++        ClientPlayerPackets.queueStartDestroyAction(player, first, Direction.NORTH, false);
++        assertEquals(List.of(PlayerActionType.AbortDestroyBlock, PlayerActionType.StartDestroyBlock),
++                player.authInputBlockActions().stream().map(ClientPlayerEntity.AuthInputBlockAction::action).toList());
 +    }
 +
 +    @Test
