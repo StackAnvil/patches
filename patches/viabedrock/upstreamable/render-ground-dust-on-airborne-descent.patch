@@ -13,51 +13,101 @@ Use the same supporting shape as actor footsteps. In Bedrock
 A centre-only sample misses edge landings and accepts shapes that
 stop below the contact plane. Exercise both cases at negative X.
 
+Bedrock 1.26.70.3 handles the local landing without waiting for
+event 38. UpdateFallDistance compares the accumulated descent
+against three at 0x141bc1ee5 and calls the client emitter with
+the new feet height at 0x141bc1f46. BDS 1.26.71.1 sent no local
+event on three twelve-block landings while the native camera
+showed terrain debris. Reuse the remote emitter at contact before
+clearing the distance. Ignore mounted and flying movement.
+
+A completed prediction frame can repeat the position just reported
+by Java movement. Do not treat that second observation as a new
+zero-height displacement and erase the accumulated descent.
+
+Exclude barrier and invisible bedrock as at 0x141bc1ec5 and
+0x141bc1ed2. Native 1.26.70.3 drops on yellow concrete showed
+dust on dry ground and none with one or three blocks of water.
+Check the fluid at the feet separately from the solid support.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 84c0e08feeb2ed4b8a21fc0d2f59b3537ec8ef7b..9a85990e164c3552b9b19cb1c55c69c448b7f366 100644
+index 84c0e08feeb2ed4b8a21fc0d2f59b3537ec8ef7b..ab170590323ad2181e773541eb73f565e5526d9d 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-@@ -284,6 +284,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -57,6 +57,7 @@ import net.raphimc.viabedrock.api.model.LastDeathLocation;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.packet.WorldEffectPackets;
+ import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
+ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+ import net.raphimc.viabedrock.protocol.storage.CommandsStorage;
+@@ -284,16 +285,37 @@ public class ClientPlayerEntity extends PlayerEntity {
          if (!this.preMove(newPosition, null, this.onGround, false)) {
              return false;
          }
-+        this.trackFall(newPosition, this.onGround);
-         this.position = newPosition;
+-        this.position = newPosition;
++        // The movement packet may already have applied this completed frame.
++        if (!newPosition.equals(this.position)) {
++            this.applyLocalMovement(newPosition, this.onGround);
++        }
          return true;
      }
-@@ -294,6 +295,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
++    private void applyLocalMovement(final Position3f next, final boolean grounded) {
++        final boolean falling = this.mountRuntimeId == -1 && !this.abilities.getBooleanValue(AbilitiesIndex.Flying);
++        if (!grounded || !falling) {
++            this.trackFall(next, !falling);
++        }
++        if (next != null) {
++            this.position = next;
++        }
++        if (grounded) {
++            // The local landing uses the accumulated airborne distance and the new contact position.
++            if (!this.onGround && this.fallDistance() > 3F) {
++                WorldEffectPackets.sendLandingDust(this);
++            }
++            this.trackFall(null, true);
++        }
++    }
++
+     public void updatePlayerPosition(final short flags) {
+         final boolean newOnGround = (flags & MovePlayerFlag.ON_GROUND.getBit()) != 0;
+ 
          if (!this.preMove(null, null, newOnGround)) {
              return;
          }
-+        this.trackFall(null, newOnGround);
++        this.applyLocalMovement(null, newOnGround);
  
          this.onGround = newOnGround;
          this.horizontalCollision = (flags & MovePlayerFlag.HORIZONTAL_COLLISION.getBit()) != 0;
-@@ -307,6 +309,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -307,7 +329,7 @@ public class ClientPlayerEntity extends PlayerEntity {
              return;
          }
  
-+        this.trackFall(newPosition, newOnGround);
-         this.position = newPosition;
+-        this.position = newPosition;
++        this.applyLocalMovement(newPosition, newOnGround);
          this.onGround = newOnGround;
          this.horizontalCollision = (flags & MovePlayerFlag.HORIZONTAL_COLLISION.getBit()) != 0;
-@@ -321,6 +324,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     }
+@@ -321,7 +343,7 @@ public class ClientPlayerEntity extends PlayerEntity {
              return;
          }
  
-+        this.trackFall(newPosition, newOnGround);
-         this.position = newPosition;
+-        this.position = newPosition;
++        this.applyLocalMovement(newPosition, newOnGround);
          this.rotation = newRotation;
          this.onGround = newOnGround;
-@@ -334,6 +338,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+         this.horizontalCollision = (flags & MovePlayerFlag.HORIZONTAL_COLLISION.getBit()) != 0;
+@@ -334,6 +356,7 @@ public class ClientPlayerEntity extends PlayerEntity {
          if (!this.preMove(null, newRotation, newOnGround)) {
              return;
          }
-+        this.trackFall(null, newOnGround);
++        this.applyLocalMovement(null, newOnGround);
  
          this.rotation = newRotation;
          this.onGround = newOnGround;
-@@ -407,6 +412,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -407,6 +430,7 @@ public class ClientPlayerEntity extends PlayerEntity {
  
      @Override
      public void setPosition(final Position3f position) {
@@ -140,13 +190,21 @@ index 841ac86951e76dff4710670ff47ec4855a3717f6..984a23ea47f4fa384703aac056f24871
              entity.setRotation(rotation);
              entity.setOnGround(onGround);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-index 9b86b362f0fe4109c4f706ef15daad9b16685fae..3dc60a45d9cef6a5cc6b755d1f5a02393a1f4e9d 100644
+index 9b86b362f0fe4109c4f706ef15daad9b16685fae..6ca194390e66d114d9e4647420d7114701cfd6b6 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-@@ -837,6 +837,38 @@ public final class WorldEffectPackets {
+@@ -837,6 +837,56 @@ public final class WorldEffectPackets {
          });
      }
  
++    public static void sendLandingDust(final ClientPlayerEntity player) {
++        final PacketWrapper dust = PacketWrapper.create(ClientboundPackets26_4.LEVEL_PARTICLES, player.user());
++        writeGroundDust(dust, player);
++        if (!dust.isCancelled()) {
++            dust.send(BedrockProtocol.class);
++        }
++    }
++
 +    static void writeGroundDust(final PacketWrapper wrapper, final Entity actor) {
 +        final float distance = actor.fallDistance();
 +        if (!(distance >= 3F)) {
@@ -155,7 +213,17 @@ index 9b86b362f0fe4109c4f706ef15daad9b16685fae..3dc60a45d9cef6a5cc6b755d1f5a0239
 +        }
 +        final Position3f feet = actor.javaPosition();
 +        final ChunkTracker chunks = wrapper.user().get(ChunkTracker.class);
-+        final int block = chunks.getBlockState(actor.standingBlock(feet, chunks, wrapper.user().get(BlockStateRewriter.class)));
++        final BlockStateRewriter blocks = wrapper.user().get(BlockStateRewriter.class);
++        final int block = chunks.getBlockState(actor.standingBlock(feet, chunks, blocks));
++        if (actor instanceof ClientPlayerEntity) {
++            final BlockState support = blocks.blockState(block);
++            if (chunks.hasWater(new BlockPosition(MathUtil.floor(feet.x()), MathUtil.floor(feet.y()), MathUtil.floor(feet.z())))
++                    || support != null && ("minecraft:barrier".equals(support.namespacedIdentifier())
++                    || "minecraft:invisible_bedrock".equals(support.namespacedIdentifier()))) {
++                wrapper.cancel();
++                return;
++            }
++        }
 +        final Particle particle = terrainParticle(wrapper.user(), block);
 +        if (particle == null) {
 +            wrapper.cancel();
@@ -182,7 +250,7 @@ index 9b86b362f0fe4109c4f706ef15daad9b16685fae..3dc60a45d9cef6a5cc6b755d1f5a0239
      static void writeCriticalHit(final PacketWrapper wrapper, final Entity actor, final boolean magic, final float data) {
          // Java interprets a zero particle count as one directed particle. Bedrock truncates before emission.
          final int count = (int) data;
-@@ -1059,18 +1091,26 @@ public final class WorldEffectPackets {
+@@ -1059,18 +1109,26 @@ public final class WorldEffectPackets {
       * block. Air spawns nothing, like the native helper.
       */
      private static void sendTerrainParticles(final UserConnection user, final int bedrockBlockState, final Position3f position, final int count) {
@@ -215,10 +283,10 @@ index 9b86b362f0fe4109c4f706ef15daad9b16685fae..3dc60a45d9cef6a5cc6b755d1f5a0239
      /** BDS can send the initial counts before START_GAME, while there is no player or Java world yet. */
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/GroundDustTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/GroundDustTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..79b6cb0985d56bf1f97fbd9b6aa6b9b110efb455
+index 0000000000000000000000000000000000000000..2e1a5663608b4c867f8caccd6a540f05bde70bc7
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/GroundDustTest.java
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,186 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -245,6 +313,7 @@ index 0000000000000000000000000000000000000000..79b6cb0985d56bf1f97fbd9b6aa6b9b1
 +import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
 +import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
 +import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
@@ -252,11 +321,14 @@ index 0000000000000000000000000000000000000000..79b6cb0985d56bf1f97fbd9b6aa6b9b1
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.MappingOverrides;
++import net.raphimc.viabedrock.api.model.BlockState;
 +import net.raphimc.viabedrock.api.model.NativeParticlePlaybackMessage;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.Dimension;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
 +import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
@@ -268,11 +340,72 @@ index 0000000000000000000000000000000000000000..79b6cb0985d56bf1f97fbd9b6aa6b9b1
 +
 +import java.util.List;
 +import java.util.Map;
++import java.util.UUID;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +import static org.mockito.Mockito.*;
 +
 +class GroundDustTest {
++
++    @Test
++    void localLandingEmitsOnceAtContactAfterMoreThanThreeAirborneBlocks() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class));
++        final var chunks = mock(ChunkTracker.class);
++        final var blocks = mock(BlockStateRewriter.class);
++        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++        when(user.get(BlockStateRewriter.class)).thenReturn(blocks);
++        when(user.get(ChannelStorage.class)).thenReturn(new ChannelStorage());
++        when(blocks.javaId(31)).thenReturn(10);
++        when(chunks.getBlockState(new BlockPosition(0, 59, 2))).thenReturn(31);
++        final var player = new ClientPlayerEntity(user, 7L, UUID.randomUUID(), new PlayerAbilities(1L, (byte) 0, (byte) 0));
++        player.setInitiallySpawned();
++        player.entityData().put(ActorDataIds.RESERVED_053, new EntityData(53, EntityDataTypesBedrock.FLOAT, 0.6F));
++        final var packet = spy(new PacketWrapperImpl(ClientboundPackets26_4.LEVEL_PARTICLES, null, user));
++        doNothing().when(packet).send(BedrockProtocol.class);
++        try (var mappings = new MappingOverrides();
++             var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.LEVEL_PARTICLES, user)).thenReturn(packet);
++            mappings.set("javaParticles", HashBiMap.create(Map.of("minecraft:block", 1)));
++            // The centre is over air, but the right edge of the cow still overlaps a solid block.
++            final var shapes = new Int2ObjectOpenHashMap<float[]>();
++            shapes.put(10, new float[]{0, 0, 0, 1, 1, 1});
++            mappings.set("javaCollisionBoxes", shapes);
++            player.setPosition(new Position3f(0.5F, 65F, 2.5F));
++            player.updatePlayerPosition(0.5, 62 - player.eyeOffset(), 2.5, (short) 0);
++            player.updatePlayerPosition(0.5, 60, 2.5, (short) 1);
++            player.setPosition(new Position3f(0.5F, 72F, 2.5F));
++            player.updatePlayerPosition(0.5, 64, 2.5, (short) 0);
++            player.setPosition(new Position3f(0.5F, 62F, 2.5F));
++            player.updatePlayerPosition(0.5, 60, 2.5, (short) 1);
++            verify(packet, never()).send(BedrockProtocol.class);
++
++            player.setPosition(new Position3f(0.5F, 72F, 2.5F));
++            player.updatePlayerPosition(0.5, 61, 2.5, (short) 0);
++            assertTrue(player.updatePredictionPosition(new Position3f(0.5F, 61F, 2.5F)));
++            player.updatePlayerPosition(0.5, 60, 2.5, (short) 1);
++            player.updatePlayerPosition((short) 1);
++            verify(packet).send(BedrockProtocol.class);
++            assertEquals(60D, packet.get(Types.DOUBLE, 1), 0.0001D);
++
++            player.setPosition(new Position3f(0.5F, 72F, 2.5F));
++            player.updatePlayerPosition(0.5, 60, 2.5, (short) 0);
++            final var feet = new BlockPosition(0, 60, 2);
++            when(chunks.hasWater(feet)).thenReturn(true);
++            final var submerged = new PacketWrapperImpl(ClientboundPackets26_4.LEVEL_PARTICLES, null, user);
++            WorldEffectPackets.writeGroundDust(submerged, player);
++            assertTrue(submerged.isCancelled());
++
++            when(chunks.hasWater(feet)).thenReturn(false);
++            for (final String name : List.of("minecraft:barrier", "minecraft:invisible_bedrock")) {
++                when(blocks.blockState(31)).thenReturn(BlockState.fromString(name));
++                final var invisible = new PacketWrapperImpl(ClientboundPackets26_4.LEVEL_PARTICLES, null, user);
++                WorldEffectPackets.writeGroundDust(invisible, player);
++                assertTrue(invisible.isCancelled());
++            }
++        }
++    }
 +
 +    @Test
 +    void airborneDescentSelectsTheSupportingBlockAndIgnoresTeleportsAndAir() throws Exception {
