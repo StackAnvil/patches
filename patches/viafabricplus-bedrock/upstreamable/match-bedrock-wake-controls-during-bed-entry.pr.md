@@ -7,3 +7,5 @@ Bedrock ignores early wake input while the player settles into bed. Use the loca
 - Ran matching night and morning cycles on a local NetherNet server with Bedrock 1.26.70.3 and Java 26.4.1.
 - Timed Escape from the bed click. Both clients ignored five presses through 1,600 ms and requested a wake at 1,650, 1,700 and 1,800 ms. Java Feel accepted all eight presses.
 - Clicked the button location at eight delays. Both clients ignored three clicks and accepted five, including a click during the fade. A forced morning wake still closed the screen after early input.
+- Checked eight bedside layouts with early and accepted Escape. Both clients reported the same three exit heights and settled at the same positions. With the first wake request withheld, a second click sent no duplicate request in eight trials.
+- The 1,650 ms boundary varied by a tick. One Java run stayed asleep at that delay. A repeat requested a wake on frame 33, one frame after the native reference.
