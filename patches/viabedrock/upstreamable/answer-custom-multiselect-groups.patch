@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 23:44:09 +0100
+Subject: [PATCH] feat(forms): answer custom multiselect groups
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Represent each group as a caption and independent toggles in the
+existing Java form hosts. Keep the mapping on the form itself so
+cancellation, replacement and settings previews cannot reuse another
+request’s option indices. Restore one response slot per original
+field and keep the original array when the selection is unchanged.
+
+Bedrock 1.26.70.3 registers multiselect at 0x1428cca97. The content
+builder at 0x1469884d0 reads singular default, marks options by
+index and stores an array in value, despite plural defaults in the
+schema. The shipped server_form.json uses independent checkboxes.
+The Java projection leaves them expanded. Edited indices use option
+order pending a live native comparison.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
+index d04f3de19b39131699ea896c959e404f1c867d6f..b0afe97b2ebab778c8241175a11414a096925295 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
+@@ -153,8 +153,8 @@ final class FormPackets {
+     private static Form readForm(final ResourcePackStorage packs, final String data) {
+         final Form form;
+         try {
+-            form = FormSerializer.deserialize(FormText.resolve(JsonParser.parseString(data).getAsJsonObject(),
+-                    packs.getTexts()::translate).toString());
++            form = MultiselectForm.parse(FormText.resolve(JsonParser.parseString(data).getAsJsonObject(),
++                    packs.getTexts()::translate));
+         } catch (final Exception invalid) {
+             // A parser exception can include private form text. Keep it out of the log and the dialog.
+             return null;
+@@ -765,7 +765,7 @@ final class FormPackets {
+                 }
+             }
+         }
+-        return response.toString();
++        return form instanceof MultiselectForm multi ? multi.combine(response).toString() : response.toString();
+     }
+ 
+     private record FormRequest(int id, String data) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiselectForm.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiselectForm.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1dfa43c0b5b60825ac9867c631cd0b398cc7e81
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiselectForm.java
+@@ -0,0 +1,119 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import java.util.ArrayList;
++import java.util.List;
++import net.lenni0451.mcstructs_bedrock.forms.Form;
++import net.lenni0451.mcstructs_bedrock.forms.serializer.FormSerializer;
++import net.lenni0451.mcstructs_bedrock.forms.types.CustomForm;
++
++/** Project each multiselect into a label and independent checkboxes for the forms library. */
++final class MultiselectForm extends CustomForm {
++
++    private final List<Group> groups;
++
++    private MultiselectForm(final CustomForm projected, final List<Group> groups) {
++        super(projected.getTitle(), projected.getElements());
++        this.groups = groups;
++    }
++
++    static Form parse(final JsonObject document) {
++        if (!"custom_form".equals(document.get("type").getAsString())) {
++            return FormSerializer.deserialize(document.toString());
++        }
++        final JsonArray content = new JsonArray();
++        final List<Group> groups = new ArrayList<>();
++        for (final JsonElement item : document.getAsJsonArray("content")) {
++            final JsonObject field = item.getAsJsonObject();
++            if (!"multiselect".equals(field.get("type").getAsString())) {
++                content.add(field);
++                continue;
++            }
++            final JsonArray options = field.getAsJsonArray("options");
++            final int labelIndex = content.size();
++            final JsonObject label = new JsonObject();
++            label.addProperty("type", "label");
++            label.add("text", field.get("text"));
++            content.add(label);
++
++            final boolean[] selected = new boolean[options.size()];
++            // The 1.26.70.3 content builder reads singular default, despite the schema spelling.
++            final JsonArray initial = field.has("default") ? field.getAsJsonArray("default") : new JsonArray();
++            for (final JsonElement entry : initial) {
++                if (!entry.isJsonPrimitive() || !entry.getAsJsonPrimitive().isNumber()) {
++                    throw new IllegalArgumentException("Invalid multiselect index");
++                }
++                final int index = entry.getAsBigDecimal().intValueExact();
++                if (index < 0 || index >= selected.length) {
++                    throw new IllegalArgumentException("Multiselect index outside options");
++                }
++                selected[index] = true;
++            }
++            groups.add(new Group(labelIndex, selected, initial.deepCopy()));
++            for (int i = 0; i < options.size(); i++) {
++                if (!options.get(i).isJsonPrimitive() || !options.get(i).getAsJsonPrimitive().isString()) {
++                    throw new IllegalArgumentException("Invalid multiselect option");
++                }
++                final JsonObject toggle = new JsonObject();
++                toggle.addProperty("type", "toggle");
++                toggle.add("text", options.get(i));
++                toggle.addProperty("default", selected[i]);
++                content.add(toggle);
++            }
++        }
++        if (groups.isEmpty()) {
++            return FormSerializer.deserialize(document.toString());
++        }
++        document.add("content", content);
++        return new MultiselectForm((CustomForm) FormSerializer.deserialize(document.toString()), groups);
++    }
++
++    JsonArray combine(final JsonArray values) {
++        final JsonArray response = new JsonArray();
++        int index = 0;
++        for (final Group group : this.groups) {
++            while (index < group.label()) {
++                response.add(values.get(index++));
++            }
++            index++;
++            final JsonArray selected = new JsonArray();
++            boolean changed = false;
++            for (int option = 0; option < group.checked().length; option++) {
++                final boolean checked = values.get(index++).getAsBoolean();
++                changed |= checked != group.checked()[option];
++                if (checked) {
++                    selected.add(option);
++                }
++            }
++            // The content builder retains the original ordering until the selection changes.
++            response.add(changed ? selected : group.initial());
++        }
++        while (index < values.size()) {
++            response.add(values.get(index++));
++        }
++        return response;
++    }
++
++    private record Group(int label, boolean[] checked, JsonArray initial) {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MultiselectFormTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MultiselectFormTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a18cb0dd6acb4f14dcdaf290ff26a9ebf1337a6
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MultiselectFormTest.java
+@@ -0,0 +1,62 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import java.util.List;
++import net.lenni0451.mcstructs_bedrock.forms.serializer.FormSerializer;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++final class MultiselectFormTest {
++
++    @Test
++    void mixedControlsKeepOneResponseSlotPerGroup() throws Exception {
++        final var form = MultiselectForm.parse(JsonParser.parseString("""
++                {"type":"custom_form","title":"Choices","content":[
++                  {"type":"toggle","text":"Enabled","default":true},
++                  {"type":"multiselect","text":"Colors","options":["Red","Blue","Gold"],"default":[2,0]},
++                  {"type":"multiselect","text":"Sizes","options":["Large"]},
++                  {"type":"input","text":"Name","placeholder":"","default":"Alex"}
++                ]}
++                """).getAsJsonObject());
++        final var inputs = JsonParser.parseString(FormSerializer.serialize(form)).getAsJsonObject().getAsJsonArray("content");
++        assertEquals("Blue", inputs.get(3).getAsJsonObject().get("text").getAsString());
++        assertEquals("[true,[2,0],[],\"Alex\"]", FormPackets.formResponse(form));
++        final var values = new CompoundTag();
++        values.putBoolean("2", false);
++        values.putBoolean("3", true);
++        values.putBoolean("6", true);
++        values.putString("7", "Sam");
++        assertEquals("[true,[1,2],[0],\"Sam\"]", FormPackets.modalResponse(form, values, List.of()));
++    }
++
++    @Test
++    void invalidSelectionDoesNotBecomeAnotherControl() {
++        final var form = JsonParser.parseString("""
++                {"type":"custom_form","title":"Choices","content":[
++                  {"type":"multiselect","text":"Colors","options":["Red"],"default":[1]}
++                ]}
++                """).getAsJsonObject();
++        assertThrows(IllegalArgumentException.class, () -> MultiselectForm.parse(form));
++    }
++
++}
