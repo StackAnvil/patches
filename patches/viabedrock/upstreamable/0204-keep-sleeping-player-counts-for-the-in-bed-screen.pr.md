@@ -15,3 +15,5 @@ Across 16 bed entries per client, all 1,008 native and 1,004 Java sleeping frame
 Across six native runs, all 81 wake actions refreshed the selected camera perspective once. Java sent 16 refreshes for 16 actions in each of two delayed wake runs. Both clients kept the selected third-person setting while asleep. The packet does not distinguish front and rear views.
 
 On four forced wake teleports, both clients released the held interaction within 1 ms of movement input. The 24 action payloads matched through four daytime refusals and three nighttime reentries. In eight other layouts, seven Java presses lasted until wake and one ended before bed entry.
+
+Clients with a localized disabled-sleep notice can replace the temporary action bar. The existing message remains available when the platform does not provide the notice or its labels are unavailable.
