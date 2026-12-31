@@ -91,10 +91,15 @@ new file mode 100644
     await commit("docs: update the upstream README");
     await run("sync");
     expect(await git(output, "show", "main:README.md")).toBe("# Read only\n\nupdated");
-    // A branch with a different tree merges published main as its second
-    // parent. The merge itself has no diff against its first parent.
+    // The mirror skips unrelated work, so its last source commit is behind
+    // the second parent. The merge has no diff against its first parent.
     const published = await git(source, "rev-parse", "HEAD");
     const previous = await git(output, "rev-parse", "main");
+    await writeFile(join(source, "notes.md"), "Unrelated work");
+    await git(source, "add", "notes.md");
+    const secondParent = await commit("docs: add unrelated notes");
+    await run("sync");
+    expect(await git(output, "rev-parse", "main")).toBe(previous);
     await patch("downstream", "merged");
     await git(source, "add", "patches");
     const tree = await git(source, "write-tree");
@@ -106,11 +111,11 @@ new file mode 100644
       "-p",
       side,
       "-p",
-      published,
+      secondParent,
       "-m",
       "merge",
     );
-    await git(source, "update-ref", "HEAD", merge, published);
+    await git(source, "update-ref", "HEAD", merge, secondParent);
     await run("backfill");
     expect(await git(output, "rev-parse", "main^")).toBe(previous);
     expect(await git(output, "show", "main:README.md")).toBe("# Read only\n\nmerged");

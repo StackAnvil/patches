@@ -144,16 +144,17 @@ export const replay = Effect.fn("replay")(function* (
       !(yield* read("merge-base", "--is-ancestor", sha, end).pipe(Effect.isSuccess))
     )
       return yield* Effect.fail(`Cannot resume from ${current}: unrelated source ${sha}`);
-    const merge = required(
-      (yield* read(
-        "rev-list",
-        "--first-parent",
-        "--ancestry-path",
-        "--reverse",
-        `${sha}..${end}`,
-      )).split("\n")[0],
-      "merge",
+    // Unrelated changes can put the second parent ahead of the published
+    // source. Walk all parents to reach it, then select the first merge on main.
+    const descendants = yield* read(
+      "rev-list",
+      "--ancestry-path",
+      "--topo-order",
+      "--reverse",
+      `${sha}..${end}`,
     );
+    const merge = descendants.split("\n").find(lineage.has.bind(lineage));
+    if (!merge) return yield* Effect.fail(`Cannot find the merge of ${sha} into ${end}`);
     suffix.unshift(merge, ...(yield* changes(`${merge}..${end}`)));
     end = sha;
     lineage = new Set((yield* read("rev-list", "--first-parent", end)).split("\n"));
