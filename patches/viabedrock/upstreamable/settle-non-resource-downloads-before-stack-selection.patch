@@ -26,8 +26,20 @@ without acknowledging the download. Keep strict length and archive
 checks. Detach the failed negotiation before completing its future
 so queued work cannot report another failure or finish the stack.
 
+QueueResourcePackChunk (1.26.70.3, 0x14314af70) drains consecutive
+indices. With index zero delayed, a short final chunk produces
+Rabbit only when the earlier data arrives. A duplicate of index
+one counts toward displayed bytes but prevents completion. The
+screen stayed cancellable for 66 seconds with no acknowledgment.
+
+Keep the synchronous decoder strict. Count wire progress separately
+and never publish a repeated or short transfer. A replacement starts
+a bounded request window from zero. The native client instead asked
+for indices 24 through 47 on a repeated 24-chunk description and
+received no data. Do not send indices outside the offered archive.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
-index db6fb80927678778389b59cd64910e2d0f3a3733..e314ac621255bc5ea3b993fa5568bd876abe580b 100644
+index db6fb80927678778389b59cd64910e2d0f3a3733..6a43fefcb5484b1fbd8f8b3bcb93a1cfd8b9c59b 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
 @@ -27,6 +27,7 @@ import com.viaversion.viaversion.protocols.v1_21_7to1_21_9.packet.ServerboundCon
@@ -58,7 +70,7 @@ index db6fb80927678778389b59cd64910e2d0f3a3733..e314ac621255bc5ea3b993fa5568bd87
 -                if (download.acceptDataChunk(chunk, data)) {
 +                final boolean complete;
 +                try {
-+                    complete = download.acceptDataChunk(chunk, data);
++                    complete = download.acceptNetworkChunk(chunk, data);
 +                } catch (final IndexOutOfBoundsException error) {
 +                    failDownload(wrapper.user(), loadStateTracker, error);
 +                    return;
@@ -116,6 +128,72 @@ index db6fb80927678778389b59cd64910e2d0f3a3733..e314ac621255bc5ea3b993fa5568bd87
          final Presentation presentation = ViaBedrock.getConfig().getPresentation();
          final Function<Supplier<ResourcePackStorage>, CompletableFuture<ResourcePackStorage>> preparation = ViaBedrock.getResourcePackServer() != null
                  ? ViaBedrock.getResourcePackServer()::prepareStorage : loadStateTracker::prepareStack;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
+index 937a37f1a2fa2220ffc2b8fc900fd559ceba38d3..171fc6ed5dd7f4cf96c14b1b116226061b0df690 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
+@@ -118,24 +118,57 @@ public class ResourcePackDownloadTracker implements StorableObject {
+ 
+         private ResourcePackDownloadTracker tracker;
+         private long receivedBytes;
++        private boolean repeatedChunk;
++        private int shortTail = -1;
+ 
+         public Download(final byte[] hash, final boolean premium, final PackType type, final long chunkSize, final boolean[] receivedChunks, final byte[] data) {
+             super(hash, premium, type, chunkSize, receivedChunks, data);
+         }
+ 
++        /** The wire queue counts retransmissions, but a repeated index prevents ordered completion. */
++        public boolean acceptNetworkChunk(final long chunk, final byte[] data) {
++            if (chunk < 0 || chunk >= this.receivedChunks().length) {
++                throw new IndexOutOfBoundsException("Invalid resource pack chunk index");
++            }
++            final int index = (int) chunk;
++            final boolean last = index == this.receivedChunks().length - 1;
++            if (this.repeatedChunk || this.receivedChunks()[index] || (last && this.shortTail >= 0)) {
++                this.repeatedChunk = true;
++                this.recordProgress(data.length, false);
++                return false;
++            }
++
++            // Bedrock drains consecutive ranges before reporting a truncated final chunk.
++            final long tailOffset = (this.receivedChunks().length - 1L) * this.chunkSize();
++            if (last && data.length < this.data().length - tailOffset) {
++                this.shortTail = data.length;
++                this.recordProgress(data.length, false);
++            } else if (this.acceptDataChunk(chunk, data)) {
++                return true;
++            }
++            if (this.shortTail >= 0 && this.receivedBytes - this.shortTail == tailOffset) {
++                throw new IndexOutOfBoundsException("Incomplete final resource pack chunk");
++            }
++            return false;
++        }
++
+         @Override
+         public boolean acceptDataChunk(final long chunk, final byte[] data) {
+             final boolean complete = super.acceptDataChunk(chunk, data);
++            this.recordProgress(data.length, complete);
++            return complete;
++        }
++
++        private void recordProgress(final int bytes, final boolean complete) {
++            this.receivedBytes += bytes;
+             if (this.tracker != null) {
+-                this.receivedBytes += data.length;
+                 final Progress previous = this.tracker.progress;
+                 this.tracker.progress = new Progress(previous.completed + (complete ? 1 : 0), previous.total,
+-                        previous.receivedBytes + data.length, previous.totalBytes);
++                        previous.receivedBytes + bytes, previous.totalBytes);
+             }
+-            return complete;
+         }
+ 
+-        /** Retained for integrations using synchronous decoding; packet handlers use acceptDataChunk. */
++        /** Retained for integrations using synchronous decoding. */
+         public ResourcePack processDataChunk(final long chunk, final byte[] data) {
+             return this.acceptDataChunk(chunk, data) ? this.verifyAndParse() : null;
+         }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
 index 20785bba77601ca2827819be1310cc534cc20e6f..8d7ea43d66e74d3426596f0f92cb5f7acd95a2d3 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
@@ -184,6 +262,47 @@ index 20785bba77601ca2827819be1310cc534cc20e6f..8d7ea43d66e74d3426596f0f92cb5f7a
      public void loadUnrequestedResourcePacks(final PackManifest.Id[] keys) {
          for (PackManifest.Id key : keys) {
              if (this.resourcePacks.containsKey(key)) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
+index 25df8e2f7e0a05005330230e21401e8fb1d9507e..bbd3a9aa21ae9ee7f35777d5edb796792fbb31a0 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
+@@ -197,6 +197,36 @@ class ResourcePackDownloadTrackerTest {
+         }
+     }
+ 
++    @Test
++    void repeatedChunkWaitsForReplacementWithoutPublishingAnArchive() {
++        final var tracker = new ResourcePackDownloadTracker(4);
++        final var download = tracker.add("pack", 4, 2, new byte[32], false, PackType.Resources);
++        assertFalse(download.acceptNetworkChunk(1, new byte[]{3, 4}));
++        assertFalse(download.acceptNetworkChunk(1, new byte[]{3, 4}));
++        assertFalse(download.acceptNetworkChunk(0, new byte[]{1, 2}));
++        assertFalse(download.isComplete());
++        assertEquals(new ResourcePackDownloadTracker.Progress(0, 1, 6, 4), tracker.progress());
++
++        final var replacement = tracker.add("pack", 4, 2, new byte[32], false, PackType.Resources);
++        assertEquals(new ResourcePackDownloadTracker.Progress(0, 1, 0, 4), tracker.progress());
++        assertEquals(0, replacement.nextChunkRequest());
++        assertEquals(1, replacement.nextChunkRequest());
++        assertEquals(-1, replacement.nextChunkRequest());
++        assertFalse(replacement.acceptNetworkChunk(0, new byte[]{1, 2}));
++        assertTrue(replacement.acceptNetworkChunk(1, new byte[]{3, 4}));
++        assertArrayEquals(new byte[]{1, 2, 3, 4}, replacement.data());
++    }
++
++    @Test
++    void shortFinalChunkFailsWhenEarlierRangesArrive() {
++        final var tracker = new ResourcePackDownloadTracker(4);
++        final var download = tracker.add("pack", 4, 2, new byte[32], false, PackType.Resources);
++        assertFalse(download.acceptNetworkChunk(1, new byte[]{3}));
++        assertEquals(new ResourcePackDownloadTracker.Progress(0, 1, 1, 4), tracker.progress());
++        assertThrows(IndexOutOfBoundsException.class, () -> download.acceptNetworkChunk(0, new byte[]{1, 2}));
++        assertFalse(download.isComplete());
++    }
++
+     @Test
+     void duplicateOutOfBoundsAndFailedCopiesDoNotAdvanceReceiptCount() {
+         final var download = new ResourcePackDownloadTracker().add("pack", 4, 2, new byte[32], false, PackType.Resources);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java
 index 5c8e30d1dfd682bb5ce274dc1dcd8f7d336cb6b4..86b53d40d9e14018fb34e9a403950b00bdf87b3a 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java

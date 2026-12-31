@@ -15,6 +15,11 @@ resource. Both entered gameplay when the server omitted the add-on.
 The native details panel reports InitialConnection-58. Java shows the
 same failure title and Rabbit help text on its disconnect screen.
 
-The same fixture shortened the last chunk by one byte. Both clients
-disconnected with Rabbit before acknowledging the archive. Java
-detected the short chunk before a delayed earlier chunk arrived.
+The fixture also delayed chunk zero and shortened the final chunk
+by one byte. Both clients received all 24 chunks, then showed the
+Rabbit error without acknowledging the archive.
+
+A repeated index during the delay left Bedrock waiting for the user
+to cancel. Sending the same description again made Bedrock request
+indices 24 through 47 for a 24-chunk archive. Java starts a fresh
+request window within the declared archive bounds.
