@@ -28,7 +28,7 @@ Placement has a separate strict delay: 300 ms before a line is established and 2
 Successful local use restarts it; failed repeats do not.
 The frame owner suppresses Java's parallel four-tick path.
 A first successful placement records the air deadline when blocks remain and the previous air deadline permits it.
-Core already sends that air phase, so the client does not send another transaction.
+On Bedrock 1.26.70.3 the placement itself consumes the click. The add-on asks core to omit the extra air transaction.
 Held placement success does not refresh the air deadline.
 Last-block placement and block activation do not create an air deadline.
 

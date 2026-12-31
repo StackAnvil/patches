@@ -19,7 +19,8 @@ Clients without the channels keep independent block uses.
 Ordinary item use has a separate optional consumption report, paired with its concluding Java sequence. Core consumes each report once and clears it on a skipped sequence or capability withdrawal. Sequence numbering may restart in a new level. The [air-use prediction owner](../deferred/0016-synchronize-glide-rockets-with-auth-input.pr.md) records native cooldown-refusal evidence, inventory behavior, and installed validation.
 
 Native Survival predicts one consumed block for successful local placement.
-The first placement sends a use-in-air phase with the remaining stack only when the client admits that phase.
+The current add-on requests only the placement transaction, matching Bedrock 1.26.70.3.
+Older clients can still request an air use with the remaining stack.
 A fresh block call can run before the strict 200 ms air deadline expires.
 Suppressing its air phase does not suppress placement, inventory prediction, or session start.
 The last block uses request ID zero and omits the empty use-in-air phase.
