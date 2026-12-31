@@ -8,8 +8,20 @@ On Bedrock 1.26.70.3 with immediate respawn, two Nether deaths sent a single Cli
 
 Wait one game tick for automatic requests. Cancel stale work on transfer or revival and check the connection and local player again at delivery. Preserve manual requests and credit completion. During a death transfer, acknowledge the respawn before returning ChangeDimensionAck as the native client does.
 
+Refresh the active camera after acknowledging a respawn. In three
+same-world deaths on Bedrock 1.26.70.3 with immediate respawn, each
+Respawn action was followed by one ClientCameraAimAssist request.
+After a death in the Nether, the request preceded ChangeDimensionAck
+and a second refresh accompanied completion of the return trip.
+Reuse the same camera check for waking, revival and terrain readiness.
+
+If Java reports loaded terrain while BDS is still looking for a
+respawn position, remember readiness until both actions have gone
+out. Otherwise a cached destination can refresh the camera before
+Respawn. Discard that signal when another destination replaces it.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index aac0c7ca5e5f8b245181fa9035d28e01e7b60fe8..886809bfa72c116f2df11a6d1ddefbacd3d3ede6 100644
+index aac0c7ca5e5f8b245181fa9035d28e01e7b60fe8..abd7b2387862fe913c2384478f2f401067fc98f5 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -74,6 +74,8 @@ import net.raphimc.viabedrock.protocol.storage.VehiclePredictionStorage;
@@ -21,16 +33,29 @@ index aac0c7ca5e5f8b245181fa9035d28e01e7b60fe8..886809bfa72c116f2df11a6d1ddefbac
  import java.util.concurrent.atomic.AtomicInteger;
  import java.util.logging.Level;
  
-@@ -91,6 +93,8 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -91,6 +93,9 @@ public class ClientPlayerEntity extends PlayerEntity {
      private DimensionChangeInfo dimensionChangeInfo;
      private boolean dimensionScreenStarted;
      private DimensionChangeInfo loadingDimension;
 +    private boolean respawnDimensionAck;
++    private boolean terrainReadyDuringRespawn;
 +    private ScheduledFuture<?> pendingRespawn;
      private volatile String currentStructureFeature = "";
      private Integer lastHurtByActorType;
      private boolean showingCredits;
-@@ -754,11 +758,62 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -334,10 +339,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     private void sendWakeAction() {
+         this.sendPlayerActionPacketToServer(PlayerActionType.StopSleeping);
+-        final CameraEffectsStorage camera = this.user().get(CameraEffectsStorage.class);
+-        if (camera != null) {
+-            camera.refreshAimAssist();
+-        }
++        this.refreshCameraAimAssist();
+     }
+ 
+     public void reportSleeping(final boolean sleeping) {
+@@ -754,11 +756,75 @@ public class ClientPlayerEntity extends PlayerEntity {
          this.currentStructureFeature = identifier;
      }
  
@@ -74,12 +99,24 @@ index aac0c7ca5e5f8b245181fa9035d28e01e7b60fe8..886809bfa72c116f2df11a6d1ddefbac
 +        }
 +    }
 +
++    private void refreshCameraAimAssist() {
++        final CameraEffectsStorage camera = this.user().get(CameraEffectsStorage.class);
++        if (camera != null) {
++            camera.refreshAimAssist();
++        }
++    }
++
 +    public void acknowledgeRespawn() {
 +        this.cancelPendingRespawn();
 +        this.sendPlayerActionPacketToServer(PlayerActionType.Respawn, -1);
++        this.refreshCameraAimAssist();
 +        if (this.respawnDimensionAck) {
 +            this.respawnDimensionAck = false;
 +            this.sendPlayerActionPacketToServer(PlayerActionType.ChangeDimensionAck);
++            if (this.terrainReadyDuringRespawn) {
++                this.terrainReadyDuringRespawn = false;
++                this.finishDimensionLoad();
++            }
 +        }
 +    }
 +
@@ -90,9 +127,31 @@ index aac0c7ca5e5f8b245181fa9035d28e01e7b60fe8..886809bfa72c116f2df11a6d1ddefbac
          }
 +        this.cancelPendingRespawn();
 +        this.respawnDimensionAck = false;
++        this.terrainReadyDuringRespawn = false;
          this.loadingDimension = new DimensionChangeInfo(loadingScreenId);
          this.setDimensionChangeInfo(this.loadingDimension);
      }
+@@ -790,14 +856,16 @@ public class ClientPlayerEntity extends PlayerEntity {
+         if (this.dimensionChangeInfo != null || this.loadingDimension == null) {
+             return;
+         }
++        // Java can report cached terrain before BDS supplies the respawn position.
++        if (this.respawnDimensionAck) {
++            this.terrainReadyDuringRespawn = true;
++            return;
++        }
+         this.startDimensionScreen();
+         this.dimensionScreenStarted = false;
+         final Long id = this.loadingDimension.loadingScreenId();
+         this.loadingDimension = null;
+-        final CameraEffectsStorage camera = this.user().get(CameraEffectsStorage.class);
+-        if (camera != null) {
+-            camera.refreshAimAssist();
+-        }
++        this.refreshCameraAimAssist();
+         if (id != null) {
+             PacketFactory.sendBedrockLoadingScreen(this.user, ServerboundLoadingScreenPacketType.EndLoadingScreen, id);
+         }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 index 2874e1cb31c0a7bfcb5ae0463efff0c7914532dc..9717a1e361915797f7db6a46ccec48d049f4053a 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
@@ -135,10 +194,10 @@ index 2874e1cb31c0a7bfcb5ae0463efff0c7914532dc..9717a1e361915797f7db6a46ccec48d0
                  case REQUEST_GAMERULE_VALUES -> {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ImmediateRespawnTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ImmediateRespawnTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f7617dea9bcb6d45b98e5614b3ed121a00756720
+index 0000000000000000000000000000000000000000..04ee6afecc4c1310b05de61900a23d53e9a1798d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ImmediateRespawnTest.java
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,103 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -167,6 +226,7 @@ index 0000000000000000000000000000000000000000..f7617dea9bcb6d45b98e5614b3ed121a
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerActionType;
 +import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.storage.CameraEffectsStorage;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
@@ -216,18 +276,28 @@ index 0000000000000000000000000000000000000000..f7617dea9bcb6d45b98e5614b3ed121a
 +
 +    @Test
 +    void deathInAnotherDimensionAcknowledgesTheRespawnBeforeTheTransfer() {
-+        final var player = spy(new ClientPlayerEntity(mock(UserConnection.class), 1, UUID.randomUUID(),
++        final UserConnection user = mock(UserConnection.class);
++        final CameraEffectsStorage camera = mock(CameraEffectsStorage.class);
++        when(user.get(CameraEffectsStorage.class)).thenReturn(camera);
++        final var player = spy(new ClientPlayerEntity(user, 1, UUID.randomUUID(),
 +                new PlayerAbilities(1, (byte) 0, (byte) 0)));
 +        doNothing().when(player).sendPlayerActionPacketToServer(any(), anyInt());
 +        player.setHealth(0);
 +        player.beginDimensionChange(null);
 +        player.acknowledgeDimensionChange();
 +        verify(player, never()).sendPlayerActionPacketToServer(any(), anyInt());
++        player.setDimensionChangeInfo(null);
++        player.finishDimensionLoad();
++        verifyNoInteractions(camera);
 +        player.setHealth(20);
 +        player.acknowledgeRespawn();
-+        final var order = inOrder(player);
++        final var order = inOrder(player, camera);
 +        order.verify(player).sendPlayerActionPacketToServer(PlayerActionType.Respawn, -1);
++        order.verify(camera).refreshAimAssist();
 +        order.verify(player).sendPlayerActionPacketToServer(PlayerActionType.ChangeDimensionAck, 0);
++        order.verify(camera).refreshAimAssist();
++        player.finishDimensionLoad();
++        verify(camera, times(2)).refreshAimAssist();
 +    }
 +
 +}
