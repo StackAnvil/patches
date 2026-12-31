@@ -12,4 +12,5 @@ A local NetherNet fixture supplied a synthetic archive in 24 chunks
 and labeled it Addon. Bedrock 1.26.70.3 and Java 26.4.1 acknowledged
 the download and disconnected when the server selected it as a
 resource. Both entered gameplay when the server omitted the add-on.
-The native error text remains unverified.
+The native details panel reports InitialConnection-58. Java shows the
+same failure title and Rabbit help text on its disconnect screen.
