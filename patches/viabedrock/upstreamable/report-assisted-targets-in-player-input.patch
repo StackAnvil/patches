@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:08:41 +0100
+Subject: [PATCH] feat(camera): report assisted targets in player input
+
+Allow the platform to provide a selected world point independently
+of its rendered frame. Calculate the interaction angles from the
+current player position, including when a target spans two ticks.
+Keep the rendered camera step when there is no target.
+
+Bedrock 1.26.70.3 on protocol 2259 aimed at a stone floor four
+blocks ahead with a pitch of 22.048075 degrees. Snapping this angle
+to the camera grid gives 22.044067 degrees. Distance mode selected
+the cell two blocks ahead at 39.00765 degrees. Both left the visible
+player pitch near eight degrees and clear restored camera rounding.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 0c3d8919ccf64010004f47f5c297878e722ba8cf..f2164a31979df1f385744644b350b172e69899b2 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -44,7 +44,6 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
+ import net.raphimc.viabedrock.api.util.BitSets;
+-import net.raphimc.viabedrock.api.util.CameraRotation;
+ import net.raphimc.viabedrock.api.util.MathUtil;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+@@ -1111,9 +1110,9 @@ public final class ClientPlayerPackets {
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, InputMode.Mouse.getValue()); // input mode
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, ClientPlayMode.Screen.getValue()); // play mode
+             wrapper.write(BedrockTypes.VAR_INT, NewInteractionModel.Touch.getValue()); // interaction mode
+-            final Position2f interactRotation = camera.renderedRotation(wrapper.user(), clientPlayer.rotation());
+-            wrapper.write(BedrockTypes.FLOAT_LE, CameraRotation.cameraStep(interactRotation.x())); // interact pitch
+-            wrapper.write(BedrockTypes.FLOAT_LE, CameraRotation.interactYaw(interactRotation.y())); // interact yaw
++            final Position2f interactRotation = camera.interactionRotation(wrapper.user(), clientPlayer.rotation(), clientPlayer.position());
++            wrapper.write(BedrockTypes.FLOAT_LE, interactRotation.x()); // interact pitch
++            wrapper.write(BedrockTypes.FLOAT_LE, interactRotation.y()); // interact yaw
+             if (predictionStorage.movementSyncDue(clientPlayer.age())) {
+                 final var sync = PacketWrapper.create(ServerboundBedrockPackets.MOVEMENT_PREDICTION_SYNC, wrapper.user());
+                 writeMovementSync(sync, clientPlayer, completedPrediction ? prediction.posture() : inputPosture);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java
+index 14c014161862deb5aaf727fa38d1b75e794a912c..dee52f6a1b433c21381546817564d89da2e48bac 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java
+@@ -19,6 +19,9 @@ package net.raphimc.viabedrock.protocol.provider;
+ 
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.platform.providers.Provider;
++import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
++import net.raphimc.viabedrock.api.model.CameraAimAssistFrame;
++import net.raphimc.viabedrock.api.util.CameraRotation;
+ import net.raphimc.viabedrock.protocol.model.Position2f;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ 
+@@ -44,4 +47,21 @@ public class CameraRotationProvider implements Provider {
+         return new Position2f(rotation.x(), rotation.y());
+     }
+ 
++    /** Return the selected world point, or null when the rendered camera controls interaction. */
++    public Position3f assistedTarget(final UserConnection user) {
++        return null;
++    }
++
++    /** Assisted angles come directly from the target vector, without the rendered camera step. */
++    public Position2f interactionRotation(final UserConnection user, final Position3f rotation, final Position3f origin) {
++        final Position3f target = this.assistedTarget(user);
++        if (target == null) {
++            final Position2f rendered = this.renderedRotation(user, rotation);
++            return new Position2f(CameraRotation.cameraStep(rendered.x()), CameraRotation.interactYaw(rendered.y()));
++        }
++        final var angles = CameraAimAssistFrame.interaction(new CameraAimAssistFrame.Angles(rotation.x(), rotation.y()),
++                new Vector(origin.x(), origin.y(), origin.z()), new Vector(target.x(), target.y(), target.z()));
++        return new Position2f(angles.pitch(), angles.yaw());
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProviderTest.java b/src/test/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProviderTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c92debe79189917e8eb5d7ab58c733d39ce05bb6
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProviderTest.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.provider;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.protocol.model.Position2f;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class CameraRotationProviderTest {
++
++    @Test
++    void selectedFloorPointUsesTheCurrentPlayerOriginAndClearRestoresRenderedPitch() {
++        class Camera extends CameraRotationProvider {
++            Position3f target;
++
++            @Override
++            public Position3f assistedTarget(final UserConnection user) {
++                return this.target;
++            }
++        }
++
++        final var camera = new Camera();
++        final var rotation = new Position3f(8, 0, 0);
++        final var eye = new Position3f(.5F, 111.62001F, .5F);
++        camera.target = new Position3f(.5F, 110, 4.5F);
++        assertEquals(22.048075F, camera.interactionRotation(null, rotation, eye).x(), .00001F);
++        final var nearer = new Position3f(.5F, 111.62001F, 2.5F);
++        assertEquals(39.00765F, camera.interactionRotation(null, rotation, nearer).x(), .00001F);
++        camera.target = null;
++        assertEquals(new Position2f(7.998047F, 0), camera.interactionRotation(null, rotation, nearer));
++    }
++
++}
