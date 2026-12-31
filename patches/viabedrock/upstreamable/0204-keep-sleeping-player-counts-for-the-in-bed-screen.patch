@@ -46,8 +46,20 @@ A wake animation can arrive before event 9801 and the metadata
 that clears the sleeping flag. Keep the new counts for the next
 entry without posting an in-bed label on the awake player's HUD.
 
+Use the standing offset for a wake teleport even if the bed metadata
+arrives later. Two 1.26.70.3 protocol 2259 comparisons showed WakeUp
+before MovePlayer and SetActorData. Bedrock stayed at eye Y 119.62.
+Java used the old anchor, rose to 120.8963 and needed a correction.
+
+Use the same offset for the player position packet and the prediction
+replay correction. A local test that fixed only the position packet
+still left the replay body above the ground.
+
+Convert the next Java movement sample with the same offset. Otherwise
+the first sample before the metadata update is low by the same amount.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..65bd76c100e47d71daeb80812dca04d031dbd1ca 100644
+index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..67b1350c8c2a4d59015a5b4479eb813550a4f470 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -56,6 +56,7 @@ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
@@ -67,10 +79,24 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..65bd76c100e47d71daeb80812dca04d0
      private boolean wasInsideUnloadedChunk;
      private int respawnTeleportId;
  
-@@ -224,6 +227,26 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -214,7 +217,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+         wrapper.write(Types.VAR_INT, this.pendingTeleportId); // teleport id
+         wrapper.write(Types.DOUBLE, relatives.contains(Relative.X) ? 0D : (double) position.x()); // x
+-        wrapper.write(Types.DOUBLE, relatives.contains(Relative.Y) ? 0D : (double) (position.y() - this.eyeOffset())); // y
++        wrapper.write(Types.DOUBLE, relatives.contains(Relative.Y) ? 0D : (double) (position.y() - this.movementEyeOffset())); // y
+         wrapper.write(Types.DOUBLE, relatives.contains(Relative.Z) ? 0D : (double) position.z()); // z
+         wrapper.write(Types.DOUBLE, (double) velocity.x()); // velocity x
+         wrapper.write(Types.DOUBLE, (double) velocity.y()); // velocity y
+@@ -224,6 +227,31 @@ public class ClientPlayerEntity extends PlayerEntity {
          wrapper.write(Types.INT, EnumUtil.getIntBitmaskFromEnumSet(relatives, Relative::ordinal)); // flags
      }
  
++    public float movementEyeOffset() {
++        // WakeUp can precede a teleport while the old bed position is still in metadata.
++        return this.reportedSleeping ? this.eyeOffset() : STANDING_EYE_OFFSET;
++    }
++
 +    public boolean reportedSleeping() {
 +        return this.reportedSleeping;
 +    }
@@ -94,6 +120,55 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..65bd76c100e47d71daeb80812dca04d0
      public void sendPlayerActionPacketToServer(final PlayerActionType action) {
          this.sendPlayerActionPacketToServer(action, 0);
      }
+@@ -248,7 +276,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     /** Apply a matching completed frame through the same admission gates as Java movement. */
+     public boolean updatePredictionPosition(final Position3f javaPosition) {
+-        final Position3f newPosition = javaPosition.add(0F, this.eyeOffset(), 0F);
++        final Position3f newPosition = javaPosition.add(0F, this.movementEyeOffset(), 0F);
+         if (!this.preMove(newPosition, null, this.onGround, false)) {
+             return false;
+         }
+@@ -268,7 +296,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     }
+ 
+     public void updatePlayerPosition(final double x, final double y, final double z, final short flags) {
+-        final Position3f newPosition = new Position3f((float) x, (float) y + this.eyeOffset(), (float) z);
++        final Position3f newPosition = new Position3f((float) x, (float) y + this.movementEyeOffset(), (float) z);
+         final boolean newOnGround = (flags & MovePlayerFlag.ON_GROUND.getBit()) != 0;
+ 
+         if (!this.preMove(newPosition, null, newOnGround)) {
+@@ -281,7 +309,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     }
+ 
+     public void updatePlayerPosition(final double x, final double y, final double z, final float yaw, final float pitch, final short flags) {
+-        final Position3f newPosition = new Position3f((float) x, (float) y + this.eyeOffset(), (float) z);
++        final Position3f newPosition = new Position3f((float) x, (float) y + this.movementEyeOffset(), (float) z);
+         final Position3f newRotation = new Position3f(pitch, yaw, yaw);
+         final boolean newOnGround = (flags & MovePlayerFlag.ON_GROUND.getBit()) != 0;
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
+index 04a0d42a9d615ba38767638b54cdbbe4cfc3e066..5fd6d7c71646d63238ede72292e70a6cdf95dd13 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
+@@ -47,6 +47,8 @@ import java.util.concurrent.atomic.AtomicInteger;
+ 
+ public class PlayerEntity extends LivingEntity {
+ 
++    protected static final float STANDING_EYE_OFFSET = 1.62001F;
++
+     protected PlayerAbilities abilities;
+ 
+     private final BedrockItem[] remoteHotbar = BedrockItem.emptyArray(9);
+@@ -130,7 +132,7 @@ public class PlayerEntity extends LivingEntity {
+     @Override
+     public float eyeOffset() {
+         // Sleeping corrections use the Bedrock anchor (29/32) above the Java bed surface (9/16).
+-        return this.sleepingPosition != null ? 0.34375F : 1.62001F;
++        return this.sleepingPosition != null ? 0.34375F : STANDING_EYE_OFFSET;
+     }
+ 
+     public PlayerAbilities abilities() {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index 03123a4df9286fe10739a50a3d554c5e9124a63f..09892da6a3ea57985ebbe91b03fa868c78d7f829 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
@@ -143,6 +218,19 @@ index 7b723adf7ed6224f5d6501962de63e4b4ae015cb..2eca8a3492961d118d2b1fdea94ddb41
                  case CriticalHit -> wrapper.write(Types.UNSIGNED_BYTE, (short) AnimateAction.CRITICAL_HIT.ordinal()); // action
                  case MagicCriticalHit -> wrapper.write(Types.UNSIGNED_BYTE, (short) AnimateAction.MAGIC_CRITICAL_HIT.ordinal()); // action
                  default -> throw new IllegalStateException("Unhandled AnimatePacket_Action: " + action);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+index 9f575874baa8093dae4aa2332c52d35fd988ad54..957ffa84cbf844c437b39bb60bd9ffef779ce741 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+@@ -228,7 +228,7 @@ public final class OtherPlayerPackets {
+                 final PacketWrapper state = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper.user());
+                 state.write(Types.STRING, PlayerCorrection.CHANNEL);
+                 state.write(PlayerCorrection.TYPE, PlayerCorrection.teleport(clientPlayer.javaId(), clientPlayer.javaUuid(),
+-                        clientPlayer.nativeActorSnapshot().lifetime(), wrapper.get(Types.VAR_INT, 0), timing, position, clientPlayer.eyeOffset(),
++                        clientPlayer.nativeActorSnapshot().lifetime(), wrapper.get(Types.VAR_INT, 0), timing, position, clientPlayer.movementEyeOffset(),
+                         onGround));
+                 state.send(BedrockProtocol.class);
+                 predictions.discardPending();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 index 4cdc3ac4914f8542e9719ea8c5dbb540823231c1..325df9198747b2775fab8632ba1419ba988c4fd6 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
@@ -236,6 +324,61 @@ index 4cdc3ac4914f8542e9719ea8c5dbb540823231c1..325df9198747b2775fab8632ba1419ba
      record PointCloudParticle(Position3f position, Position3f direction) {
      }
  
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java
+index f38fad1a005dbd3a7e4143c0ce24020a8a49a31f..7ab2c0e2776da8a4e215d5ed2d0cd31a0a4201c3 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java
+@@ -21,11 +21,15 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
+ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+ import net.raphimc.viabedrock.MappingOverrides;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
+ import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
+ import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.BeforeAll;
+@@ -39,6 +43,7 @@ import java.util.Map;
+ import java.util.UUID;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
+ 
+ class PlayerCrawlingPoseTest {
+ 
+@@ -126,6 +131,26 @@ class PlayerCrawlingPoseTest {
+         }
+     }
+ 
++    @Test
++    void wakeTeleportUsesStandingHeightBeforeSleepMetadataClears() {
++        final UserConnection user = mock(UserConnection.class);
++        final var player = spy(new ClientPlayerEntity(user, 1, new UUID(0, 1), new PlayerAbilities(1, (byte) 0, (byte) 0)));
++        doNothing().when(player).sendPlayerActionPacketToServer(any());
++        player.entityData().put(ActorDataIds.RESERVED_092, flags(ActorDataIds.RESERVED_092, ActorFlags.SLEEPING));
++        update(player, new EntityData(ActorDataIds.BED_POSITION.getValue(), EntityDataTypesBedrock.BLOCK_POSITION, new BlockPosition(0, 118, 3)));
++        player.reportSleeping(true);
++        player.setPosition(new Position3f(0.5F, 118.90625F, 3.5F));
++        final var asleep = new PacketWrapperImpl(null, null, user);
++        player.writePlayerPositionPacketToClient(asleep, Relative.NONE, false);
++        assertEquals(118.5625D, asleep.get(Types.DOUBLE, 1));
++
++        player.reportSleeping(false);
++        player.setPosition(new Position3f(0.5F, 119.62F, 0.5F));
++        final var awake = new PacketWrapperImpl(null, null, user);
++        player.writePlayerPositionPacketToClient(awake, Relative.NONE, false);
++        assertEquals(118D, awake.get(Types.DOUBLE, 1), 0.0001D);
++    }
++
+     @Test
+     void localSleepUsesTheBedHeadAndClearsItWhenOnlyTheFlagChanges() {
+         final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SleepingPlayersTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SleepingPlayersTextTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c57f9eeeb0eb17115ba13994a58f3759c1c542e7
