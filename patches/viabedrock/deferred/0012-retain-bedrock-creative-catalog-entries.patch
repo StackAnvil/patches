@@ -76,6 +76,13 @@ extraction into inventory slot 11 and hotbar slot 0 used the same
 sections. BDS 1.26.71.1 echoed those sections in its replies. Keep
 the dynamic bundle identity and automatic combined transfers intact.
 
+On Bedrock 1.26.70.3 with BDS 1.26.71.1, a fresh survival
+inventory sent layout 2 for filter edits and every category, then
+layout 1 for compact mode. The inactive workbench layout stayed
+zero throughout. Resolve an unset local layout on the first edit
+without treating the edit as server-supplied preferences. Preserve
+explicitly received automatic layouts and the other screen's state.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBundleAction.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBundleAction.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..e29461d16fc1c25a4382ff6e18d975b0b4135696
@@ -5108,6 +5115,27 @@ index 82cedc2603f8c1058a2ecbeaf7ab23988db58e35..440652b20ef48db788b8b6cf92e28ed3
 +    }
 +
  }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryOptionsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryOptionsStorage.java
+index 845147aa0971c6815078ce2d85e6530a6fe02f65..31474a62e9ec470c234ee3a34e645db1dcd98f8a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryOptionsStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryOptionsStorage.java
+@@ -77,6 +77,16 @@ public final class InventoryOptionsStorage implements StorableObject {
+         return changed;
+     }
+ 
++    /** A local tab or filter edit reports the visible layout, unless the server supplied an automatic layout. */
++    public InventoryOptions changeNativeInventoryBook(final InventoryOptions requested, final boolean crafting, final int visibleLayout) {
++        final int layout = crafting ? requested.craftingLayout() : requested.inventoryLayout();
++        final int selected = !this.receivedInventoryOptions && layout == InventoryLayout.None.getValue() ? visibleLayout : layout;
++        this.inventoryOptions = new InventoryOptions(requested.leftTab(), requested.rightTab(), requested.filtering(),
++                crafting ? this.inventoryOptions.inventoryLayout() : selected, crafting ? selected : this.inventoryOptions.craftingLayout());
++        this.projectInventory(crafting);
++        return this.inventoryOptions;
++    }
++
+     public InventoryOptions changeJavaInventoryBook(final boolean crafting, final boolean open, final boolean filtering) {
+         final int requestedLayout = (open ? InventoryLayout.Default : InventoryLayout.InventoryOnly).getValue();
+         final var previous = this.inventoryOptions;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 index 6f0dceb77f6b3922f3e83cbec6b570858d562e70..0f379470a8e56945cb6311ab10bc0a2f29f77b04 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
@@ -5331,10 +5359,10 @@ index 205d9e5135f528d8a83dbacf175af0d007a7e552..fabcebd1439b2850baf1a65f1de911e9
          this.cursorItems = null;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4eeebd3d10cb4e4e79e6daca9e8acda66c67af47
+index 0000000000000000000000000000000000000000..34b9985c9231dc85aadb2cf6dc5a318208481e6d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java
-@@ -0,0 +1,906 @@
+@@ -0,0 +1,907 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -5800,9 +5828,10 @@ index 0000000000000000000000000000000000000000..4eeebd3d10cb4e4e79e6daca9e8acda6
 +        }
 +        if (action.kind() == NativePlayerInventoryAction.Kind.PREFERENCES) {
 +            final var options = this.user().get(InventoryOptionsStorage.class);
-+            options.applyInventory(action.options(), this.context.workbench());
++            final InventoryOptions updated = options.changeNativeInventoryBook(action.options(), this.context.workbench(),
++                    message.state().effectiveLayout());
 +            final var packet = PacketWrapper.create(ServerboundBedrockPackets.SET_PLAYER_INVENTORY_OPTIONS, this.user());
-+            packet.write(BedrockTypes.INVENTORY_OPTIONS, action.options());
++            packet.write(BedrockTypes.INVENTORY_OPTIONS, updated);
 +            packet.sendToServer(BedrockProtocol.class);
 +            options.sendJavaSettings(this.user());
 +            this.presentationDirty = true;
@@ -8316,6 +8345,30 @@ index 0000000000000000000000000000000000000000..40cd443929a94a31fa030dc5ed9dfc09
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryOptionsPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryOptionsPacketTest.java
+index 7201f22cb303e3571b91675b393852a6f56f21ee..e62c913743611ddca4ffd7e75ddb50651fda57e5 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryOptionsPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryOptionsPacketTest.java
+@@ -189,6 +189,19 @@ class InventoryOptionsPacketTest {
+         assertTrue(compared > 0);
+     }
+ 
++    @Test
++    void nativeTabChangesReportEachFreshLayoutAndPreserveServerDefaults() {
++        final var preferences = new InventoryOptionsStorage();
++        final var filtered = new InventoryOptions(5, 2, true, 0, 0);
++        assertEquals(new InventoryOptions(5, 2, true, 2, 0), preferences.changeNativeInventoryBook(filtered, false, 2));
++        final var compact = new InventoryOptions(1, 2, false, 1, 0);
++        assertEquals(compact, preferences.changeNativeInventoryBook(compact, false, 2));
++        assertEquals(new InventoryOptions(1, 2, false, 1, 2), preferences.changeNativeInventoryBook(compact, true, 2));
++
++        preferences.applyInventory(new InventoryOptions(5, 2, false, 0, 0), false);
++        assertEquals(filtered, preferences.changeNativeInventoryBook(filtered, false, 2));
++    }
++
+     @Test
+     void filterEditsPreserveNativeInitialTabsAutomaticLayoutsAndUnknownSavedValues() {
+         final var preferences = new InventoryOptionsStorage();
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
 index 97766bcc020e9a94d7627467293aaa0aec6faf6a..c3150245200c88205e1117497f05cfca9006b6b9 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
