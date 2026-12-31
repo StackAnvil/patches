@@ -239,7 +239,9 @@ public class DataDrivenScreen {
             if (component == null) {
                 return;
             }
-            final JsonObject attribs = node.has("attribs") && node.get("attribs").isJsonObject()
+            // The 1.26.70 script_ui mc_custom_form uses dotted component names with inline attributes.
+            final boolean inline = component.startsWith("minecraft:form.") || component.equals("minecraft:primitive_checkbox");
+            final JsonObject attribs = inline ? node : node.has("attribs") && node.get("attribs").isJsonObject()
                     ? node.getAsJsonObject("attribs") : new JsonObject();
             final JsonArray children = node.has("children") && node.get("children").isJsonArray()
                     ? node.getAsJsonArray("children") : new JsonArray();
@@ -261,7 +263,7 @@ public class DataDrivenScreen {
                         this.children(children, context, depth);
                     }
                 }
-                case "Form.Text", "minecraft:form_text" -> {
+                case "Form.Text", "minecraft:form_text", "minecraft:form.text" -> {
                     final String value = this.string(attribs, "text", context);
                     final boolean header = "header".equals(this.value(attribs, "type", context));
                     if (header && this.title.isEmpty() && this.root.isEmpty() && this.elements == this.root) {
@@ -270,16 +272,16 @@ public class DataDrivenScreen {
                         this.add(new Text(value, header, this.raw(attribs, "styleId", context)));
                     }
                 }
-                case "Form.CloseButton", "minecraft:form_close_button" -> this.close = this.binding(attribs, "onClick", context);
-                case "Form.Panel", "minecraft:form_panel" -> {
+                case "Form.CloseButton", "minecraft:form_close_button", "minecraft:form.close_button" -> this.close = this.binding(attribs, "onClick", context);
+                case "Form.Panel", "minecraft:form_panel", "minecraft:form.panel" -> {
                     if (this.colorMode.isEmpty()) {
-                        this.colorMode = this.raw(attribs, "colorMode", context);
+                        this.colorMode = this.raw(attribs, inline ? "style_id" : "colorMode", context);
                     }
                     this.children(children, context, depth);
                 }
                 case "Form.ScrollView", "minecraft:form_scroll_view" -> this.add(new Scroll(this.nested(children, context, depth)));
                 case "Form.HorizontalStack", "minecraft:form_horizontal_stack" -> this.add(new Row(this.nested(children, context, depth)));
-                case "Form.Spacing", "minecraft:form_spacing", "Panel.Spacing" -> this.add(new Spacing());
+                case "Form.Spacing", "minecraft:form_spacing", "minecraft:form.spacing", "Panel.Spacing" -> this.add(new Spacing());
                 case "Form.Divider", "minecraft:form_divider" -> this.add(new Divider());
                 case "Form.Button", "minecraft:form_button" -> {
                     final Reference action = this.reference(attribs, "onClick", context);
@@ -292,6 +294,8 @@ public class DataDrivenScreen {
                 case "Form.Image", "minecraft:form_image" -> this.add(new Image(this.raw(attribs, "src", context), this.raw(attribs, "pack", context),
                         number(this.value(attribs, "width", context), 0), this.string(attribs, "tooltip", context),
                         this.binding(attribs, "onClick", context), truth(this.value(attribs, "clickable", context))));
+                case "minecraft:primitive_checkbox" -> this.add(new Toggle("", "", null,
+                        truth(this.value(attribs, "checked", context)), truth(this.value(attribs, "disabled", context))));
                 case "Form.Switch", "minecraft:form_switch" -> this.add(new Toggle(this.string(attribs, "title", context),
                         this.string(attribs, "description", context), this.binding(attribs, "onChange", context),
                         truth(this.value(attribs, "value", context)), truth(this.value(attribs, "disabled", context))));
@@ -320,7 +324,7 @@ public class DataDrivenScreen {
                             this.binding(attribs, "onChange", context), number(this.value(attribs, "value", context), 0),
                             List.copyOf(options), truth(this.value(attribs, "disabled", context))));
                 }
-                case "Form.TextField", "minecraft:form_textfield" -> this.add(new TextField(this.string(attribs, "label", context),
+                case "Form.TextField", "minecraft:form_textfield", "minecraft:form.textfield" -> this.add(new TextField(this.string(attribs, "label", context),
                         this.string(attribs, "description", context), this.binding(attribs, "onChange", context),
                         this.string(attribs, "value", context), truth(this.value(attribs, "disabled", context))));
                 default -> {

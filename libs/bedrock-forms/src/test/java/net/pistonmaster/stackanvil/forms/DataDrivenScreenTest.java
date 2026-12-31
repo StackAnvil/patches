@@ -69,6 +69,31 @@ final class DataDrivenScreenTest {
                 assertInstanceOf(DataDrivenScreen.Button.class, controls.get(3)).action());
     }
 
+    @Test
+    void readsInlinePanelControlsWithoutInventingServerBindings() {
+        var screens = new DataDrivenScreen(List.of(pack("""
+                [{"component":"minecraft:form.panel","style_id":"modalForm","children":[
+                  {"component":"minecraft:form.text","text":"Options"},
+                  {"component":"minecraft:form.spacing"},
+                  {"component":"minecraft:form.close_button"},
+                  {"component":"minecraft:primitive_checkbox","checked":true},
+                  {"component":"minecraft:primitive_checkbox","checked":false},
+                  {"component":"minecraft:form.textfield","label":"Note","value":"Draft"}
+                ]}]
+                """)));
+
+        var form = screens.resolve("menu", null, new FormDataStore()::get, text -> text);
+        assertEquals("modalForm", form.colorMode());
+        assertNull(form.close());
+        assertEquals(List.of(
+                new DataDrivenScreen.Text("Options", false, ""),
+                new DataDrivenScreen.Spacing(),
+                new DataDrivenScreen.Toggle("", "", null, true, false),
+                new DataDrivenScreen.Toggle("", "", null, false, false),
+                new DataDrivenScreen.TextField("Note", "", null, "Draft", false)
+        ), form.controls());
+    }
+
     private static Map<String, byte[]> pack(String layout) {
         String json = """
                 {"minecraft:ui-root":{"description":{"identifier":"menu"},"layout":%s}}
