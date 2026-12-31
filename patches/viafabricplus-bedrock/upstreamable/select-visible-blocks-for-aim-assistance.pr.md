@@ -18,8 +18,11 @@ water surface and sent a use in air.
 
 With custom camera presets, excluding the stone tag blocked both stone
 and andesite. Excluding the stone identifier alone allowed andesite.
-Iron stayed selectable. Both clients agreed after each switch, but
-Java briefly dropped an allowed target during some transitions.
+Iron stayed selectable through three preset changes. Both clients
+kept the same target for the first 53 inputs after each change.
+A separate preset gave the stone tag zero priority and stone itself
+priority 60. Both clients selected stone and ignored andesite.
+The first input after a target disappears can still differ.
 
 Custom tags, actor families, multipart actors, flowing and
 waterlogged blocks, debug cycling and control scheme differences still

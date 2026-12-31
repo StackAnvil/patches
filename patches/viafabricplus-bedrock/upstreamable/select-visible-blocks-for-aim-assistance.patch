@@ -43,6 +43,12 @@ on each default permutation returned by BlockTypes.getAll() on BDS
 1.26.71.1 (protocol 2259). It covers matching vanilla identifiers.
 Custom blocks and permutation-specific overrides need separate data.
 
+On Bedrock 1.26.70.3, switching between presets that both permit
+the same floor kept the assisted point through the first inputs.
+Recheck the selected surface under the next policy before retaining
+it while both halves of the new scan finish. Drop excluded, missing,
+changed and liquid surfaces and invalidate actor hits immediately.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockActorAim.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockActorAim.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..483cda6bdd3c47f0b0a1fcdf7fc4dadab0ec9f33
@@ -221,10 +227,10 @@ index 0000000000000000000000000000000000000000..10841c9ef0ec4ccf610982d935b25138
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelection.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelection.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3f60c3bb381e0b965ac73515c6c8ce6e6b60ddae
+index 0000000000000000000000000000000000000000..e5d91f901a58bbb5c393b6762dfbf763ae5b6a2e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelection.java
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,276 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -292,7 +298,15 @@ index 0000000000000000000000000000000000000000..3f60c3bb381e0b965ac73515c6c8ce6e
 +    private Completed completed;
 +    private volatile Target target;
 +
-+    record Target(UserConnection user, Position3f point, BedrockActorAim.Actor actor, BlockHitResult block, boolean liquid) { }
++    record Target(UserConnection user, Position3f point, BedrockActorAim.Actor actor, BlockHitResult block, CameraAimAssistBlocks.Hit surface) {
++        boolean remainsSelectable(final CameraAimAssistBlocks.World world) {
++            if (this.surface == null || this.surface.liquid()) return false;
++            final var cell = this.surface.cell();
++            final Block current = world.base(cell.x(), cell.y(), cell.z());
++            return current != null && !current.liquid() && !current.excluded()
++                    && current.priority() == this.surface.priority() && current.bounds().equals(this.surface.bounds());
++        }
++    }
 +
 +    HitResult pick(final LocalPlayer player, final HitResult original) {
 +        final Target selected = this.target;
@@ -321,7 +335,7 @@ index 0000000000000000000000000000000000000000..3f60c3bb381e0b965ac73515c6c8ce6e
 +        final var end = hit.getLocation().relative(hit.getDirection(), -.001);
 +        final var visible = this.world.level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
 +        // The rendered fluid surface is lower than the face selected by Bedrock.
-+        if (selected.liquid && visible.getType() == HitResult.Type.MISS
++        if (selected.surface.liquid() && visible.getType() == HitResult.Type.MISS
 +                && this.world.level.getFluidState(hit.getBlockPos()).isSource()) return hit;
 +        return visible.getType() == HitResult.Type.BLOCK && visible.getBlockPos().equals(hit.getBlockPos()) ? hit : original;
 +    }
@@ -338,10 +352,21 @@ index 0000000000000000000000000000000000000000..3f60c3bb381e0b965ac73515c6c8ce6e
 +        }
 +        final Settings next = state.view().active();
 +        if (Objects.equals(this.settings, next)) return;
-+        if (this.settings == null || next == null || next.debug() || !this.settings.preset().equals(next.preset())
++        if (this.settings == null || next == null || next.debug()
 +                || this.settings.angleX() != next.angleX() || this.settings.angleY() != next.angleY()
 +                || this.settings.distance() != next.distance()) {
 +            this.clear();
++            return;
++        }
++        if (!this.settings.preset().equals(next.preset())) {
++            // Keep a valid block while the new preset scans both halves of the frustum.
++            final var policy = this.policies.select(next.preset(), state.heldItem().category());
++            this.world = new World(this.world.level, policy);
++            if (this.target != null && !this.target.remainsSelectable(this.world)) this.target = null;
++            this.settings = next;
++            this.completed = null;
++            this.blocks.reset();
++            this.tick = 0;
 +            return;
 +        }
 +        // A mode change only reorders hits. The next frustum may still be missing its lower half.
@@ -400,7 +425,7 @@ index 0000000000000000000000000000000000000000..3f60c3bb381e0b965ac73515c6c8ce6e
 +            final var actor = CameraAimAssistTargeting.select(frustum.origin(), frustum.direction(), mode, actors);
 +            if (actor != null && (block == null || actor.score() < block.score())) {
 +                final var pos = actor.position();
-+                return new Target(user, new Position3f(pos.x(), pos.y(), pos.z()), actor.identity(), null, false);
++                return new Target(user, new Position3f(pos.x(), pos.y(), pos.z()), actor.identity(), null, null);
 +            }
 +            if (block == null) return null;
 +            final Vector point = block.position();
@@ -408,7 +433,7 @@ index 0000000000000000000000000000000000000000..3f60c3bb381e0b965ac73515c6c8ce6e
 +            final var face = block.identity().points().stream().filter(p -> p.position().equals(point)).findFirst().orElseThrow().face();
 +            final var hit = new BlockHitResult(new Vec3(point.x(), point.y(), point.z()), Direction.values()[face],
 +                    new BlockPos(cell.x(), cell.y(), cell.z()), false);
-+            return new Target(user, new Position3f(point.x(), point.y(), point.z()), null, hit, block.identity().hit().liquid());
++            return new Target(user, new Position3f(point.x(), point.y(), point.z()), null, hit, block.identity().hit());
 +        }
 +    }
 +
@@ -2519,10 +2544,10 @@ index 0000000000000000000000000000000000000000..12534a159d496714656c3dbdf5566d05
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelectionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelectionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..72599ec3fa53fec52673e6c1401c6ded7f095d5f
+index 0000000000000000000000000000000000000000..816abb73e4b63b6fed04ac98e91156d130fcdc47
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelectionTest.java
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,153 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2581,10 +2606,15 @@ index 0000000000000000000000000000000000000000..72599ec3fa53fec52673e6c1401c6ded
 +        assertNull(aim.capture(1, frustum, false, floor));
 +        final var angle = new BedrockAimSelection.Completed(null, frustum, aim.capture(2, frustum, false, floor), List.of());
 +        assertEquals(new Vec3(.5, 110, 4.5), angle.select(false).block().getLocation());
++        assertTrue(angle.select(false).remainsSelectable(floor));
 +        aim.capture(3, frustum, false, floor);
 +        final var distance = new BedrockAimSelection.Completed(null, frustum, aim.capture(4, frustum, false, floor), List.of());
 +        assertEquals(new Vec3(.5, 110, 2.5), distance.select(true).block().getLocation());
++        floor.excluded = true;
++        assertFalse(distance.select(true).remainsSelectable(floor));
++        floor.excluded = false;
 +        floor.removed = true;
++        assertFalse(distance.select(true).remainsSelectable(floor));
 +        aim.capture(5, frustum, false, floor);
 +        assertNull(new BedrockAimSelection.Completed(null, frustum, aim.capture(6, frustum, false, floor), List.of()).select(true));
 +    }
@@ -2657,11 +2687,12 @@ index 0000000000000000000000000000000000000000..72599ec3fa53fec52673e6c1401c6ded
 +
 +    private static final class Floor implements CameraAimAssistBlocks.World {
 +        boolean removed;
++        boolean excluded;
 +
 +        @Override
 +        public Block base(final int x, final int y, final int z) {
 +            if (this.removed || y != 109) return null;
-+            return new Block(new Box(x, y, z, x + 1, y + 1, z + 1), false, 30, false, 0);
++            return new Block(new Box(x, y, z, x + 1, y + 1, z + 1), false, 30, this.excluded, 0);
 +        }
 +
 +        @Override
