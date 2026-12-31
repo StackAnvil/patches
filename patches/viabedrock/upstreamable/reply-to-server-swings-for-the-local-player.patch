@@ -37,6 +37,13 @@ the single transaction. Earlier clicks during a server swing still
 hit the actor but sent no animation. Keep both target paths in sync
 and consume the Java punch that follows the attack.
 
+On obsidian, Bedrock 1.26.70.3 reported mine instead of attack
+on the initial click and on held swings. An active server swing
+delayed the next animation without suppressing the mining action.
+With a 0.6-second item the next group arrived seven ticks later.
+Send one notification for each admitted swing. The native client
+repeated mine within a tick a variable number of times.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index 20b200d4c33e38b4420680ade7df55db173c4d71..6c09610cf836dfee114d82843a49650adb2e9df1 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -103,10 +110,10 @@ index 20b200d4c33e38b4420680ade7df55db173c4d71..6c09610cf836dfee114d82843a49650a
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 9d070b3be15cc8a916f61051f9b5e5d0ba64b921..5b9b90ca6af034d3ca546d78bb2c80fa696ae385 100644
+index 9d070b3be15cc8a916f61051f9b5e5d0ba64b921..15027390296096592807f2b3aaacb967e85b37ef 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-@@ -223,14 +223,13 @@ public final class ClientPlayerPackets {
+@@ -223,14 +223,19 @@ public final class ClientPlayerPackets {
          if (entity == null) {
              return;
          }
@@ -119,6 +126,12 @@ index 9d070b3be15cc8a916f61051f9b5e5d0ba64b921..5b9b90ca6af034d3ca546d78bb2c80fa
 -    private static void writeActorAttack(final PacketWrapper wrapper, final Entity entity, final Position3f hit) {
 -        final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
 -        final InventoryContainer inventoryContainer = wrapper.user().get(InventoryTracker.class).getInventoryContainer();
++    private static void sendMiningSwing(final ClientPlayerEntity player) {
++        if (player.startSwing(HandSlot.Mainhand)) {
++            ActorSwingPacketFactory.sendSwing(player.user(), player.runtimeId(), ActorSwingSource.Mine, HandSlot.Mainhand);
++        }
++    }
++
 +    private static void sendActorAttack(final UserConnection user, final Entity entity, final Position3f hit) {
 +        final ClientPlayerEntity player = user.get(EntityTracker.class).getClientPlayer();
 +        final InventoryContainer inventoryContainer = user.get(InventoryTracker.class).getInventoryContainer();
@@ -126,7 +139,7 @@ index 9d070b3be15cc8a916f61051f9b5e5d0ba64b921..5b9b90ca6af034d3ca546d78bb2c80fa
          wrapper.write(BedrockTypes.VAR_INT, 0); // legacy request id
          wrapper.write(Types.BOOLEAN, false); // has legacy data
          wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, ComplexInventoryTransaction_Type.ItemUseOnEntityTransaction.getValue()); // transaction type
-@@ -239,12 +238,20 @@ public final class ClientPlayerPackets {
+@@ -239,12 +244,20 @@ public final class ClientPlayerPackets {
          wrapper.write(BedrockTypes.VAR_INT, ItemUseOnActorActionType.Attack.getValue()); // action type
          wrapper.write(BedrockTypes.VAR_INT, (int) inventoryContainer.getSelectedHotbarSlot()); // hotbar slot
          wrapper.write(Types.UNSIGNED_BYTE, (short) HandSlot.Mainhand.getValue()); // hand
@@ -151,7 +164,16 @@ index 9d070b3be15cc8a916f61051f9b5e5d0ba64b921..5b9b90ca6af034d3ca546d78bb2c80fa
      }
  
      /** Records the actor under the Java crosshair and reports a change to the server like the native client. */
-@@ -743,7 +750,8 @@ public final class ClientPlayerPackets {
+@@ -682,7 +695,7 @@ public final class ClientPlayerPackets {
+             switch (action) {
+                 case START_DESTROY_BLOCK -> {
+                     wrapper.user().get(BlockInteractionSoundTracker.class).startMining(position);
+-                    clientPlayer.sendSwingPacketToServer();
++                    sendMiningSwing(clientPlayer);
+                     clientPlayer.cancelNextSwingPacket();
+                     clientPlayer.setBlockBreakingInfo(new ClientPlayerEntity.BlockBreakingInfo(position, direction));
+                     // TODO: Handle instant breaking
+@@ -743,7 +756,8 @@ public final class ClientPlayerPackets {
                  return;
              }
  
@@ -161,20 +183,39 @@ index 9d070b3be15cc8a916f61051f9b5e5d0ba64b921..5b9b90ca6af034d3ca546d78bb2c80fa
          });
          protocol.registerServerbound(ServerboundPackets26_3.INTERACT, ServerboundBedrockPackets.INVENTORY_TRANSACTION, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-@@ -1118,7 +1126,12 @@ public final class ClientPlayerPackets {
+@@ -1118,17 +1132,26 @@ public final class ClientPlayerPackets {
                  return;
              }
  
 -            ActorSwingPacketFactory.writeSwing(wrapper, clientPlayer.runtimeId(), ActorSwingSource.Attack, HandSlot.Mainhand);
+-
+             if (clientPlayer.blockBreakingInfo() != null) {
++                wrapper.cancel();
++                sendMiningSwing(clientPlayer);
+                 if (!gameSession.isBlockBreakingServerAuthoritative()) {
+-                    final ClientPlayerEntity.BlockBreakingInfo blockBreakingInfo = clientPlayer.blockBreakingInfo();
+-                    clientPlayer.addAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(PlayerActionType.CrackBlock, blockBreakingInfo.position(), blockBreakingInfo.direction().ordinal()));
+-                    sendMiningHitSound(wrapper.user(), gameSession, clientPlayer, blockBreakingInfo.position());
++                    final ClientPlayerEntity.BlockBreakingInfo breaking = clientPlayer.blockBreakingInfo();
++                    clientPlayer.addAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(
++                            PlayerActionType.CrackBlock, breaking.position(), breaking.direction().ordinal()));
++                    sendMiningHitSound(wrapper.user(), gameSession, clientPlayer, breaking.position());
+                 }
++                return;
++            }
++
 +            // The input frame records a miss even when the previous hand cannot restart yet.
 +            if (clientPlayer.startSwing(HandSlot.Mainhand)) {
 +                ActorSwingPacketFactory.writeSwing(wrapper, clientPlayer.runtimeId(), ActorSwingSource.Attack, HandSlot.Mainhand);
-+            } else {
+             } else {
+-                clientPlayer.addAuthInputData(PlayerAuthInputData.MissedSwing);
 +                wrapper.cancel();
-+            }
+             }
++
++            clientPlayer.addAuthInputData(PlayerAuthInputData.MissedSwing);
+         });
+     }
  
-             if (clientPlayer.blockBreakingInfo() != null) {
-                 if (!gameSession.isBlockBreakingServerAuthoritative()) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 index bb095ef38c55ff781efa5735e94eb7d839120b54..78c6e3b82e8148e487a406c6f00c3f2e6b4f356a 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
@@ -263,11 +304,15 @@ index a699b6b7c3ac597997b5130345c81c9b9244179f..fb3c2d5b8a82f3681a3f17de17e40b93
          return this.registry.identifier(id);
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
-index 381a622461e9d2bfd4d477ea383040621969adff..92f79c09280aaa270e8b9c94b44d9398271a12e3 100644
+index 381a622461e9d2bfd4d477ea383040621969adff..0da735b96376555f68e888e17725f8aefa1b0f82 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
-@@ -19,21 +19,39 @@ package net.raphimc.viabedrock.protocol.packet;
+@@ -17,23 +17,43 @@
+  */
+ package net.raphimc.viabedrock.protocol.packet;
  
++import net.raphimc.viabedrock.protocol.data.enums.Direction;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
  import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -306,7 +351,7 @@ index 381a622461e9d2bfd4d477ea383040621969adff..92f79c09280aaa270e8b9c94b44d9398
  import static org.junit.jupiter.api.Assertions.*;
  import static org.mockito.Mockito.*;
  
-@@ -71,6 +89,156 @@ final class SwingPacketTest {
+@@ -71,6 +91,195 @@ final class SwingPacketTest {
          assertTrue(swing(handler.getValue(), user, 0, null).isCancelled());
      }
  
@@ -382,6 +427,45 @@ index 381a622461e9d2bfd4d477ea383040621969adff..92f79c09280aaa270e8b9c94b44d9398
 +            sent.clear();
 +            ClientPlayerPackets.handleNativeActorAttack(user, attack);
 +            assertEquals(List.of(ServerboundBedrockPackets.INVENTORY_TRANSACTION), sent);
++        }
++    }
++
++    @Test
++    void heldMiningUsesThePreviousHandsRestartTimeAndNeverReportsAnAirMiss() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var protocol = mock(BedrockProtocol.class);
++        ClientPlayerPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerServerbound(eq(ServerboundPackets26_3.PUNCH), eq(ServerboundBedrockPackets.ANIMATE), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        final var inventory = mock(InventoryTracker.class, RETURNS_DEEP_STUBS);
++        final var items = mock(ItemRewriter.class);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        final var session = mock(GameSessionStorage.class);
++        when(session.isBlockBreakingServerAuthoritative()).thenReturn(true);
++        when(user.get(GameSessionStorage.class)).thenReturn(session);
++        when(user.get(InventoryTracker.class)).thenReturn(inventory);
++        when(user.get(ItemRewriter.class)).thenReturn(items);
++        when(items.swingDuration(inventory.getOffhandContainer().getItem(0))).thenReturn(6);
++        final var player = new ClientPlayerEntity(user, 7, UUID.randomUUID(), new PlayerAbilities(1, (byte) 0, (byte) 0));
++        when(tracker.getClientPlayer()).thenReturn(player);
++        player.startSwing(HandSlot.Offhand);
++        for (int tick = 0; tick < 3; tick++) {
++            player.tick();
++        }
++        player.setBlockBreakingInfo(new ClientPlayerEntity.BlockBreakingInfo(new BlockPosition(2, 65, 3), Direction.NORTH));
++        try (var replies = mockStatic(ActorSwingPacketFactory.class)) {
++            final var early = new PacketWrapperImpl(ServerboundPackets26_3.PUNCH, null, user);
++            handler.getValue().handle(early);
++            assertTrue(early.isCancelled());
++            replies.verifyNoInteractions();
++            player.tick();
++            final var restart = new PacketWrapperImpl(ServerboundPackets26_3.PUNCH, null, user);
++            handler.getValue().handle(restart);
++            assertTrue(restart.isCancelled());
++            replies.verify(() -> ActorSwingPacketFactory.sendSwing(user, 7, ActorSwingSource.Mine, HandSlot.Mainhand));
++            assertFalse(player.authInputData().contains(PlayerAuthInputData.MissedSwing));
 +        }
 +    }
 +
