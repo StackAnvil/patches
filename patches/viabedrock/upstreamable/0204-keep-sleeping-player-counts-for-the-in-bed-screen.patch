@@ -85,8 +85,19 @@ after a local wake. The fixture received five movement corrections
 before the sleeping flag cleared. Reading the old anchor would place
 the replay box 1.27626 blocks too high.
 
+Bedrock 1.26.70.3 sent zero motion in 1,008 sleeping input frames
+across sixteen entries. On exit it reported (0, -0.0784, 0), even
+when the player moved one block sideways. Keep the final sleeping
+frame stationary after WakeUp. When a completed prediction is not
+available, exclude the move to the bedside from the velocity estimate
+so gravity starts from rest rather than the bed displacement.
+
+Each native entry retained VerticalCollision on the first frame
+only. Clear repeated floor contact on stationary bed frames without
+changing the landing at the exit.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac5452b413 100644
+index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..50c86218dd1af3a160881a499c9f4cd39af5be80 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -56,6 +56,7 @@ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
@@ -97,18 +108,19 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac
  import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
  import net.raphimc.viabedrock.protocol.storage.CommandsStorage;
  import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
-@@ -82,6 +83,10 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -82,6 +83,11 @@ public class ClientPlayerEntity extends PlayerEntity {
      private LastDeathLocation lastDeathLocation = LastDeathLocation.NONE;
      private DimensionChangeInfo dimensionChangeInfo;
      private boolean showingCredits;
 +    private BlockPosition sleepingUseResult;
 +    private boolean reportedSleeping;
 +    private boolean wakeRequested;
++    private Position3f sleepingInputPosition;
 +    private boolean sleepStartPending;
      private boolean wasInsideUnloadedChunk;
      private int respawnTeleportId;
  
-@@ -214,7 +219,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -214,7 +220,7 @@ public class ClientPlayerEntity extends PlayerEntity {
  
          wrapper.write(Types.VAR_INT, this.pendingTeleportId); // teleport id
          wrapper.write(Types.DOUBLE, relatives.contains(Relative.X) ? 0D : (double) position.x()); // x
@@ -117,7 +129,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac
          wrapper.write(Types.DOUBLE, relatives.contains(Relative.Z) ? 0D : (double) position.z()); // z
          wrapper.write(Types.DOUBLE, (double) velocity.x()); // velocity x
          wrapper.write(Types.DOUBLE, (double) velocity.y()); // velocity y
-@@ -224,6 +229,73 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -224,6 +230,91 @@ public class ClientPlayerEntity extends PlayerEntity {
          wrapper.write(Types.INT, EnumUtil.getIntBitmaskFromEnumSet(relatives, Relative::ordinal)); // flags
      }
  
@@ -134,6 +146,24 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac
 +            return this.position;
 +        }
 +        return new Position3f(x, y + this.movementEyeOffset(), z);
++    }
++
++    public Position3f playerInputDelta(final Position3f previous) {
++        if (this.inBed()) {
++            this.sleepingInputPosition = this.position;
++        }
++        if (this.sleepingInputPosition != null) {
++            // A final bed frame can arrive after WakeUp. Moving to the exit is not a stride.
++            if (!this.position.equals(this.sleepingInputPosition)) {
++                this.sleepingInputPosition = null;
++            }
++            return Position3f.ZERO;
++        }
++        return this.position.subtract(previous);
++    }
++
++    public boolean hasSleepingInput() {
++        return this.sleepingInputPosition != null;
 +    }
 +
 +    public boolean inBed() {
@@ -191,7 +221,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac
      public void sendPlayerActionPacketToServer(final PlayerActionType action) {
          this.sendPlayerActionPacketToServer(action, 0);
      }
-@@ -248,7 +320,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -248,7 +339,7 @@ public class ClientPlayerEntity extends PlayerEntity {
  
      /** Apply a matching completed frame through the same admission gates as Java movement. */
      public boolean updatePredictionPosition(final Position3f javaPosition) {
@@ -200,7 +230,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac
          if (!this.preMove(newPosition, null, this.onGround, false)) {
              return false;
          }
-@@ -268,7 +340,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -268,7 +359,7 @@ public class ClientPlayerEntity extends PlayerEntity {
      }
  
      public void updatePlayerPosition(final double x, final double y, final double z, final short flags) {
@@ -209,7 +239,7 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac
          final boolean newOnGround = (flags & MovePlayerFlag.ON_GROUND.getBit()) != 0;
  
          if (!this.preMove(newPosition, null, newOnGround)) {
-@@ -281,7 +353,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -281,7 +372,7 @@ public class ClientPlayerEntity extends PlayerEntity {
      }
  
      public void updatePlayerPosition(final double x, final double y, final double z, final float yaw, final float pitch, final short flags) {
@@ -218,6 +248,14 @@ index 2fe5f30fbba0a6356f05b41632ea1b9e58ca2e47..92b45143f0c31a5bb453907d0d8a80ac
          final Position3f newRotation = new Position3f(pitch, yaw, yaw);
          final boolean newOnGround = (flags & MovePlayerFlag.ON_GROUND.getBit()) != 0;
  
+@@ -376,6 +467,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     @Override
+     public void setPosition(final Position3f position) {
+         super.setPosition(position);
++        this.sleepingInputPosition = null;
+         this.prevPosition = position;
+         final PlayerPredictionStorage predictions = this.user.get(PlayerPredictionStorage.class);
+         if (predictions != null) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
 index 04a0d42a9d615ba38767638b54cdbbe4cfc3e066..5fd6d7c71646d63238ede72292e70a6cdf95dd13 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
@@ -256,7 +294,7 @@ index 03123a4df9286fe10739a50a3d554c5e9124a63f..09892da6a3ea57985ebbe91b03fa868c
                  throw CancelException.generate();
              }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 37bae43f5a64275ae57c5781e8ddd1c9686be66f..d7a1add88870e2df46d4d5dfde7fbd5ba72977cc 100644
+index 37bae43f5a64275ae57c5781e8ddd1c9686be66f..9223be2a5e799969c89243e2e8eee15b3f949ec7 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -366,7 +366,7 @@ public final class ClientPlayerPackets {
@@ -292,6 +330,28 @@ index 37bae43f5a64275ae57c5781e8ddd1c9686be66f..d7a1add88870e2df46d4d5dfde7fbd5b
              clientPlayer.tick();
              if (clientPlayer.isInitiallySpawned()) {
                  animateBorderBlocks(wrapper.user(), clientPlayer);
+@@ -900,7 +908,11 @@ public final class ClientPlayerPackets {
+             } else {
+                 clientPlayer.resetPredictedVehicle();
+                 inputPosition = clientPlayer.position();
+-                positionDelta = inputPosition.subtract(prevPosition);
++                // Only entry retains the floor contact. Sleeping does not collide again each tick.
++                if (clientPlayer.hasSleepingInput() && inputPosition.equals(prevPosition)) {
++                    clientPlayer.authInputData().remove(PlayerAuthInputData.VerticalCollision);
++                }
++                positionDelta = clientPlayer.playerInputDelta(prevPosition);
+             }
+             if (completedPrediction) {
+                 clientPlayer.authInputData().addAll(predictionStorage.postureTransitions(prediction));
+@@ -909,6 +921,8 @@ public final class ClientPlayerPackets {
+             if (vehiclePrediction != null) {
+                 velocity = vehicle != null && vehicle.javaType().isOrHasParent(EntityTypes26_4.ABSTRACT_BOAT)
+                         ? groundedBoatMotion(vehiclePrediction) : vehiclePrediction.motion();
++            } else if (vehicle == null && clientPlayer.hasSleepingInput()) {
++                velocity = Position3f.ZERO;
+             } else if (completedPrediction) {
+                 velocity = prediction.motion();
+             } else if (vehicle != null || clientPlayer.isGliding() || !clientPlayer.isInitiallySpawned() || clientPlayer.dimensionChangeInfo() != null || clientPlayer.abilities().getBooleanValue(AbilitiesIndex.Flying)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 index 7b723adf7ed6224f5d6501962de63e4b4ae015cb..2eca8a3492961d118d2b1fdea94ddb41d53cf837 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
@@ -433,10 +493,10 @@ index 4cdc3ac4914f8542e9719ea8c5dbb540823231c1..f1aa41d72227d76e0b79aef32f91d95e
      }
  
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java
-index f38fad1a005dbd3a7e4143c0ce24020a8a49a31f..b42517b64f42ba115cc7c88cf87b7585c1be2fe6 100644
+index f38fad1a005dbd3a7e4143c0ce24020a8a49a31f..d1ef4059c10ffbd0f7716a00374d0a7668a0c9bb 100644
 --- a/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java
-@@ -21,11 +21,15 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+@@ -21,11 +21,17 @@ import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.BlockPosition;
  import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
  import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
@@ -449,10 +509,12 @@ index f38fad1a005dbd3a7e4143c0ce24020a8a49a31f..b42517b64f42ba115cc7c88cf87b7585
  import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
  import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
  import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
  import org.junit.jupiter.api.AfterEach;
  import org.junit.jupiter.api.BeforeAll;
-@@ -39,6 +43,7 @@ import java.util.Map;
+@@ -39,6 +45,7 @@ import java.util.Map;
  import java.util.UUID;
  
  import static org.junit.jupiter.api.Assertions.*;
@@ -460,13 +522,15 @@ index f38fad1a005dbd3a7e4143c0ce24020a8a49a31f..b42517b64f42ba115cc7c88cf87b7585
  
  class PlayerCrawlingPoseTest {
  
-@@ -126,6 +131,34 @@ class PlayerCrawlingPoseTest {
+@@ -126,6 +133,46 @@ class PlayerCrawlingPoseTest {
          }
      }
  
 +    @Test
 +    void wakeTeleportUsesStandingHeightBeforeSleepMetadataClears() {
 +        final UserConnection user = mock(UserConnection.class);
++        when(user.get(ChannelStorage.class)).thenReturn(mock(ChannelStorage.class));
++        when(user.get(ChunkTracker.class)).thenReturn(mock(ChunkTracker.class));
 +        final var player = spy(new ClientPlayerEntity(user, 1, new UUID(0, 1), new PlayerAbilities(1, (byte) 0, (byte) 0)));
 +        doNothing().when(player).sendPlayerActionPacketToServer(any());
 +        player.setInitiallySpawned();
@@ -478,10 +542,20 @@ index f38fad1a005dbd3a7e4143c0ce24020a8a49a31f..b42517b64f42ba115cc7c88cf87b7585
 +        player.writePlayerPositionPacketToClient(asleep, Relative.NONE, false);
 +        assertEquals(118.5625D, asleep.get(Types.DOUBLE, 1));
 +
++        final Position3f bed = player.position();
++        assertEquals(Position3f.ZERO, player.playerInputDelta(new Position3f(0.5F, 119.62F, 0.5F)));
 +        player.reportSleeping(false);
 +        player.confirmTeleport(asleep.get(Types.VAR_INT, 0));
 +        assertTrue(player.updatePredictionPosition(new Position3f(0.5F, 118.5625F, 3.5F)));
 +        assertEquals(118.90625F, player.position().y());
++        assertEquals(Position3f.ZERO, player.playerInputDelta(bed));
++        assertTrue(player.hasSleepingInput());
++        assertTrue(player.updatePredictionPosition(new Position3f(-0.5F, 118.1F, 3.5F)));
++        assertEquals(Position3f.ZERO, player.playerInputDelta(bed));
++        assertFalse(player.hasSleepingInput());
++        final Position3f exit = player.position();
++        assertTrue(player.updatePredictionPosition(new Position3f(-0.75F, 118.1F, 3.5F)));
++        assertEquals(new Position3f(-0.25F, 0, 0), player.playerInputDelta(exit));
 +
 +        player.setPosition(new Position3f(0.5F, 119.62F, 0.5F));
 +        final var awake = new PacketWrapperImpl(null, null, user);
