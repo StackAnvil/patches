@@ -16,6 +16,13 @@ filled bucket as the replacement in the same hotbar slot. Bedrock
 for water and lava, without a second use in air. Resolve the item
 from the current server table and skip unknown or flowing states.
 
+For a stack of three buckets, Bedrock 1.26.70.3 filled the first
+vacant inventory slot before debiting the selected slot. With all
+36 slots occupied, it reported the debit alone and requested an
+inventory refresh. BDS 1.26.71.1 then dropped the filled bucket.
+Keep Creative pickup free of slot predictions and exclude bucket
+replacements from held block placement support.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/BlockUsePrediction.java b/src/main/java/net/raphimc/viabedrock/api/model/BlockUsePrediction.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..90e211d06c0e986e0632b8c47581f54157612dc0
@@ -276,7 +283,7 @@ index 712c3edd4d1147b913503e9e99e747d290aca6d4..a509838483199ae2fec93d8b698e229f
                  } else {
                      PacketFactory.sendJavaContainerSetContent(wrapper.user(), inventoryContainer);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba02008079d 100644
+index a44a5fe5f35c6e865447339996e65243672818a4..2669476f76cef31530e713e2d8a9c7198d7cf1fa 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -25,6 +25,7 @@ import com.viaversion.viaversion.api.type.Types;
@@ -373,7 +380,7 @@ index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba0
 -            predictedToItem = BedrockItem.empty();
 +        final BlockPlacementPrediction prediction;
 +        if (use.result() == BlockUsePrediction.Result.INTERACTED && hand == HandSlot.Mainhand
-+                && clientPlayer.javaGameMode() == GameMode.SURVIVAL && usedItem.amount() == 1
++                && clientPlayer.javaGameMode() == GameMode.SURVIVAL && !usedItem.isEmpty()
 +                && "minecraft:bucket".equals(user.get(ItemRewriter.class).itemIdentifier(usedItem))) {
 +            prediction = bucketPickup(inventoryTracker, user.get(ItemRewriter.class),
 +                    user.get(BlockStateRewriter.class).blockState(state), slot, usedItem);
@@ -417,7 +424,7 @@ index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba0
                          ItemUseClientCooldownState.Off
                  )
          );
-@@ -211,15 +222,83 @@ public final class InteractionPackets {
+@@ -211,15 +222,114 @@ public final class InteractionPackets {
  
          transactionPacket.sendToServer(BedrockProtocol.class);
  
@@ -439,21 +446,32 @@ index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba0
 +            itemUse.sendToServer(BedrockProtocol.class);
 +        }
 +        if (!prediction.actions().isEmpty()) {
-+            container.setItem(offhand ? 0 : slot, prediction.remainder().copy());
-+            blockUse.rememberPlacement(hand, slot, prediction.remainder());
++            for (final InventoryActionData change : prediction.actions()) {
++                container.setItem(change.slot(), change.toItem().copy());
++            }
++            if (use.result() == BlockUsePrediction.Result.PLACED) {
++                blockUse.rememberPlacement(hand, slot, prediction.remainder());
++            }
 +        }
 +        sendBlockUseStop(user, blockUse.complete());
++        if (prediction.refreshInventory()) {
++            final PacketWrapper refresh = PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, user);
++            refresh.write(inventoryTransactionRewriter.getInventoryTransactionType(), new BedrockInventoryTransaction(
++                    0, List.of(), List.of(), ComplexInventoryTransaction_Type.InventoryMismatch,
++                    new InventoryTransactionData.MismatchTransactionData()));
++            refresh.sendToServer(BedrockProtocol.class);
++        }
 +    }
 +
 +    static BlockPlacementPrediction blockPlacementPrediction(final InventoryTracker inventory, final GameMode mode,
 +            final BlockUsePrediction.Result result, final HandSlot hand, final int hotbarSlot, final BedrockItem item) {
 +        if (result != BlockUsePrediction.Result.PLACED || mode == GameMode.CREATIVE || !item.hasBlockState() || item.isEmpty()) {
-+            return new BlockPlacementPrediction(0, List.of(), List.of(), item.copy());
++            return new BlockPlacementPrediction(0, List.of(), List.of(), item.copy(), false);
 +        }
 +        final BedrockItem remainder = item.copy();
 +        remainder.setAmount(remainder.amount() - 1);
 +        final BedrockItem remaining = remainder.amount() > 0 ? remainder : BedrockItem.empty();
-+        return slotChange(inventory, hand, hotbarSlot, item, remaining);
++        return slotChange(inventory, hand, hotbarSlot, item, remaining, false);
 +    }
 +
 +    static boolean isBucketSource(final BlockState state) {
@@ -466,14 +484,34 @@ index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba0
 +        if (isBucketSource(state)) {
 +            final Integer id = items.getItems().get(state.namespacedIdentifier() + "_bucket");
 +            if (id != null && id > 0) {
-+                return slotChange(inventory, HandSlot.Mainhand, slot, bucket, new BedrockItem(id, (short) 0, (byte) 1));
++                final BedrockItem filled = new BedrockItem(id, (short) 0, (byte) 1);
++                if (bucket.amount() == 1) {
++                    return slotChange(inventory, HandSlot.Mainhand, slot, bucket, filled, false);
++                }
++                final BedrockItem[] contents = inventory.getInventoryContainer().getItems();
++                final BedrockItem remainder = bucket.copy();
++                remainder.setAmount(bucket.amount() - 1);
++                for (int i = 0; i < contents.length; i++) {
++                    if (i == slot || !contents[i].isEmpty()) {
++                        continue;
++                    }
++                    final InventorySource source = new InventorySource(InventorySourceType.Container_Inventory,
++                            ContainerID.CONTAINER_ID_INVENTORY.getValue(), InventorySourceFlags.No_Flag);
++                    return new BlockPlacementPrediction(inventory.nextLegacyRequestId(),
++                            List.of(new LegacySetItemSlotData(ContainerEnumName.InventoryContainer, new byte[]{(byte) i, (byte) slot})),
++                            List.of(new InventoryActionData(source, i, contents[i], filled),
++                                    new InventoryActionData(source, slot, bucket, remainder)), remainder, false);
++                }
++                // The server drops the filled bucket when there is no free slot.
++                return slotChange(inventory, HandSlot.Mainhand, slot, bucket, remainder, true);
 +            }
 +        }
-+        return new BlockPlacementPrediction(0, List.of(), List.of(), bucket.copy());
++        return new BlockPlacementPrediction(0, List.of(), List.of(), bucket.copy(), false);
 +    }
 +
 +    private static BlockPlacementPrediction slotChange(final InventoryTracker inventory, final HandSlot hand,
-+                                                        final int hotbarSlot, final BedrockItem item, final BedrockItem remaining) {
++                                                        final int hotbarSlot, final BedrockItem item, final BedrockItem remaining,
++                                                        final boolean refreshInventory) {
 +        final int requestId = remaining.isEmpty() ? 0 : inventory.nextLegacyRequestId();
 +        final boolean offhand = hand == HandSlot.Offhand;
 +        // The offhand uses slot 0 for inventory actions and slot 1 for stack requests.
@@ -483,7 +521,7 @@ index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba0
 +        return new BlockPlacementPrediction(requestId,
 +                requestId == 0 ? List.of() : List.of(new LegacySetItemSlotData(container, new byte[]{(byte) (offhand ? 1 : slot)})),
 +                List.of(new InventoryActionData(new InventorySource(InventorySourceType.Container_Inventory,
-+                        source.getValue(), InventorySourceFlags.No_Flag), slot, item, remaining)), remaining);
++                        source.getValue(), InventorySourceFlags.No_Flag), slot, item, remaining)), remaining, refreshInventory);
 +    }
 +
 +    static BedrockInventoryTransaction blockItemUseTransaction(final HandSlot hand, final int slot, final BedrockItem item, final Position3f position) {
@@ -510,7 +548,7 @@ index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba0
      }
  
      public static void register(final BedrockProtocol protocol) {
-@@ -288,9 +367,13 @@ public final class InteractionPackets {
+@@ -288,9 +398,13 @@ public final class InteractionPackets {
                  PacketFactory.sendJavaBlockChangedAck(wrapper.user(), sequence);
                  return;
              }
@@ -527,7 +565,7 @@ index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba0
                  PacketFactory.sendJavaBlockUpdate(wrapper.user(), position, chunkTracker.getJavaBlockState(position));
                  if (!placedPosition.equals(position)) {
                      PacketFactory.sendJavaBlockUpdate(wrapper.user(), placedPosition, chunkTracker.getJavaBlockState(placedPosition));
-@@ -300,17 +383,14 @@ public final class InteractionPackets {
+@@ -300,17 +414,14 @@ public final class InteractionPackets {
                  PacketFactory.sendJavaBlockChangedAck(wrapper.user(), sequence);
                  return;
              }
@@ -548,12 +586,12 @@ index a44a5fe5f35c6e865447339996e65243672818a4..e4889c87a1c938133c591a5664c40ba0
          });
          protocol.registerClientbound(ClientboundBedrockPackets.INVENTORY_TRANSACTION, null, wrapper -> {
              final InventoryTransactionRewriter inventoryTransactionRewriter = wrapper.user().get(InventoryTransactionRewriter.class);
-@@ -400,4 +480,7 @@ public final class InteractionPackets {
+@@ -400,4 +511,7 @@ public final class InteractionPackets {
                          ItemUsePredictedResult.Failure, ItemUseClientCooldownState.Off));
      }
  
 +    record BlockPlacementPrediction(int requestId, List<LegacySetItemSlotData> slots,
-+                                    List<InventoryActionData> actions, BedrockItem remainder) { }
++                                    List<InventoryActionData> actions, BedrockItem remainder, boolean refreshInventory) { }
 +
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
@@ -926,10 +964,10 @@ index 0000000000000000000000000000000000000000..490cc7b3e36abac1dfd2e5a55fccb44e
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockItemUseTransactionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockItemUseTransactionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e4b4c4652dfd4dd2708beb64f31ed5ee8cfb507e
+index 0000000000000000000000000000000000000000..166283f81455452f5fc345f4e4dc5c79003fd477
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockItemUseTransactionTest.java
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,199 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -963,6 +1001,7 @@ index 0000000000000000000000000000000000000000..e4b4c4652dfd4dd2708beb64f31ed5ee
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
 +import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +import org.junit.jupiter.api.Test;
 +
@@ -973,6 +1012,40 @@ index 0000000000000000000000000000000000000000..e4b4c4652dfd4dd2708beb64f31ed5ee
 +import static org.mockito.Mockito.when;
 +
 +final class BlockItemUseTransactionTest {
++
++    @Test
++    void stackedPickupFillsTheFirstVacancyOrRefreshesWhenTheServerMustDropTheBucket() {
++        final var inventory = mock(InventoryTracker.class);
++        final var container = mock(InventoryContainer.class);
++        when(inventory.getInventoryContainer()).thenReturn(container);
++        when(inventory.nextLegacyRequestId()).thenReturn(-4);
++        final var items = mock(ItemRewriter.class);
++        when(items.getItems()).thenReturn(Map.of("minecraft:water_bucket", 365));
++        final var water = BlockState.fromString("water[liquid_depth=0]");
++        final BedrockItem[] contents = BedrockItem.emptyArray(36);
++        when(container.getItems()).thenReturn(contents);
++        contents[0] = new BedrockItem(363, (short) 0, (byte) 3);
++        for (int i = 1; i < 9; i++) {
++            contents[i] = new BedrockItem(1, (short) 0, (byte) 1);
++        }
++        final var pickup = InteractionPackets.bucketPickup(inventory, items, water, 0, contents[0]);
++        assertFalse(pickup.refreshInventory());
++        assertArrayEquals(new byte[]{9, 0}, pickup.slots().getFirst().slots());
++        assertEquals(9, pickup.actions().getFirst().slot());
++        assertEquals(365, pickup.actions().getFirst().toItem().identifier());
++        assertEquals(0, pickup.actions().getLast().slot());
++        assertEquals(2, pickup.actions().getLast().toItem().amount());
++        assertEquals(3, contents[0].amount());
++
++        for (int i = 9; i < contents.length; i++) {
++            contents[i] = new BedrockItem(1, (short) 0, (byte) 1);
++        }
++        final var drop = InteractionPackets.bucketPickup(inventory, items, water, 0, contents[0]);
++        assertTrue(drop.refreshInventory());
++        assertEquals(1, drop.actions().size());
++        assertEquals(0, drop.actions().getFirst().slot());
++        assertEquals(2, drop.remainder().amount());
++    }
 +
 +    @Test
 +    void sourcePickupReplacesOnlyTheSelectedBucketAndLeavesFlowingWaterAlone() {

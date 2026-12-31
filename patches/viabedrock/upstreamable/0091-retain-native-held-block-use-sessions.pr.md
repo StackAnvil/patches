@@ -75,3 +75,16 @@ The add-on retains their legacy channel instead of sending an unsupported payloa
 Complete physical-edge sampling, dynamic capability changes, and broader use families still need comparisons.
 
 [Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0091-retain-native-held-block-use-sessions.patch#L6-L70)
+
+## Bucket pickup
+
+I compared Bedrock 1.26.70.3 and Java 26.4.1 on a local protocol 2259
+server. A single Survival bucket became a water or lava bucket in the
+selected slot. A stack of three empty buckets became two. Both clients
+put the filled water bucket in slot 1 with an empty hotbar and slot 9
+with a full hotbar.
+
+With all 36 slots occupied, both clients reported only the debit and
+requested an inventory refresh. The server dropped one filled bucket.
+Java sent the refresh in the same tick. The native recording showed
+a 35 ms gap. A Creative pickup kept the empty bucket.
