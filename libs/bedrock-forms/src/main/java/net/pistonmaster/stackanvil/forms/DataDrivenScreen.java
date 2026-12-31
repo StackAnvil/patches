@@ -66,15 +66,23 @@ public class DataDrivenScreen {
                 try {
                     final JsonObject root = parse.apply(bytes)
                             .getAsJsonObject("minecraft:ui-root");
-                    final String identifier = root.getAsJsonObject("description").get("identifier").getAsString();
+                    final String identifier = stringMember(root.getAsJsonObject("description"), "identifier");
                     final JsonElement layout = root.get("layout");
                     // 1.26.70 uses an array and namespaced component ids. Older packs wrap the array in markup.
-                    this.definitions.put(identifier, layout.isJsonArray() ? layout.getAsJsonArray() : layout.getAsJsonObject().getAsJsonArray("markup"));
+                    final JsonArray markup = layout.isJsonArray() ? layout.getAsJsonArray() : layout.getAsJsonObject().getAsJsonArray("markup");
+                    if (identifier != null && !identifier.isEmpty() && markup != null) {
+                        this.definitions.put(identifier, markup);
+                    }
                 } catch (final RuntimeException malformed) {
                     // Native clients skip a definition that fails to parse.
                 }
             });
         }
+    }
+
+    private static String stringMember(final JsonObject object, final String name) {
+        final JsonElement value = object.get(name);
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString() ? value.getAsString() : null;
     }
 
     public boolean defines(final String screenId) {
@@ -227,7 +235,10 @@ public class DataDrivenScreen {
                 return;
             }
             final JsonObject node = element.getAsJsonObject();
-            final String component = node.has("component") ? node.get("component").getAsString() : "";
+            final String component = stringMember(node, "component");
+            if (component == null) {
+                return;
+            }
             final JsonObject attribs = node.has("attribs") && node.get("attribs").isJsonObject()
                     ? node.getAsJsonObject("attribs") : new JsonObject();
             final JsonArray children = node.has("children") && node.get("children").isJsonArray()
@@ -352,11 +363,17 @@ public class DataDrivenScreen {
             }
             final JsonObject object = data.getAsJsonObject();
             if (object.has("$path")) {
-                final String path = object.get("$path").getAsString();
+                final String path = stringMember(object, "$path");
+                if (path == null) {
+                    return null;
+                }
                 return this.instanceId == null ? path : path.replace("{instanceId}", Long.toString(this.instanceId));
             }
             if (object.has("$relativePath") && context != null) {
-                return context + object.get("$relativePath").getAsString().substring(1);
+                final String relative = stringMember(object, "$relativePath");
+                if (relative != null && (relative.equals("$") || relative.startsWith("$.") || relative.startsWith("$["))) {
+                    return context + relative.substring(1);
+                }
             }
             return null;
         }

@@ -36,4 +36,43 @@ final class DataDrivenScreenTest {
         var form = new DataDrivenScreen(List.of(low, high)).resolve("demo", null, (store, key, path) -> null, text -> text);
         assertEquals("second", ((DataDrivenScreen.Button) form.controls().getFirst()).label());
     }
+
+    @Test
+    void incompleteOverrideKeepsTheLowerPacksScreen() {
+        var screens = new DataDrivenScreen(List.of(pack("""
+                [{"component":"minecraft:form_text","attribs":{"type":"header","text":"Inventory"}}]
+                """), pack("{}")));
+
+        var form = screens.resolve("menu", null, new FormDataStore()::get, text -> text);
+        assertNotNull(form);
+        assertEquals("Inventory", form.title());
+    }
+
+    @Test
+    void malformedPathsCannotRedirectAnActionOrHideLaterControls() {
+        var screens = new DataDrivenScreen(List.of(pack("""
+                [{"component":"minecraft:context","attribs":{"data":{"$path":"$.menu.box"}},"children":[
+                  {"component":"minecraft:form_button","attribs":{"label":"Invalid","onClick":{"$relativePath":"x.buy.action"}}},
+                  {"component":"minecraft:form_button","attribs":{"label":"Empty","onClick":{"$relativePath":""}}},
+                  {"component":"minecraft:form_button","attribs":{"label":"Missing","onClick":{"$path":null}}},
+                  {"component":null},
+                  {"component":"minecraft:form_button","attribs":{"label":"Valid","onClick":{"$relativePath":"$.buy.action"}}}
+                ]}]
+                """)));
+
+        var controls = screens.resolve("menu", null, new FormDataStore()::get, text -> text).controls();
+        assertEquals(4, controls.size());
+        for (int i = 0; i < 3; i++) {
+            assertNull(assertInstanceOf(DataDrivenScreen.Button.class, controls.get(i)).action());
+        }
+        assertEquals(new DataDrivenScreen.Binding("menu", "box", "buy"),
+                assertInstanceOf(DataDrivenScreen.Button.class, controls.get(3)).action());
+    }
+
+    private static Map<String, byte[]> pack(String layout) {
+        String json = """
+                {"minecraft:ui-root":{"description":{"identifier":"menu"},"layout":%s}}
+                """.formatted(layout);
+        return Map.of("ddui/root/menu.json", json.getBytes(StandardCharsets.UTF_8));
+    }
 }
