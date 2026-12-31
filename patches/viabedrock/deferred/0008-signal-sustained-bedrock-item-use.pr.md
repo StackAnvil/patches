@@ -58,6 +58,11 @@ Both routes match the selected native admission, hunger, timed consumption, and 
 Custom timed food enters local use, and settled client counts agree with the server.
 Installed artifacts match the build checksums; core classes match both packaged copies.
 
+BDS 1.26.71.1 echoed every local bread FEED event in paired recordings.
+Java handles matching feedback during active use. Independent server events still produce local effects.
+With empty hands, both clients showed crumbs in first-person and side views after the fixture sent wheat events.
+Particle size and spread still differ.
+
 ## Remaining limits
 
 The [client input patch](../../viafabricplus-bedrock/upstreamable/0038-predict-held-trapdoor-placement.pr.md) now replaces the food four-tick repeat path with the native strict 200 ms deadline.
