@@ -17,34 +17,13 @@
  */
 package net.pistonmaster.stackanvil.commands;
 
-import java.util.ArrayDeque;
 import java.util.BitSet;
-import java.util.Collection;
-import java.util.IdentityHashMap;
-import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
 import java.util.function.Predicate;
 
 public final class CommandTree {
 
     private CommandTree() {
-    }
-
-    /** Assign wire indices in breadth-first order, keeping redirects and cycles by identity. */
-    public static <T> Map<T, Integer> indices(final T root, final Function<T, ? extends Collection<? extends T>> children,
-                                               final Function<T, T> redirect) {
-        final Map<T, Integer> nodes = new IdentityHashMap<>();
-        final var queue = new ArrayDeque<T>();
-        queue.add(root);
-        while (!queue.isEmpty()) {
-            final T node = queue.removeFirst();
-            if (nodes.putIfAbsent(node, nodes.size()) != null) continue;
-            queue.addAll(children.apply(node));
-            final T target = redirect.apply(node);
-            if (target != null) queue.add(target);
-        }
-        return nodes;
     }
 
     public static String literal(final Set<String> values, final boolean soft, final boolean constrained) {

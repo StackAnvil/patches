@@ -1,6 +1,6 @@
 # bedrock-resource-packs
 
-Track pack readiness, verify downloaded chunks and order the pack stack.
+Track pack readiness, manage archive caching and order the pack stack.
 
 ## Gradle setup
 
@@ -36,7 +36,7 @@ class PacksExample {
 
 Share an `ArchiveCache` across readers. Provide a byte count for each decoded archive and bypass the cache for oversized encoded inputs.
 
-Negotiate pack IDs and enforce download budgets before allocating buffers. Feed chunks into `PackDownload` and call `verify()` before loading an archive. The server pack has highest priority in this example.
+Negotiate pack IDs and enforce download budgets before allocating buffers. Verify each download before loading the archive. The server pack has highest priority in this example.
 
 ## Run the tests
 

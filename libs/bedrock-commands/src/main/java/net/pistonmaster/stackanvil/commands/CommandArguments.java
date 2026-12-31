@@ -31,19 +31,6 @@ public final class CommandArguments {
         return IDENTIFIER.matcher(value).matches();
     }
 
-    public static boolean shouldSuggest(final String remaining, final String candidate) {
-        int i = 0;
-        while (!candidate.startsWith(remaining, i)) {
-            i = candidate.indexOf('_', i);
-            if (i < 0) {
-                return false;
-            }
-            i++;
-        }
-
-        return true;
-    }
-
     public static boolean usesResourceLocations(final Set<String> values) {
         return values.stream().anyMatch(value -> value.indexOf(':') >= 0 || value.indexOf('/') >= 0)
                 && values.stream().allMatch(CommandArguments::isValid);

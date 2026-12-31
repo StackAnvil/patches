@@ -29,10 +29,5 @@ final class ChatHistoryTest {
         chat.preview(55);
         assertEquals(16, chat.nextId());
         assertEquals(1, chat.preview(15).getFirst());
-        final var sidebar = new Sidebar<Integer>();
-        sidebar.addObjective("a", 1);
-        sidebar.setSidebar("a", "Ready");
-        sidebar.removeObjective("a");
-        assertEquals("", sidebar.sidebarTitle());
     }
 }

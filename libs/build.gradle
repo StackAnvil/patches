@@ -77,6 +77,7 @@ repositories {
         }
     }
     maven { url = 'https://stackanvil-maven.pistonmaster.net/'; content { includeModule groupId, 'oreui-native' } }
+    maven { url = 'https://jitpack.io'; content { includeGroup 'com.github.AlexProgrammerDE.CubeConverter' } }
     mavenCentral()
     maven { url = 'https://repo.opencollab.dev/maven-snapshots'; content { includeGroup 'org.cloudburstmc.netty'; includeGroup 'dev.opencollab' } }
 }
@@ -131,12 +132,53 @@ repositories.maven {
 }
 interface JavaTools { @Inject ExecOperations getExecOperations() }
 def javaExec = objects.newInstance(JavaTools).execOperations
+// These APIs returned to their upstream owners. Keep reporting major releases for them.
+// Match only the reviewed transition from the last published version of each library.
+def upstreamRemovals = [
+    'bedrock-audio:0.3.0': ['audio.WeightedSelection'],
+    'bedrock-blob-cache:0.1.0': ['blobcache.BlobRequests'],
+    'bedrock-blocks:0.3.0': ['blocks.StateUpgrades'],
+    'bedrock-hud:0.4.0': ['hud.Sidebar'],
+    'bedrock-particles:0.5.0': ['particles.ParticleCurves', 'particles.ParticleCurves$Curve',
+                                'particles.ParticleCurves$Input', 'particles.ParticleCurves$Node'],
+    'bedrock-resource-packs:0.3.0': ['packs.PackDownload'],
+    'bedrock-social:0.1.1': ['social.BedrockSocialService', 'social.BedrockSocialService$FriendRequests',
+                              'social.BedrockSocialService$SocialUser'],
+    'json-ui:0.6.0': ['jsonui.UiDefinitions', 'jsonui.UiDefinitions$Definition', 'jsonui.UiDefinitions$Templates',
+                      'jsonui.UiExpressions', 'jsonui.UiExpressions$Syntax']
+]
+
+def returnedUpstream = { baseline, type ->
+    def name = type.@fullyQualifiedName.text()
+    if (type.@changeStatus == 'REMOVED') {
+        return upstreamRemovals[baseline]?.any { name == "${groupId}.$it" }
+    }
+    def failures = type.depthFirst().findAll { it.name() == 'compatibilityChange' && it.@binaryCompatible == 'false' }
+    if (failures.size() != 1) return false
+    def failure = failures.first()
+    def method = failure.parent().parent()
+    if (method.name() != 'method') return false
+    def parameters = method.parameters.parameter.collect { it.@type.text() }
+    if (baseline == 'bedrock-commands:0.2.0' && failure.@type == 'METHOD_REMOVED') {
+        return (name == "${groupId}.commands.CommandArguments" && method.@name == 'shouldSuggest' &&
+                parameters == ['java.lang.String', 'java.lang.String']) ||
+                (name == "${groupId}.commands.CommandTree" && method.@name == 'indices' &&
+                parameters == ['java.lang.Object', 'java.util.function.Function', 'java.util.function.Function'])
+    }
+    return baseline == 'json-ui:0.6.0' && name == "${groupId}.jsonui.UiCompiler" &&
+            failure.@type == 'METHOD_RETURN_TYPE_CHANGED' && method.@name == 'definitions' && parameters.empty &&
+            method.returnType.@oldValue == "${groupId}.jsonui.UiDefinitions" &&
+            method.returnType.@newValue == 'net.pistonmaster.cubeconverter.ui.UiDefinitions'
+}
+
 tasks.register('binaryCompatibility') {
     group = 'verification'
     doLast {
         def pom = new groovy.xml.XmlSlurper().parse(configurations.previousBom.singleFile)
         pom.dependencyManagement.dependencies.dependency.each { dep ->
             def name = dep.artifactId.text()
+            // ViaBedrock owns the evaluator. Its last standalone release remains on Maven.
+            if (name == 'bedrock-attributes' && dep.version.text() == '0.1.0') return
             if (!modules.contains(name)) throw new GradleException("Removed library $name")
             project.dependencies.add('baseline', groupId + ':' + name + ':' + dep.version.text() + '@jar')
         }
@@ -176,7 +218,10 @@ tasks.register('binaryCompatibility') {
             } else {
                 recommendations.add("$name patch ${major}.${minor}.${patch + 1}")
             }
-            if (changes.any { it.@binaryCompatible == 'false' }) incompatible.add(name)
+            def baseline = name + ':' + before.id.componentIdentifier.version
+            if (changes.any { it.@binaryCompatible == 'false' && !returnedUpstream(baseline, it) }) {
+                incompatible.add(name)
+            }
         }
         def summary = layout.buildDirectory.file('recommendations.txt').get().asFile
         summary.text = recommendations.join('\n') + '\n'

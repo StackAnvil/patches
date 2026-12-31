@@ -10,6 +10,7 @@ Use Java 25. Add these entries to `build.gradle.kts`.
 
 ```kotlin
 repositories {
+    maven("https://jitpack.io") { content { includeGroup("com.github.AlexProgrammerDE.CubeConverter") } }
     mavenCentral()
     maven("https://stackanvil-maven.pistonmaster.net/") {
         content { includeGroup("net.pistonmaster.stackanvil") }

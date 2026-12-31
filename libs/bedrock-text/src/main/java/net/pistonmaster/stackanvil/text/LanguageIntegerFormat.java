@@ -66,7 +66,9 @@ public final class LanguageIntegerFormat {
     private static String integer(final int value, final char conversion, final String flags, final int width,
                                   final int precision, final String length) {
         if (conversion == 'c') {
-            return pad(NbtUtf8.decode(new byte[]{(byte) value}), width, flags.indexOf('-') >= 0);
+            // %c emits one byte. Preserve non-ASCII bytes as surrogate escapes.
+            final int octet = value & 0xFF;
+            return pad(String.valueOf((char) (octet < 128 ? octet : 0xDC00 | octet)), width, flags.indexOf('-') >= 0);
         }
         final boolean signed = conversion == 'd' || conversion == 'i';
         final int narrowed = "hh".equals(length) ? (byte) value : "h".equals(length) ? (short) value : value;
@@ -90,7 +92,7 @@ public final class LanguageIntegerFormat {
     }
 
     private static String pad(final String text, final int width, final boolean left) {
-        final String padding = " ".repeat(Math.max(0, width - NbtUtf8.encode(text).length));
+        final String padding = " ".repeat(Math.max(0, width - text.length()));
         return left ? text + padding : padding + text;
     }
 

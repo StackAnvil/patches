@@ -1,6 +1,6 @@
 # bedrock-blob-cache
 
-Share pending blob requests and validate responses.
+Keep frequently used blobs in a cache with a byte limit.
 
 ## Gradle setup
 
@@ -22,19 +22,18 @@ dependencies {
 ## Example
 
 ```java
-import net.pistonmaster.stackanvil.blobcache.BlobRequests;
-import java.util.Map;
+import net.pistonmaster.stackanvil.blobcache.BlobStore;
 
-class BlobRequestsExample {
-    static BlobRequests session(Map<Long, byte[]> cache) {
-        return new BlobRequests(cache::containsKey, cache::get);
+class BlobStoreExample {
+    static BlobStore session(long maximumBytes) {
+        return new BlobStore(maximumBytes);
     }
 }
 ```
 
 ## Host responsibilities
 
-Use one event loop per session. Supply the hash function and storage callbacks. Use `BlobStore` to limit retained bytes. Pass `store::put` to `accept` after you receive the response.
+Use one event loop per session. Validate each payload before calling `put`. Handle a missing entry when `read` returns `null`.
 
 ## Run the tests
 

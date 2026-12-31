@@ -37,7 +37,7 @@ Use `ScoreboardRows.refresh` to clear previous owners before publishing renamed 
 
 Apply waypoint updates in order with `Waypoints`. Publish intermediate snapshots when an ID is removed and reused.
 
-Use `Sidebar` to track the active objective and `ChatHistory.preview` to lay out a notification. Append it only after the scene resolves.
+Use `ChatHistory.preview` to lay out a notification. Append it only after the scene resolves.
 
 Keep a queue per connection. Call `tick()` once per game tick. Apply each non-null step from `add` or `tick` to the current HUD. A null result keeps the current presentation.
 

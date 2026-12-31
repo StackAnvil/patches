@@ -33,6 +33,12 @@ final class RawTextTest {
     }
 
     @Test
+    void characterLabelsPadOneByteAndPreserveNonAsciiValues() {
+        assertEquals("  A", LanguageIntegerFormat.format("%3c", 0x141));
+        assertEquals("\uDCFF  ", LanguageIntegerFormat.format("%-3c", -1));
+    }
+
+    @Test
     void preservesTextAroundKeyBindings() {
         final var runs = InputKeys.split("Press :_input_key.jump: now");
         assertEquals(new InputKeys.Part("key.jump", true), runs.get(1));

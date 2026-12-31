@@ -20,6 +20,7 @@ package net.pistonmaster.stackanvil.jsonui;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.pistonmaster.cubeconverter.ui.UiDefinitions;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;

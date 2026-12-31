@@ -2,7 +2,7 @@
 
 Advance Bedrock emitters and compute particle transforms without a renderer.
 
-Use `ParticleCurves` for interpolation, `ParticleShapes` for sampling, `ParticleTimeline` for lifetime events and `ParticleCollision` for swept collisions. The host supplies expression inputs and candidate boxes.
+Use `ParticleShapes` for sampling, `ParticleTimeline` for lifetime events and `ParticleCollision` for swept collisions. The host supplies expression inputs and candidate boxes.
 
 ## Gradle setup
 

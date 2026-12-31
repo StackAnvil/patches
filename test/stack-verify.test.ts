@@ -236,7 +236,6 @@ test.each([
   "bedrock-actors",
   "bedrock-animation",
   "bedrock-chunks",
-  "bedrock-attributes",
   "bedrock-structures",
   "bedrock-dialogue",
   "bedrock-skins",

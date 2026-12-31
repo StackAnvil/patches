@@ -31,9 +31,9 @@ class CommandArgumentsExample {
 
 ## Host responsibilities
 
-Use `CommandTree` to index nodes by identity, determine which arguments can end an overload and match completion prefixes with or without a namespace.
+Use `CommandTree` to determine which arguments can end an overload and match completion prefixes with or without a namespace.
 
-Pass command text and the starting offset to `targetEnd`. Map invalid offsets to parser errors and filter completion candidates using `shouldSuggest`.
+Pass command text and the starting offset to `targetEnd`. Map invalid offsets to parser errors.
 
 ## Run the tests
 

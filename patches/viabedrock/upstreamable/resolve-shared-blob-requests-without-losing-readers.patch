@@ -49,16 +49,10 @@ index 331ac336da2c5633941e086123e3ca3b51597cfa..daeb058126691df23fe9db643fbe7e3c
          protocol.registerClientbound(ClientboundBedrockPackets.TRANSFER, ClientboundPackets26_4.TRANSFER, new PacketHandlers() {
              @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/BlobCache.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/BlobCache.java
-index 42d79f97a68694e5941eea35d5f39dbfe0cc39fa..15d91ae47303395bc793edca6fa075351093bd19 100644
+index 42d79f97a68694e5941eea35d5f39dbfe0cc39fa..367d4c566c02b5bc0f6b45e3095f5342e0e95342 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/BlobCache.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/BlobCache.java
-@@ -17,15 +17,12 @@
-  */
- package net.raphimc.viabedrock.protocol.storage;
- 
-+import net.pistonmaster.stackanvil.blobcache.BlobRequests;
-+
- import com.viaversion.viaversion.api.Via;
+@@ -21,11 +21,6 @@ import com.viaversion.viaversion.api.Via;
  import com.viaversion.viaversion.api.connection.StoredObject;
  import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -70,7 +64,7 @@ index 42d79f97a68694e5941eea35d5f39dbfe0cc39fa..15d91ae47303395bc793edca6fa07535
  import net.jpountz.xxhash.XXHash64;
  import net.jpountz.xxhash.XXHashFactory;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
-@@ -33,58 +30,42 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+@@ -33,58 +28,42 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.provider.BlobCacheProvider;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  
@@ -149,7 +143,7 @@ index 42d79f97a68694e5941eea35d5f39dbfe0cc39fa..15d91ae47303395bc793edca6fa07535
      }
  
      public boolean hasBlob(final long... hashes) {
-@@ -110,55 +91,7 @@ public class BlobCache extends StoredObject {
+@@ -110,55 +89,7 @@ public class BlobCache extends StoredObject {
      }
  
      public CompletableFuture<byte[]> getBlob(final boolean acknowledge, final long... hashes) {
@@ -206,6 +200,117 @@ index 42d79f97a68694e5941eea35d5f39dbfe0cc39fa..15d91ae47303395bc793edca6fa07535
      }
  
  }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/BlobRequests.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/BlobRequests.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b1b0bc1c6c77cf63453d2fd990d206bd7b9e422
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/BlobRequests.java
+@@ -0,0 +1,105 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import java.io.ByteArrayOutputStream;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.CompletableFuture;
++import java.util.function.BiConsumer;
++import java.util.function.LongFunction;
++import java.util.function.LongPredicate;
++import java.util.function.ToLongFunction;
++
++/** One event loop owns each session. The host owns storage and the content hash. */
++public final class BlobRequests {
++
++    private final Map<Long, CompletableFuture<byte[]>> pending = new HashMap<>();
++    private final List<Long> missing = new ArrayList<>();
++    private final List<Long> acked = new ArrayList<>();
++    private final LongPredicate present;
++    private final LongFunction<byte[]> load;
++
++    public BlobRequests(final LongPredicate present, final LongFunction<byte[]> load) {
++        this.present = present;
++        this.load = load;
++    }
++
++    public void flush(final BiConsumer<List<Long>, List<Long>> send) {
++        if (this.missing.isEmpty() && this.acked.isEmpty()) {
++            return;
++        }
++        final var misses = this.missing.subList(0, Math.min(1024, this.missing.size()));
++        final var hits = this.acked.subList(0, Math.min(1024, this.acked.size()));
++        send.accept(List.copyOf(misses), List.copyOf(hits));
++        misses.clear();
++        hits.clear();
++    }
++
++    public void accept(final Map<Long, byte[]> blobs, final ToLongFunction<byte[]> hashOf, final BiConsumer<Long, byte[]> store) {
++        // Validate the entire packet before waking any chunk readers.
++        blobs.forEach((hash, blob) -> {
++            if (!this.pending.containsKey(hash.longValue())) {
++                throw new IllegalStateException("Received unexpected blob: " + hash);
++            }
++            final long expectedHash = hashOf.applyAsLong(blob);
++            if (hash != expectedHash) {
++                throw new IllegalStateException("Received blob with unexpected hash: " + hash + " != " + expectedHash);
++            }
++        });
++        blobs.forEach((hash, blob) -> {
++            store.accept(hash, blob);
++            this.acked.add(hash.longValue());
++            this.pending.remove(hash.longValue()).complete(blob);
++        });
++    }
++
++    public CompletableFuture<byte[]> getBlob(final boolean acknowledge, final long... hashes) {
++        final List<CompletableFuture<byte[]>> waiting = new ArrayList<>();
++        for (long hash : hashes) {
++            if (this.present.test(hash)) {
++                waiting.add(CompletableFuture.completedFuture(this.load.apply(hash)));
++                if (acknowledge) {
++                    this.acked.add(hash);
++                }
++                continue;
++            }
++
++            // Each section can have many readers. Share the request, not a chain of callbacks.
++            CompletableFuture<byte[]> request = this.pending.get(hash);
++            if (request == null) {
++                request = new CompletableFuture<>();
++                this.pending.put(hash, request);
++                if (acknowledge) {
++                    this.missing.add(hash);
++                }
++            }
++            waiting.add(request);
++        }
++        return CompletableFuture.allOf(waiting.toArray(CompletableFuture[]::new)).thenApply(ignored -> {
++            final ByteArrayOutputStream output = new ByteArrayOutputStream();
++            for (final var part : waiting) {
++                output.writeBytes(part.join());
++            }
++            return output.toByteArray();
++        });
++    }
++
++}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BlobResponseTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlobResponseTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..73f87eaefb2731a092fdaeeabcbb6ae16e85bf48
@@ -364,6 +469,71 @@ index 0000000000000000000000000000000000000000..73f87eaefb2731a092fdaeeabcbb6ae1
 +
 +    private static long hash(final byte[] bytes) {
 +        return XXHashFactory.fastestInstance().hash64().hash(bytes, 0, bytes.length, 0);
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/BlobRequestsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/BlobRequestsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..58d201c93d7573b3f52f9166c28603961c397b0b
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/BlobRequestsTest.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import net.pistonmaster.stackanvil.blobcache.BlobStore;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BlobRequestsTest {
++
++    @Test
++    void evictionDuringRequestDoesNotLoseEarlierSections() {
++        final var store = new BlobStore(1);
++        store.put(1, new byte[]{1});
++        final var requests = new BlobRequests(store::contains, store::read);
++        final var reader = requests.getBlob(true, 1, 2);
++        requests.accept(Map.of(2L, new byte[]{2}), bytes -> bytes[0], store::put);
++        assertFalse(store.contains(1));
++        assertArrayEquals(new byte[]{1, 2}, reader.join());
++    }
++
++    @Test
++    void sharesMissesAndValidatesBeforeWakingAnyReader() {
++        final var store = new HashMap<Long, byte[]>();
++        final var requests = new BlobRequests(store::containsKey, store::get);
++        final var first = requests.getBlob(true, 1, 2, 1);
++        final var second = requests.getBlob(true, 2);
++        requests.flush((missing, hits) -> assertEquals(List.of(1L, 2L), missing));
++        assertThrows(IllegalStateException.class, () -> requests.accept(
++                Map.of(1L, new byte[]{1}, 2L, new byte[]{3}), bytes -> bytes[0], store::put));
++        assertTrue(store.isEmpty());
++        assertFalse(second.isDone());
++        requests.accept(Map.of(1L, new byte[]{1}, 2L, new byte[]{2}), bytes -> bytes[0], store::put);
++        assertArrayEquals(new byte[]{1, 2, 1}, first.join());
++        assertArrayEquals(new byte[]{2}, second.join());
 +    }
 +
 +}

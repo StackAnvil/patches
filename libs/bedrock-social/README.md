@@ -1,6 +1,6 @@
 # bedrock-social
 
-Load Xbox profiles, presence, friends, and requests.
+Read party destinations and provide account callbacks for social features.
 
 ## Gradle setup
 
@@ -19,17 +19,15 @@ dependencies {
 }
 ```
 
-## List friends
+## Read a party destination
 
 ```java
-import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import net.pistonmaster.stackanvil.social.BedrockSocialService;
-import net.pistonmaster.stackanvil.social.SocialAccount;
+import com.google.gson.JsonObject;
+import net.pistonmaster.stackanvil.social.BedrockPartyDestination;
 
 class SocialExample {
-    static CompletableFuture<List<BedrockSocialService.SocialUser>> friends(SocialAccount account) {
-        return BedrockSocialService.friends(account);
+    static BedrockPartyDestination destination(JsonObject lobby) {
+        return BedrockPartyDestination.parse(lobby);
     }
 }
 ```

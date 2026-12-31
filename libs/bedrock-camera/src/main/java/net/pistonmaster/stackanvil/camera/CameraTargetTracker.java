@@ -17,6 +17,7 @@
  */
 package net.pistonmaster.stackanvil.camera;
 
+import net.pistonmaster.cubeconverter.molang.BedrockTrigonometry;
 import net.pistonmaster.stackanvil.camera.CameraPose;
 import net.pistonmaster.stackanvil.camera.CameraPose.Quaternion;
 import net.pistonmaster.stackanvil.camera.CameraPose.Vector;

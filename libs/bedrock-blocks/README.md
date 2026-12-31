@@ -40,7 +40,7 @@ class BlockExample {
 
 ## Host responsibilities
 
-Supply neighboring states and a full-block predicate to `NeighborShapes`. Apply property renames in schema order with `StateUpgrades` and check secondary snow layers with `SecondaryPlant`.
+Supply neighboring states and a full-block predicate to `NeighborShapes`. Check secondary snow layers with `SecondaryPlant`.
 
 Decode component data and map each block state to its geometry. Supply block coordinates for random offsets. Use the complete list of collision boxes for physics. The primary bounds describe only one box.
 

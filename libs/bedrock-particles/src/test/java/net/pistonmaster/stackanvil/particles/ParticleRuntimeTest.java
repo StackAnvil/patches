@@ -41,11 +41,4 @@ class ParticleRuntimeTest {
         assertEquals(1F, end.x, .001F);
         assertEquals(-2F, velocity.x);
     }
-
-    @Test
-    void linearNodesInterpolateInsideTheAuthoredRange() {
-        var curve = ParticleCurves.<Float>simple("linear", time -> time, ignored -> 2F,
-                List.of(ignored -> 1F, ignored -> 3F));
-        assertEquals(1.5F, curve.sample(.5F));
-    }
 }

@@ -29,6 +29,5 @@ final class CommandArgumentsTest {
         assertThrows(CommandArguments.InvalidTarget.class, () -> CommandArguments.targetEnd("@e[", 0));
         assertTrue(CommandArguments.range("!..2").contains(3));
         assertFalse(CommandArguments.range("!..2").contains(-1));
-        assertTrue(CommandArguments.shouldSuggest("sword", "iron_sword"));
     }
 }

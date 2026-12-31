@@ -21,6 +21,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import java.util.Map;
 import java.util.function.Function;
+import net.pistonmaster.cubeconverter.ui.UiExpressions;
 
 /** Client scanner recovery for CubeConverter UI expressions. */
 public final class NativeUiExpressions {
