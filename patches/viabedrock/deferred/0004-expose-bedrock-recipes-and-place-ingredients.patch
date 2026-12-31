@@ -185,6 +185,11 @@ an unlocked smoker recipe after kelp was removed. A second selection
 cleared both. Publish a display-only ingredient when the selected
 recipe has no source. Keep preview state out of inventory transactions.
 
+Protocol 2259 CraftingData can replace the catalog while a workbench
+is open. Recompute its output as well as the player grid on every
+catalog update. Otherwise the result from a removed recipe can stay
+visible until the next ingredient change.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d8a6ed8e3e047680756f1058ffd77fbc625483a1
@@ -4226,7 +4231,7 @@ index 1a27aed01c112534554002edfd8ac58528547e21..b983d2d2f302d30bb164018b689a32f0
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 0d51956f7e2e68292010414a996a52e6b4c2ad48..5a2107756b1a293dc9209dfb38beedd7c6dd4361 100644
+index 0d51956f7e2e68292010414a996a52e6b4c2ad48..878d47ee45d7d3474c0a4f264240ce9ff0f96b92 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -20,6 +20,7 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -4386,12 +4391,15 @@ index 0d51956f7e2e68292010414a996a52e6b4c2ad48..5a2107756b1a293dc9209dfb38beedd7
          protocol.registerClientbound(
                  ClientboundBedrockPackets.CRAFTING_DATA,
                  null,
-@@ -649,7 +731,48 @@ public final class InventoryPackets {
+@@ -649,7 +731,51 @@ public final class InventoryPackets {
                      final CraftingDataReader.Data data = CraftingDataReader.read(wrapper);
                      tracker.updateCraftingDataList(data.recipes(), data.clearRecipes());
                      tracker.updateBrewingReagents(data.brewingReagents(), data.clearRecipes());
-+                    wrapper.user().get(InventoryTracker.class).getInventoryContainer()
-+                            .refreshCraftingOutput();
++                    final InventoryTracker inventory = wrapper.user().get(InventoryTracker.class);
++                    inventory.getInventoryContainer().refreshCraftingOutput();
++                    if (inventory.getCurrentContainer() instanceof CraftingTableContainer table) {
++                        table.refreshOutput();
++                    }
                      tracker.sendJavaUpdateRecipes(wrapper.user());
 +                    NativeCookingUiState.sendUpdate(wrapper.user());
 +                });
@@ -4435,7 +4443,7 @@ index 0d51956f7e2e68292010414a996a52e6b4c2ad48..5a2107756b1a293dc9209dfb38beedd7
                  });
          protocol.registerClientbound(
                  ClientboundBedrockPackets.CONTAINER_SET_DATA,
-@@ -767,6 +890,46 @@ public final class InventoryPackets {
+@@ -767,6 +893,46 @@ public final class InventoryPackets {
                  ServerboundPackets26_3.CONTAINER_CLICK,
                  null,
                  ContainerPackets::handleClick);
@@ -18659,6 +18667,46 @@ index 97e721aa0a7a4bf4b26c2289839c133cee20fd5b..f7a585cd8c8b5485824321882cf0f29e
 +    }
 +
  }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/WorkbenchGridSlotPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/WorkbenchGridSlotPacketTest.java
+index 3d0644d76a9aabc5fbd854e517fd80d14708b3c9..5f7afcbd23a56473576625255c947ef2e9391fb7 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/WorkbenchGridSlotPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/WorkbenchGridSlotPacketTest.java
+@@ -101,6 +101,35 @@ class WorkbenchGridSlotPacketTest {
+         }
+     }
+ 
++    @Test
++    void clearingRecipesRemovesTheOpenWorkbenchResultWithoutMovingTheLog() throws Exception {
++        try (Fixture f = new Fixture()) {
++            final CraftingTableContainer table = new CraftingTableContainer(f.user, (byte) 5, null, null);
++            f.inventory.setCurrentContainer(table);
++            table.setItem(32, item(OAK_LOG, 1, 60));
++            table.setItem(50, item(PLANKS, 4, 0));
++            assertEquals(PLANKS, table.getJavaItems()[0].identifier());
++            f.sent.clear();
++
++            // Empty recipe, brewing and material lists followed by the clear flag.
++            final ByteBuf input = Unpooled.buffer().writeZero(11).writeBoolean(true);
++            try {
++                f.protocol.clientbound(new PacketWrapperImpl(ClientboundBedrockPackets.CRAFTING_DATA, input, f.user));
++                assertFalse(input.isReadable());
++            } finally {
++                input.release();
++            }
++
++            assertTrue(table.getItem(50).isEmpty());
++            final var update = f.sent.stream().filter(packet -> packet.getPacketType() == ClientboundPackets26_4.CONTAINER_SET_CONTENT
++                    && packet.get(Types.VAR_INT, 0) == 5).findFirst().orElseThrow();
++            final Item[] java = update.get(VersionedTypes.V26_4.itemArray, 0);
++            assertEquals(0, java[0].amount());
++            assertEquals(OAK_LOG, java[1].identifier());
++            assertEquals(60, table.getItem(32).netId());
++        }
++    }
++
+     @Test
+     void closedWorkbenchGridClearDoesNotWriteThePlayerMenu() throws Exception {
+         try (Fixture f = new Fixture()) {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/item/BedrockRecipeBlockResultTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/item/BedrockRecipeBlockResultTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..764f28e5caf9bf454f940054fcd1f0f023bcb6c4
