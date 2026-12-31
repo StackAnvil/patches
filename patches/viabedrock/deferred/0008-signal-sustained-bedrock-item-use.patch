@@ -68,6 +68,11 @@ event. Injected wheat events on an idle player still showed crumbs
 in the native side camera. Use the initial attachment factors from
 0x143779ce0 with the player box when dimensions are absent.
 
+Bedrock 1.26.70.3 sent one attempt without StartUsingItem at full
+hunger on Normal and Hard. It started eating on Peaceful. A held
+restart can straddle a difficulty or hunger update, so check the
+current admission rules and food variant before restarting FEED.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index abd7b2387862fe913c2384478f2f401067fc98f5..1ef9a33905df02402ce8f18894a8371709b70eec 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -449,7 +454,7 @@ index e05ce32da52b921571bc2df2f79cf58c3abda812..7e25fefb3f0b2f78c1501922fea35c82
              return feet.add(0F, height, 0F);
          }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..10c63dc0f7c427d67f7f133634ef344f50782d09 100644
+index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd77824e07e08d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -52,16 +52,20 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -611,9 +616,8 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..10c63dc0f7c427d67f7f133634ef344f
 +                                    : BedrockProtocol.MAPPINGS.getBedrockItemTags().getOrDefault(itemIdentifier, Set.of()));
 +            final int feedData = usedItem.identifier() << 16 | usedItem.data() & 0xFFFF;
 +            if (food.food() && startUsingItem && clientPlayer.foodUseFeed().active()) {
-+                // Java finishes eating locally and restarts in the same tick, before the server's CompletedUsingItem,
-+                // and the server ignores that start. Native sends its restart right after the completion, built from
-+                // the hand the completion left, so hold this start and build it then.
++                // Java can restart before the server confirms the previous use. Wait for the updated
++                // stack, then recheck admission because eating can fill hunger or difficulty can change.
 +                wrapper.cancel();
 +                final var transactionType = inventoryTransactionRewriter.getInventoryTransactionType();
 +                final var user = wrapper.user();
@@ -621,7 +625,8 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..10c63dc0f7c427d67f7f133634ef344f
 +                    final BedrockItem current = hand == InteractionHand.OFF_HAND
 +                            ? inventoryTracker.getOffhandContainer().getItem(0)
 +                            : inventoryContainer.getSelectedHotbarItem();
-+                    if (current.isEmpty() || current.identifier() != usedItem.identifier()) {
++                    if (current.isEmpty() || current.identifier() != usedItem.identifier() || current.data() != (feedData & 0xFFFF)
++                            || !canStartFoodUse(clientPlayer, food, user.get(GameSessionStorage.class))) {
 +                        return;
 +                    }
 +                    final BedrockInventoryTransaction restartTransaction = beginItemUse(clientPlayer, hand,
@@ -1540,10 +1545,10 @@ index 0000000000000000000000000000000000000000..6123814c4a44a57db5248774d5a5901b
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..78dd26d6ed33b94de259a1bb6ed631517081b4e7
+index 0000000000000000000000000000000000000000..6b43765c405474286c5682eb88eaee9d2a71f6fc
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,237 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1664,6 +1669,73 @@ index 0000000000000000000000000000000000000000..78dd26d6ed33b94de259a1bb6ed63151
 +
 +    @Test
 +    void confirmedDifficultyAndComponentUseAdmitFoodWithoutConsumingInventory() throws Exception {
++        final var fixture = foodFixture();
++        try (var packets = mockStatic(PacketFactory.class)) {
++            final Difficulty[] difficulties = {Difficulty.Normal, Difficulty.Peaceful, Difficulty.Normal, Difficulty.Normal};
++            for (int index = 0; index < difficulties.length; index++) {
++                final Difficulty difficulty = difficulties[index];
++                final boolean useModifiers = index == 3;
++                fixture.entities.getClientPlayer().authInputData().clear();
++                // Each attempt is a fresh use; a start during an unfinished server use waits for its completion.
++                fixture.entities.getClientPlayer().foodUseFeed().stop();
++                when(fixture.items.foodProperties(fixture.held)).thenReturn(new ItemFoodProperties(true, false, useModifiers, 0, 0F, "none"));
++                final var update = Unpooled.buffer();
++                final var input = Unpooled.buffer();
++                try {
++                    BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(update, difficulty.getValue());
++                    fixture.protocol.clientbound(new PacketWrapperImpl(ClientboundBedrockPackets.SET_DIFFICULTY, update, fixture.user));
++                    Types.VAR_INT.writePrimitive(input, InteractionHand.MAIN_HAND.ordinal());
++                    Types.VAR_INT.writePrimitive(input, 1);
++                    input.writeFloat(0F).writeFloat(0F);
++                    final var packet = new PacketWrapperImpl(ServerboundPackets26_3.USE_ITEM, input, fixture.user);
++                    fixture.protocol.translate(packet);
++                    assertFalse(packet.isCancelled());
++                    if (!packet.isCancelled()) {
++                        final var transaction = packet.get(fixture.transactions.getInventoryTransactionType(), 0);
++                        final var use = assertInstanceOf(InventoryTransactionData.UseItemTransactionData.class, transaction.transactionData());
++                        assertEquals(8, use.itemInHand().amount());
++                    }
++                    assertEquals(8, fixture.held.amount());
++                    assertEquals(difficulty == Difficulty.Peaceful || useModifiers, fixture.entities.getClientPlayer().authInputData().contains(PlayerAuthInputData.StartUsingItem));
++                    assertFalse(input.isReadable());
++                } finally {
++                    update.release();
++                    input.release();
++                }
++            }
++            packets.verifyNoInteractions();
++        }
++    }
++
++    @Test
++    void queuedUseStopsWhenPeacefulEndsAtFullHunger() throws Exception {
++        final var fixture = foodFixture();
++        final var player = fixture.entities.getClientPlayer();
++        final var session = fixture.user.get(GameSessionStorage.class);
++        session.setDifficulty(Difficulty.Peaceful);
++        player.foodUseFeed().start(fixture.held.identifier() << 16);
++        final var input = Unpooled.buffer();
++        try (var packets = mockStatic(PacketFactory.class)) {
++            Types.VAR_INT.writePrimitive(input, InteractionHand.MAIN_HAND.ordinal());
++            Types.VAR_INT.writePrimitive(input, 2);
++            input.writeFloat(0F).writeFloat(0F);
++            final var packet = new PacketWrapperImpl(ServerboundPackets26_3.USE_ITEM, input, fixture.user);
++            fixture.protocol.translate(packet);
++            assertTrue(packet.isCancelled());
++            assertFalse(player.foodUseFeed().complete(fixture.held.identifier()));
++            session.setDifficulty(Difficulty.Normal);
++            final Runnable restart = player.foodUseFeed().takeQueuedRestart();
++            assertNotNull(restart);
++            restart.run();
++            assertFalse(player.foodUseFeed().active());
++            assertFalse(player.authInputData().contains(PlayerAuthInputData.StartUsingItem));
++            packets.verifyNoInteractions();
++        } finally {
++            input.release();
++        }
++    }
++
++    private static FoodFixture foodFixture() {
 +        final Map<Class<?>, Object> stores = new HashMap<>();
 +        final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
 +                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> method.getName().equals("get") ? stores.get(args[0]) : null);
@@ -1687,41 +1759,11 @@ index 0000000000000000000000000000000000000000..78dd26d6ed33b94de259a1bb6ed63151
 +        final var transactions = new InventoryTransactionRewriter(user);
 +        stores.put(InventoryTransactionRewriter.class, transactions);
 +        final var protocol = new TestProtocol();
-+        try (var packets = mockStatic(PacketFactory.class)) {
-+            final Difficulty[] difficulties = {Difficulty.Normal, Difficulty.Peaceful, Difficulty.Normal, Difficulty.Normal};
-+            for (int index = 0; index < difficulties.length; index++) {
-+                final Difficulty difficulty = difficulties[index];
-+                final boolean useModifiers = index == 3;
-+                entities.getClientPlayer().authInputData().clear();
-+                // Each attempt is a fresh use; a start during an unfinished server use waits for its completion.
-+                entities.getClientPlayer().foodUseFeed().stop();
-+                when(items.foodProperties(held)).thenReturn(new ItemFoodProperties(true, false, useModifiers, 0, 0F, "none"));
-+                final var update = Unpooled.buffer();
-+                final var input = Unpooled.buffer();
-+                try {
-+                    BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(update, difficulty.getValue());
-+                    protocol.clientbound(new PacketWrapperImpl(ClientboundBedrockPackets.SET_DIFFICULTY, update, user));
-+                    Types.VAR_INT.writePrimitive(input, InteractionHand.MAIN_HAND.ordinal());
-+                    Types.VAR_INT.writePrimitive(input, 1);
-+                    input.writeFloat(0F).writeFloat(0F);
-+                    final var packet = new PacketWrapperImpl(ServerboundPackets26_3.USE_ITEM, input, user);
-+                    protocol.translate(packet);
-+                    assertFalse(packet.isCancelled());
-+                    if (!packet.isCancelled()) {
-+                        final var transaction = packet.get(transactions.getInventoryTransactionType(), 0);
-+                        final var use = assertInstanceOf(InventoryTransactionData.UseItemTransactionData.class, transaction.transactionData());
-+                        assertEquals(8, use.itemInHand().amount());
-+                    }
-+                    assertEquals(8, held.amount());
-+                    assertEquals(difficulty == Difficulty.Peaceful || useModifiers, entities.getClientPlayer().authInputData().contains(PlayerAuthInputData.StartUsingItem));
-+                    assertFalse(input.isReadable());
-+                } finally {
-+                    update.release();
-+                    input.release();
-+                }
-+            }
-+            packets.verifyNoInteractions();
-+        }
++        return new FoodFixture(user, entities, held, items, transactions, protocol);
++    }
++
++    private record FoodFixture(UserConnection user, EntityTracker entities, BedrockItem held, ItemRewriter items,
++                               InventoryTransactionRewriter transactions, TestProtocol protocol) {
 +    }
 +
 +    private static final class TestProtocol extends BedrockProtocol {
