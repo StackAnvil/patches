@@ -1,14 +1,15 @@
-Use the server's aim-assist settings to select visible blocks in the
-translated world. Sample the player and held item on the client thread.
-Share the selected point only with the connection that owns the view.
+Use the server's aim-assist settings to rank visible blocks and actors.
+Send the selected point to the input writer and use it for the local
+pick. Verify the connection, actor lifetime, reach and visibility before
+returning an assisted hit.
 
-The regression test switches from angle to distance mode and removes
-the floor. A local NetherNet comparison used third-person and free
-cameras on Bedrock 1.26.70.3 and Java 26.4.1. Both clients selected
-the same floor cells, released them on clear and hit the centered
-adult cow after each clear. The test covered 320 settled player inputs
-per camera on each client.
+Tests switch between a cow and a stone floor, then remove the floor.
+Local NetherNet comparisons on Bedrock 1.26.70.3 and Java 26.4.1 check
+the selected block face, attack coordinates, server damage and misses.
+An excluded wall blocked the cow. Clearing assistance restored ordinary
+picking. A wider preset selected an off-center cow over an excluded floor.
 
-Actor ranking, native block tags, debug target cycling and pointer
-steering still need separate comparisons. Translated block shapes
-can differ from the original selection boxes.
+The comparison uses a single adult cow and full blocks. Native tag and
+family exclusions, multipart actors, liquids, debug cycling and control
+scheme differences still need checks. Translated block shapes can differ
+from native selection boxes.
