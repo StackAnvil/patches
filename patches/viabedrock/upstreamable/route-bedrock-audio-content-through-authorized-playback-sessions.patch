@@ -1,0 +1,899 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:58:26 +0100
+Subject: [PATCH] Route Bedrock audio content through authorized playback
+ sessions
+
+Protocol 2259 uses two signed fields, a named mode and a nested
+PlaySound in packet 359. Resolve only exact :music IDs locally.
+Bedrock 1.26.70.3 takes the signed path at 0x145c81a50 when either
+field is present. A failed grant cannot fall back to a sound name.
+
+Give a trusted platform provider a session on initial spawn. Use its
+explicit registration batches as the trigger for 360. Coalesce by
+content ID like the receiver at 0x146a99ec0 and limit each packet
+to 64 entries. The original platform producer is unconfirmed.
+
+Only track discs request 362 at 0x141a6d4e0. Consume matching IDs
+before handling 363, including Pending. Use ConcurrentMusic for
+online playback at 0x141a6cd10. Bound retries to one pass and retire
+requests on replacement, cancellation, lost authorization or removal.
+
+Keep online access disabled without an authorized service. Test the
+wire format and playback calls using silent fixtures. A local BDS
+1.26.71.1 session received a synthetic registration and returned two
+NotFound responses before the queue reached its local selection.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index ef058c4fbbc1bcb90ab7b9f3a03655803bd8388c..cb967b898056dfc6d29e3a2bd4d8e82f9589a38d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -128,6 +128,7 @@ public class BedrockProtocol
+         InventoryPackets.register(this);
+         NpcDialoguePackets.register(this);
+         DataDrivenUiPackets.register(this);
++        AudioContentPackets.register(this);
+         WorldEffectPackets.register(this);
+         UnhandledPackets.register(this);
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+index 69ccc9bfed2765c8df7879d928f552494b25160e..c0d89172538e31108e9655173d9d4ed968fbd148 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+@@ -199,6 +199,7 @@ public enum ClientboundBedrockPackets implements ClientboundPacketType {
+     SET_PASSENGER_OF_BLOCK(MinecraftPacketIds.SetPassengerOfBlockPacket.getValue()),
+     MUSIC_PLAYBACK_FAILURE(MinecraftPacketIds.ClientboundMusicPlaybackFailure.getValue()),
+     PLAY_AUDIO_CONTENT(MinecraftPacketIds.ClientboundPlayAudioContent.getValue()),
++    ONLINE_MUSIC_PLAYBACK_RESPONSE(MinecraftPacketIds.ClientboundOnlineMusicPlaybackResponse.getValue()),
+     UPDATE_SOUND_DATA(MinecraftPacketIds.ClientboundUpdateSoundDataPacket.getValue()),
+     CAMERA_AIM_ASSIST_ACTOR_PRIORITY(MinecraftPacketIds.CameraAimAssistActorPriority.getValue()),
+     CONTROL_SCHEME_SET(MinecraftPacketIds.ClientboundControlSchemeSetPacket.getValue()),
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
+index ce1e727afec80061d65049e12fcfd895b9d5ddbd..fca87c9d6e710e67a3669233ae4d5a737877f3e8 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
+@@ -103,6 +103,8 @@ public enum ServerboundBedrockPackets implements ServerboundPacketType {
+     PLAYER_LOCATION(MinecraftPacketIds.PlayerLocation.getValue()),
+     DATA_STORE(MinecraftPacketIds.ServerboundDataStorePacket.getValue()),
+     DATA_DRIVEN_SCREEN_CLOSED(MinecraftPacketIds.ServerboundDataDrivenScreenClosedPacket.getValue()),
++    REGISTER_AUDIO_CONTENT(MinecraftPacketIds.ServerboundRegisterAudioContent.getValue()),
++    REQUEST_ONLINE_MUSIC_PLAYBACK(MinecraftPacketIds.ServerboundRequestOnlineMusicPlayback.getValue()),
+     PARTY_DESTINATION_COOKIE_RESPONSE(MinecraftPacketIds.PartyDestinationCookieResponse.getValue()),
+     MATCHMAKING_CANCEL(MinecraftPacketIds.ServerboundMatchmakingCancel.getValue());
+     //STONECUTTER_SET_RECIPE(MinecraftPacketIds.ServerboundStonecutterSetRecipePacket.getValue());
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/AudioContentPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/AudioContentPackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5a478e62c032bd09c634b0c341d680f2ab8c0b0
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/AudioContentPackets.java
+@@ -0,0 +1,92 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import java.nio.charset.StandardCharsets;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.AudioContentPlaybackType;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MusicPlaybackState;
++import net.raphimc.viabedrock.protocol.model.PlaySound;
++import net.raphimc.viabedrock.protocol.storage.AudioContentSession;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++public final class AudioContentPackets {
++
++    private AudioContentPackets() {
++    }
++
++    public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.PLAY_AUDIO_CONTENT, null, wrapper -> handle(wrapper, true));
++        protocol.registerClientbound(ClientboundBedrockPackets.ONLINE_MUSIC_PLAYBACK_RESPONSE, null, wrapper -> handle(wrapper, false));
++    }
++
++    private static void handle(final PacketWrapper wrapper, final boolean play) {
++        wrapper.cancel();
++        final AudioContentSession session = wrapper.user().get(AudioContentSession.class);
++        if (session == null) {
++            return;
++        }
++        final ByteBuf data = Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
++        try {
++            if (play) {
++                final String metadata = field(data);
++                final String playback = field(data);
++                final AudioContentPlaybackType mode = AudioContentPlaybackType.getByName(BedrockTypes.STRING.read(data));
++                final PlaySound sound = PlaySound.TYPE.read(data);
++                if (mode != null && !data.isReadable() && !sound.name().isBlank() && Float.isFinite(sound.volume())
++                        && Float.isFinite(sound.pitch()) && validTime(sound.playbackPosition()) && validTime(sound.startDelay())) {
++                    session.play(metadata, playback, mode, sound);
++                }
++            } else {
++                final int id = data.readIntLE();
++                final MusicPlaybackState state = MusicPlaybackState.getByName(BedrockTypes.STRING.read(data));
++                final String metadata = field(data);
++                final String playback = field(data);
++                if (state != null && !data.isReadable()) {
++                    session.respond(id, state, metadata, playback);
++                }
++            }
++        } catch (final IllegalArgumentException | IndexOutOfBoundsException ignored) {
++            // Reject malformed content without logging signed data.
++        } finally {
++            data.release();
++        }
++    }
++
++    private static String field(final ByteBuf data) {
++        final int length = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(data);
++        if (length < 0 || length > 32768 || length > data.readableBytes()) {
++            throw new IllegalArgumentException("Invalid signed content length");
++        }
++        final String value = data.readCharSequence(length, StandardCharsets.US_ASCII).toString();
++        if (value.chars().anyMatch(c -> c <= 32 || c >= 127)) {
++            throw new IllegalArgumentException("Invalid signed content encoding");
++        }
++        return value;
++    }
++
++    private static boolean validTime(final Float seconds) {
++        return seconds == null || Float.isFinite(seconds) && seconds >= 0;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
+index ecc50065689c69eabd6c3d838f47fc32932e07f4..03fa1d4b239beca32e398a5678c4aa7cfabf2959 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
+@@ -188,8 +188,10 @@ public final class ChatPackets {
+         wrapper.cancel();
+         final UserConnection user = wrapper.user();
+         final var texts = user.get(ResourcePackStorage.class).getTexts();
++        final AudioContentSession audio = user.get(AudioContentSession.class);
++        final var restrictions = audio == null ? null : audio.restrictions();
+         final var messages = MusicPlaybackFailures.messages(wrapper.read(Types.REMAINING_BYTES), texts,
+-                ViaBedrock.getPlatform().musicPlaybackRestrictions(user));
++                restrictions != null ? restrictions : ViaBedrock.getPlatform().musicPlaybackRestrictions(user));
+         if (messages.isEmpty()) {
+             return;
+         }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index d36616170ae9210a645d7ec5fa4e6dbf8e455e03..b7d6c2beddd923e89afa98e8afe29095aecf8aff 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -65,6 +65,7 @@ import net.raphimc.viabedrock.protocol.model.DimensionDefinition;
+ import net.raphimc.viabedrock.protocol.model.*;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.provider.AudioContentProvider;
+ import net.raphimc.viabedrock.protocol.provider.PurchaseReceiptProvider;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -186,6 +187,7 @@ public final class JoinPackets {
+                     setLocalPlayerAsInitialized.write(BedrockTypes.UNSIGNED_VAR_LONG, clientPlayer.runtimeId()); // entity runtime id
+                     setLocalPlayerAsInitialized.sendToServer(BedrockProtocol.class);
+                     PurchaseReceipts.send(wrapper.user(), Via.getManager().getProviders().get(PurchaseReceiptProvider.class));
++                    AudioContentSession.start(wrapper.user(), Via.getManager().getProviders().get(AudioContentProvider.class));
+                 } else {
+                     wrapper.setPacketType(ClientboundPackets26_4.DISCONNECT);
+                     writePlayStatusKickMessage(wrapper, status);
+@@ -212,6 +214,10 @@ public final class JoinPackets {
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.START_GAME,
+             State.CONFIGURATION, (PacketHandler) wrapper -> {
+                 wrapper.cancel();
++                final AudioContentSession previous = wrapper.user().get(AudioContentSession.class);
++                if (previous != null) {
++                    previous.onRemove();
++                }
+                 final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
+                 ResourcePackStorage resourcePackStorage = wrapper.user().get(ResourcePackStorage.class);
+                 if (resourcePackStorage == null) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+index 48b9ce3c58273609e6051f8f6f45f0b925dba3fb..192b4fbaeb610d7edef4798792a82fc01f443a64 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+@@ -26,7 +26,6 @@ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ public final class UnhandledPackets {
+ 
+     public static void register(final BedrockProtocol protocol) {
+-        protocol.cancelClientbound(ClientboundBedrockPackets.PLAY_AUDIO_CONTENT); // Signed audio content requires the Bedrock content service
+         protocol.cancelClientbound(ClientboundBedrockPackets.ATTRIBUTE_LAYER_SYNC); // The native client only marks it handled
+         protocol.cancelClientbound(ClientboundBedrockPackets.TEXTURE_SHIFT); // The retail client never reads the payload
+         protocol.cancelClientbound(ClientboundBedrockPackets.GRAPHICS_OVERRIDE_PARAMETER); // Vibrant Visuals parameters have no Java renderer
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/AudioContentProvider.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/AudioContentProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd7b99af5e7cb0753ae2d4e47ed9196cfd156e1f
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/AudioContentProvider.java
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.provider;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.platform.providers.Provider;
++import java.util.UUID;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform.MusicPlaybackRestrictions;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.AudioContentPlaybackType;
++import net.raphimc.viabedrock.protocol.model.PlaySound;
++import net.raphimc.viabedrock.protocol.storage.AudioContentSession;
++
++/** Supply a new service only for a trusted endpoint and an authorized account. */
++public interface AudioContentProvider extends Provider {
++
++    Service open(UserConnection user);
++
++    interface Service {
++
++        /** Submit approved registrations and disc selections on the connection thread. */
++        void ready(AudioContentSession session);
++
++        /** Recheck the account and destination before releasing registrations or playing content. */
++        boolean authorized();
++
++        MusicPlaybackRestrictions restrictions();
++
++        boolean playLocal(UUID id, AudioContentPlaybackType mode, PlaySound sound);
++
++        /** Validate both fields and entitlements before playing. Never treat a field as a URL. */
++        boolean playSigned(String metadata, String playback, AudioContentPlaybackType mode, PlaySound sound);
++
++        boolean playDisc(String event);
++
++        void failed(String event);
++
++        void close();
++
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/AudioContentSession.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/AudioContentSession.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac48580278901e46c434b6bc36b624c323d3b894
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/AudioContentSession.java
+@@ -0,0 +1,308 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform.MusicPlaybackRestrictions;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.AudioContentPlaybackType;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MusicPlaybackState;
++import net.raphimc.viabedrock.protocol.model.PlaySound;
++import net.raphimc.viabedrock.protocol.provider.AudioContentProvider;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++/** Connection-thread state for a single authorized playback service. */
++public final class AudioContentSession implements StorableObject {
++
++    private final UserConnection user;
++    private final AuthData account;
++    private final AudioContentProvider.Service service;
++    private final Map<UUID, Registration> queued = new LinkedHashMap<>();
++    private final Map<Integer, Selection> requests = new HashMap<>();
++    private int counter;
++    private boolean closed;
++
++    private AudioContentSession(final UserConnection user, final AudioContentProvider.Service service, final int counter) {
++        this.user = user;
++        this.account = user.get(AuthData.class);
++        this.service = service;
++        this.counter = counter;
++    }
++
++    public static void start(final UserConnection user, final AudioContentProvider provider) {
++        final AudioContentSession previous = user.get(AudioContentSession.class);
++        if (previous != null) {
++            previous.onRemove();
++        }
++        if (provider == null || !user.getChannel().isActive() || user.isPendingDisconnect()) {
++            return;
++        }
++        try {
++            final AudioContentProvider.Service service = provider.open(user);
++            if (service != null) {
++                final AudioContentSession session = new AudioContentSession(user, service, previous == null ? 0 : previous.counter);
++                user.put(session);
++                if (session.active()) {
++                    service.ready(session);
++                    session.flush();
++                }
++            }
++        } catch (final RuntimeException ignored) {
++            // A service error must not expose signed fields or interrupt login.
++            final AudioContentSession session = user.get(AudioContentSession.class);
++            if (session != null) {
++                session.onRemove();
++            }
++        }
++    }
++
++    public MusicPlaybackRestrictions restrictions() {
++        if (this.active()) {
++            try {
++                return this.service.restrictions();
++            } catch (final RuntimeException ignored) {
++                this.onRemove();
++            }
++        }
++        return null;
++    }
++
++    private boolean online() {
++        final MusicPlaybackRestrictions limits = this.restrictions();
++        return limits != null && !limits.offline() && !limits.onlineAudioDisabled() && !limits.cellularDataDisabled();
++    }
++
++    private boolean active() {
++        if (this.closed) {
++            return false;
++        }
++        try {
++            if (this.user.get(AudioContentSession.class) == this && this.user.get(AuthData.class) == this.account
++                    && this.user.getChannel().isActive() && !this.user.isPendingDisconnect() && this.service.authorized()) {
++                return !this.closed;
++            }
++        } catch (final RuntimeException ignored) {
++            // Losing access invalidates outstanding grants.
++        }
++        this.onRemove();
++        return false;
++    }
++
++    @Override
++    public void onRemove() {
++        if (this.closed) {
++            return;
++        }
++        this.closed = true;
++        this.queued.clear();
++        this.requests.clear();
++        try {
++            this.service.close();
++        } catch (final RuntimeException ignored) {
++            // The session has already been detached.
++        }
++    }
++
++    /** Coalesce updates by content ID until the platform finishes its current registration batch. */
++    public boolean register(final UUID id, final String metadata, final String server, final String playback) {
++        if (id == null || id.equals(new UUID(0, 0)) || !signedField(metadata) || !signedField(server)
++                || !signedField(playback) || !this.online()) {
++            return false;
++        }
++        this.queued.put(id, new Registration(id, metadata, server, playback));
++        return true;
++    }
++
++    public void flush() {
++        while (!this.queued.isEmpty()) {
++            if (!this.online()) {
++                this.queued.clear();
++                return;
++            }
++            final List<Registration> batch = this.queued.values().stream().limit(64).toList();
++            final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.REGISTER_AUDIO_CONTENT, this.user);
++            packet.write(BedrockTypes.UNSIGNED_VAR_INT, batch.size());
++            for (final Registration entry : batch) {
++                packet.write(BedrockTypes.STRING, entry.id.toString());
++                packet.write(BedrockTypes.STRING, entry.metadata);
++                packet.write(BedrockTypes.STRING, entry.server);
++                packet.write(BedrockTypes.STRING, entry.playback);
++                this.queued.remove(entry.id);
++            }
++            packet.sendToServer(BedrockProtocol.class);
++        }
++    }
++
++    public void play(final String metadata, final String playback, final AudioContentPlaybackType mode, final PlaySound sound) {
++        if (this.active() && !this.resolve(metadata, playback, mode, sound)) {
++            this.failed(sound.name());
++        }
++    }
++
++    private boolean resolve(final String metadata, final String playback, final AudioContentPlaybackType mode, final PlaySound sound) {
++        try {
++            if (!metadata.isEmpty() || !playback.isEmpty()) {
++                return this.online() && this.service.playSigned(metadata, playback, mode, sound);
++            }
++            final String event = sound.name();
++            if (!event.endsWith(":music")) {
++                return false;
++            }
++            final String prefix = event.substring(0, event.length() - 6);
++            final UUID id = prefix.length() == 32 ? new UUID(Long.parseUnsignedLong(prefix, 0, 16, 16),
++                    Long.parseUnsignedLong(prefix, 16, 32, 16)) : UUID.fromString(prefix);
++            final String canonical = id.toString();
++            return !id.equals(new UUID(0, 0)) && (prefix.equals(canonical) || prefix.equals(canonical.replace("-", "")))
++                    && this.service.playLocal(id, mode, sound);
++        } catch (final RuntimeException ignored) {
++            return false;
++        }
++    }
++
++    private void failed(final String event) {
++        if (this.active()) {
++            try {
++                this.service.failed(event);
++            } catch (final RuntimeException ignored) {
++                this.onRemove();
++            }
++        }
++    }
++
++    /** Select a disc in an independent queue. A new selection supersedes its earlier request. */
++    public boolean select(final long queue, final List<Disc> discs, final int index) {
++        if (index < 0 || index >= discs.size() || !this.active()) {
++            return false;
++        }
++        for (final Disc disc : discs) {
++            if (disc == null || disc.item == null || disc.item.isBlank() || disc.event == null || disc.event.isBlank()
++                    || disc.event.getBytes(StandardCharsets.UTF_8).length > 256) {
++                return false;
++            }
++        }
++        this.cancel(queue);
++        return this.advance(new Selection(queue, List.copyOf(discs), index));
++    }
++
++    public void cancel(final long queue) {
++        this.requests.values().removeIf(selection -> selection.queue == queue);
++    }
++
++    private boolean advance(final Selection selection) {
++        while (selection.attempts < selection.discs.size() && this.active()) {
++            final Disc disc = selection.current();
++            if ("minecraft:track_disc".equals(disc.item)) {
++                do {
++                    this.counter++;
++                } while (this.requests.containsKey(this.counter));
++                this.requests.put(this.counter, selection);
++                final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.REQUEST_ONLINE_MUSIC_PLAYBACK, this.user);
++                packet.write(BedrockTypes.INT_LE, this.counter);
++                packet.write(BedrockTypes.STRING, disc.event);
++                packet.sendToServer(BedrockProtocol.class);
++                return true;
++            }
++            if (this.local(disc.event)) {
++                return true;
++            }
++            this.failed(disc.event);
++            selection.next();
++        }
++        return false;
++    }
++
++    private boolean local(final String event) {
++        try {
++            return this.service.playDisc(event);
++        } catch (final RuntimeException ignored) {
++            return false;
++        }
++    }
++
++    public void respond(final int id, final MusicPlaybackState state, final String metadata, final String playback) {
++        final Selection selection = this.requests.remove(id);
++        if (selection == null || !this.active()) {
++            return;
++        }
++        final String event = selection.current().event;
++        final boolean started = switch (state) {
++            case Local -> this.local(event);
++            case Online -> this.online() && this.resolve(metadata, playback, AudioContentPlaybackType.ConcurrentMusic,
++                    new PlaySound(event, new BlockPosition(0, 0, 0), 1F, 1F, 0, true, null, null, null, null));
++            case NotFound, Pending -> false;
++        };
++        if (!started) {
++            if (state != MusicPlaybackState.Pending) {
++                this.failed(event);
++            }
++            selection.next();
++            this.advance(selection);
++        }
++    }
++
++    private static boolean signedField(final String field) {
++        return field != null && !field.isBlank() && field.length() <= 32768 && field.chars().allMatch(c -> c > 32 && c < 127);
++    }
++
++    public record Disc(String item, String event) {
++    }
++
++    private record Registration(UUID id, String metadata, String server, String playback) {
++
++        @Override
++        public String toString() {
++            return this.id.toString();
++        }
++
++    }
++
++    private static final class Selection {
++
++        private final long queue;
++        private final List<Disc> discs;
++        private int index;
++        private int attempts;
++
++        private Selection(final long queue, final List<Disc> discs, final int index) {
++            this.queue = queue;
++            this.discs = discs;
++            this.index = index;
++        }
++
++        private Disc current() {
++            return this.discs.get(this.index);
++        }
++
++        private void next() {
++            this.index = (this.index + 1) % this.discs.size();
++            this.attempts++;
++        }
++
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/AudioContentPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/AudioContentPacketsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb11b7d594909586baefdf47b1a701462763f2b5
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/AudioContentPacketsTest.java
+@@ -0,0 +1,297 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import io.netty.channel.Channel;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.UUID;
++import java.util.function.Consumer;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform.MusicPlaybackRestrictions;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.AudioContentPlaybackType;
++import net.raphimc.viabedrock.protocol.model.PlaySound;
++import net.raphimc.viabedrock.protocol.provider.AudioContentProvider;
++import net.raphimc.viabedrock.protocol.storage.AudioContentSession;
++import net.raphimc.viabedrock.protocol.storage.AudioContentSession.Disc;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++import org.mockito.MockedStatic;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class AudioContentPacketsTest {
++
++    private static final UUID ID = UUID.fromString("12345678-9abc-4def-8123-456789abcdef");
++    private static final Disc TRACK = new Disc("minecraft:track_disc", "fixture.silent");
++    private static final Disc LOCAL = new Disc("minecraft:music_disc_13", "fixture.local");
++
++    private final UserConnection user = mock(UserConnection.class);
++    private final AudioContentProvider.Service service = mock(AudioContentProvider.Service.class);
++    private final BedrockProtocol protocol = mock(BedrockProtocol.class);
++    private final List<ByteBuf> sent = new ArrayList<>();
++    private MockedStatic<PacketWrapper> packets;
++    private AudioContentSession session;
++
++    @BeforeEach
++    void connect() {
++        final Channel channel = mock(Channel.class);
++        when(channel.isActive()).thenReturn(true);
++        when(this.user.getChannel()).thenReturn(channel);
++        final var account = mock(AuthData.class);
++        when(this.user.get(AuthData.class)).thenReturn(account);
++        when(this.service.authorized()).thenReturn(true);
++        when(this.service.restrictions()).thenReturn(new MusicPlaybackRestrictions(false, false, false));
++        doAnswer(call -> {
++            this.session = call.getArgument(0);
++            return null;
++        }).when(this.user).put(any(AudioContentSession.class));
++        when(this.user.get(AudioContentSession.class)).thenAnswer(call -> this.session);
++        AudioContentPackets.register(this.protocol);
++        this.packets = mockStatic(PacketWrapper.class);
++        this.packets.when(() -> PacketWrapper.create(any(ServerboundBedrockPackets.class), eq(this.user))).thenAnswer(call -> {
++            final ServerboundBedrockPackets type = call.getArgument(0);
++            final var packet = spy(new PacketWrapperImpl(type, null, this.user));
++            doAnswer(send -> {
++                final ByteBuf bytes = Unpooled.buffer();
++                this.sent.add(bytes);
++                packet.writeToBuffer(bytes);
++                return null;
++            }).when(packet).sendToServer(BedrockProtocol.class);
++            return packet;
++        });
++        AudioContentSession.start(this.user, connection -> this.service);
++    }
++
++    @AfterEach
++    void disconnect() {
++        this.packets.close();
++        this.sent.forEach(ByteBuf::release);
++    }
++
++    @Test
++    void resolvesBothLocalIdFormsAndKeepsSignedPlaybackSeparate() throws Exception {
++        final PlaySound compact = sound(ID.toString().replace("-", "") + ":music");
++        final PlaySound canonical = sound(ID + ":music");
++        when(this.service.playLocal(any(), any(), any())).thenReturn(true);
++        when(this.service.playSigned(anyString(), anyString(), any(), any())).thenReturn(true);
++        this.play("", "", "music", compact, false);
++        this.play("", "", "concurrentmusic", canonical, false);
++        this.play("opaque", "", "sound", canonical, false);
++        this.play("", "opaque", "sound", compact, false);
++        verify(this.service).playLocal(ID, AudioContentPlaybackType.Music, compact);
++        verify(this.service).playLocal(ID, AudioContentPlaybackType.ConcurrentMusic, canonical);
++        verify(this.service).playSigned("opaque", "", AudioContentPlaybackType.Sound, canonical);
++        verify(this.service).playSigned("", "opaque", AudioContentPlaybackType.Sound, compact);
++        verify(this.service, never()).failed(anyString());
++        assertTrue(this.sent.isEmpty());
++    }
++
++    @Test
++    void dropsMalformedFramesAndNeverTreatsFailedSignedContentAsLocalGrants() throws Exception {
++        final PlaySound valid = sound(ID + ":music");
++        this.play("", "", "unknown", valid, false);
++        this.play("", "", "music", valid, true);
++        this.play("x".repeat(32769), "", "sound", valid, false);
++        this.receive(359, data -> data.writeByte(5).writeByte(1));
++        this.play("", "", "music", sound("00000000000000000000000000000000:music"), false);
++        this.play("", "", "sound", sound("123456789ABC4DEF8123456789ABCDEF:music"), false);
++        when(this.service.playSigned(any(), any(), any(), any())).thenThrow(new IllegalStateException());
++        this.play("opaque", "unavailable", "music", valid, false);
++        verify(this.service, never()).playLocal(any(), any(), any());
++        verify(this.service, times(3)).failed(anyString());
++        verify(this.service).playSigned("opaque", "unavailable", AudioContentPlaybackType.Music, valid);
++    }
++
++    @Test
++    void coalescesApprovedRegistrationsAndSplitsAtTheWireLimit() {
++        assertFalse(this.session.register(new UUID(0, 0), "m", "s", "p"));
++        assertFalse(this.session.register(ID, "m", "s", "x".repeat(32769)));
++        assertTrue(this.session.register(ID, "old", "old", "old"));
++        assertTrue(this.session.register(ID, "meta", "server", "play"));
++        for (int i = 1; i <= 64; i++) {
++            assertTrue(this.session.register(new UUID(0, i), "m", "s", "p"));
++        }
++        this.session.flush();
++        this.session.flush();
++        assertEquals(2, this.sent.size());
++        final ByteBuf first = this.sent.get(0);
++        assertEquals(360, BedrockTypes.UNSIGNED_VAR_INT.read(first));
++        assertEquals(64, first.readUnsignedByte());
++        assertEquals(ID.toString(), BedrockTypes.STRING.read(first));
++        assertEquals("meta", BedrockTypes.STRING.read(first));
++        assertEquals("server", BedrockTypes.STRING.read(first));
++        assertEquals("play", BedrockTypes.STRING.read(first));
++        final ByteBuf second = this.sent.get(1);
++        assertEquals(360, BedrockTypes.UNSIGNED_VAR_INT.read(second));
++        assertEquals(1, second.readUnsignedByte());
++        assertEquals(new UUID(0, 64).toString(), BedrockTypes.STRING.read(second));
++    }
++
++    @Test
++    void correlatesIndependentQueuesAndConsumesEachResponseOnlyOnce() throws Exception {
++        when(this.service.playDisc(anyString())).thenReturn(true);
++        when(this.service.playSigned(any(), any(), any(), any())).thenReturn(true);
++        assertTrue(this.session.select(7, List.of(LOCAL), 0));
++        assertTrue(this.sent.isEmpty());
++        assertTrue(this.session.select(8, List.of(TRACK), 0));
++        assertTrue(this.session.select(9, List.of(TRACK), 0));
++        this.request(0, 1);
++        this.request(1, 2);
++        this.respond(0x81234567, "local");
++        this.respond(2, "online");
++        this.respond(2, "online");
++        this.respond(1, "unknown");
++        this.respond(1, "local");
++        this.respond(1, "online");
++        verify(this.service).playDisc("fixture.local");
++        verify(this.service).playDisc("fixture.silent");
++        verify(this.service).playSigned(eq("meta"), eq("play"), eq(AudioContentPlaybackType.ConcurrentMusic),
++                argThat(sound -> sound.name().equals("fixture.silent")));
++        verify(this.service, never()).failed(anyString());
++    }
++
++    @Test
++    void wrapsOnceOnFailureAndRetiresPendingIds() throws Exception {
++        assertTrue(this.session.select(1, List.of(LOCAL, TRACK, TRACK), 2));
++        this.respond(1, "notfound");
++        verify(this.service).playDisc("fixture.local");
++        this.request(1, 2);
++        this.respond(2, "pending");
++        this.respond(2, "local");
++        this.respond(1, "online");
++        assertEquals(2, this.sent.size());
++        verify(this.service, never()).playSigned(any(), any(), any(), any());
++        verify(this.service, never()).playDisc("fixture.silent");
++    }
++
++    @Test
++    void cancelsReplacedSelectionsAndDropsQueuedGrantsOnAccountChange() throws Exception {
++        assertFalse(this.session.select(1, List.of(new Disc(TRACK.item(), "x".repeat(257))), 0));
++        assertTrue(this.session.select(1, List.of(TRACK), 0));
++        assertTrue(this.session.select(1, List.of(TRACK), 0));
++        this.respond(1, "local");
++        this.session.cancel(1);
++        this.respond(2, "local");
++        assertTrue(this.session.register(ID, "m", "s", "p"));
++        final var other = mock(AuthData.class);
++        when(this.user.get(AuthData.class)).thenReturn(other);
++        this.session.flush();
++        this.session.onRemove();
++        verify(this.service).close();
++        verify(this.service, never()).playDisc(anyString());
++        assertEquals(2, this.sent.size());
++    }
++
++    @Test
++    void keepsOldRepliesOutOfReplacementSessionsAndStopsOnDisconnect() throws Exception {
++        final AudioContentSession previous = this.session;
++        previous.select(1, List.of(TRACK), 0);
++        final var replacement = mock(AudioContentProvider.Service.class);
++        when(replacement.authorized()).thenReturn(true);
++        AudioContentSession.start(this.user, connection -> replacement);
++        verify(this.service).close();
++        assertFalse(previous.select(1, List.of(TRACK), 0));
++        assertTrue(this.session.select(1, List.of(TRACK), 0));
++        this.request(1, 2);
++        this.respond(1, "local");
++        when(this.user.isPendingDisconnect()).thenReturn(true);
++        this.respond(2, "online");
++        verify(replacement).close();
++        verify(replacement, never()).playDisc(anyString());
++        verify(replacement, never()).playSigned(any(), any(), any(), any());
++    }
++
++    @Test
++    void blockingOnlineAudioDiscardsRegistrationsButPreservesLocalDiscs() throws Exception {
++        assertTrue(this.session.register(ID, "m", "s", "p"));
++        when(this.service.restrictions()).thenReturn(new MusicPlaybackRestrictions(false, true, false));
++        this.session.flush();
++        this.play("m", "p", "music", sound(ID + ":music"), false);
++        when(this.service.playDisc(LOCAL.event())).thenReturn(true);
++        assertTrue(this.session.select(1, List.of(LOCAL), 0));
++        when(this.service.restrictions()).thenReturn(new MusicPlaybackRestrictions(false, false, false));
++        this.session.flush();
++        verify(this.service, never()).playSigned(any(), any(), any(), any());
++        verify(this.service).failed(ID + ":music");
++        assertTrue(this.sent.isEmpty());
++    }
++
++    private void request(final int index, final int id) {
++        final ByteBuf data = this.sent.get(index);
++        assertEquals(362, BedrockTypes.UNSIGNED_VAR_INT.read(data));
++        assertEquals(id, data.readIntLE());
++        assertEquals(TRACK.event(), BedrockTypes.STRING.read(data));
++        assertFalse(data.isReadable());
++    }
++
++    private void respond(final int id, final String state) throws Exception {
++        this.receive(363, data -> {
++            data.writeIntLE(id);
++            BedrockTypes.STRING.write(data, state);
++            BedrockTypes.STRING.write(data, "meta");
++            BedrockTypes.STRING.write(data, "play");
++        });
++    }
++
++    private static PlaySound sound(final String name) {
++        return new PlaySound(name, new BlockPosition(-4, 8, 24), 0F, 1.25F, 2, true, 17L, 3F, 0.25F, 19L);
++    }
++
++    private void play(final String metadata, final String playback, final String mode, final PlaySound sound, final boolean trailing) throws Exception {
++        this.receive(359, data -> {
++            BedrockTypes.STRING.write(data, metadata);
++            BedrockTypes.STRING.write(data, playback);
++            BedrockTypes.STRING.write(data, mode);
++            PlaySound.TYPE.write(data, sound);
++            if (trailing) {
++                data.writeByte(1);
++            }
++        });
++    }
++
++    private void receive(final int id, final Consumer<ByteBuf> write) throws Exception {
++        final var type = ClientboundBedrockPackets.getPacket(id);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(this.protocol).registerClientbound(eq(type), isNull(), handler.capture());
++        final var data = Unpooled.buffer();
++        try {
++            write.accept(data);
++            final var packet = new PacketWrapperImpl(type, data, this.user);
++            handler.getValue().handle(packet);
++            assertTrue(packet.isCancelled());
++        } finally {
++            data.release();
++        }
++    }
++
++}
