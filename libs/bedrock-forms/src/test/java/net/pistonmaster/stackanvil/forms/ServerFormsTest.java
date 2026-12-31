@@ -42,6 +42,25 @@ class ServerFormsTest {
     }
 
     @Test
+    void customSliderAnswersStayWithinTheDisplayedRange() {
+        final String form = """
+                {"type":"custom_form","content":[{"type":"slider","min":-2,"max":3.5}]}
+                """;
+        assertEquals("[-2]", ServerForms.responseValues(form, "[-2]"));
+        assertEquals("[3.5]", ServerForms.responseValues(form, "[3.5]"));
+        assertThrows(IllegalArgumentException.class, () -> ServerForms.responseValues(form, "[-3]"));
+        assertThrows(IllegalArgumentException.class, () -> ServerForms.responseValues(form, "[4]"));
+    }
+
+    @Test
+    void emptyChoiceListsHaveNoValidSelection() {
+        final String form = """
+                {"type":"custom_form","content":[{"type":"dropdown","options":[]}]}
+                """;
+        assertThrows(IllegalArgumentException.class, () -> ServerForms.responseValues(form, "[0]"));
+    }
+
+    @Test
     void actionAndModalAnswersUseDifferentWireTypes() {
         final var action = JsonParser.parseString("""
                 {"type":"form","buttons":[{"text":"Go"}]}

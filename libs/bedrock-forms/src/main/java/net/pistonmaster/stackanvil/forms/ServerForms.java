@@ -88,10 +88,10 @@ public final class ServerForms {
                 case "label", "header", "divider" -> value.isJsonNull();
                 case "toggle" -> value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean();
                 case "input" -> value.isJsonPrimitive() && value.getAsJsonPrimitive().isString() && value.getAsString().length() <= 100;
-                case "slider" -> value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber() && Float.isFinite(value.getAsFloat());
+                case "slider" -> validSliderValue(element, value);
                 case "dropdown", "step_slider" -> value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()
                         && value.getAsDouble() == value.getAsInt() && value.getAsInt() >= 0
-                        && value.getAsInt() < Math.max(1, options(element).size());
+                        && value.getAsInt() < options(element).size();
                 default -> false;
             };
             if (!valid) {
@@ -100,6 +100,14 @@ public final class ServerForms {
             result.add(value.deepCopy());
         }
         return result;
+    }
+
+    private static boolean validSliderValue(final JsonObject element, final JsonElement value) {
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) return false;
+        final float position = value.getAsFloat();
+        final float min = element.has("min") ? element.get("min").getAsFloat() : -Float.MAX_VALUE;
+        final float max = element.has("max") ? element.get("max").getAsFloat() : Float.MAX_VALUE;
+        return Float.isFinite(position) && position >= min && position <= Math.max(min, max);
     }
 
     private static JsonElement initialValue(final JsonObject element) {
