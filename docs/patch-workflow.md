@@ -14,7 +14,7 @@ git -C .stackanvil/changestack/viabedrock.git log --first-parent --oneline main
 git -C .stackanvil/changestack/viabedrock.git diff main^ main
 ```
 
-Replace `all` with a project ID to replay one project. The first run fetches pinned upstream commits. Each bare repository stores the combined source after each change on the first-parent history of `HEAD`. The commit message records the patches commit and upstream pin. A pin change adds the new upstream commit as a second parent. Other changes that leave the source tree unchanged produce no commit.
+Replace `all` with a project ID to replay one project. The first run fetches pinned upstream commits. Each bare repository stores the combined source after each change on the first-parent history of `HEAD`. If a merge brings in the published history through a second parent, replay follows the published commits up to that merge and resumes from the merged tree. The commit message records the patches commit and upstream pin. A pin change adds the new upstream commit as a second parent. Other changes that leave the source tree unchanged produce no commit.
 
 Run `bun run changestack sync all` to append changes. If a replay stops, run `backfill` again after you fix the cause. Both commands resume from the last generated commit. Run `bun run changestack verify all` to reconstruct the history from the start and compare commit IDs without moving any branch.
 
@@ -128,7 +128,7 @@ If a patch requires an API from another unmerged patch, record that dependency i
     {
       "project": "viabedrock",
       "patch": "0090-accept-bds-http-capability-responses.patch",
-      "reason": "Land the shared signaling and identity API, then update the upstream ViaProxy dependency."
+      "reason": "Use the shared HTTP signaling and self-signed identity API from ViaBedrock core."
     }
   ]
 }

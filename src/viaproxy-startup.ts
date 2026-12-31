@@ -64,7 +64,11 @@ async function startViaProxyUntilLoaded(jar: string): Promise<string> {
 
 if (import.meta.main) {
   const jar = process.argv[2] ?? (await artifact("viaproxy"));
-  const failures = protocolLoadFailures(await startViaProxyUntilLoaded(jar));
+  const log = await startViaProxyUntilLoaded(jar);
+  if (!log.includes("Enabled plugin 'ViaBedrock'")) {
+    throw new Error(`ViaProxy did not enable the ViaBedrock plugin.\n${log}`);
+  }
+  const failures = protocolLoadFailures(log);
   if (failures.length > 0) {
     printError(`ViaProxy failed to load ${failures.length} protocols: ${failures.join(", ")}`);
     process.exitCode = 1;
