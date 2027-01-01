@@ -24,6 +24,19 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FieldEditsTest {
     @Test
+    void reopenedFormDoesNotReuseAnEditAcknowledgedAfterReopening() {
+        var original = new FieldEdits<String, String>(1, "form", 0);
+        long inFlight = original.edit("name", "a");
+        var reopened = new FieldEdits<String, String>(1, "form", 0);
+        assertTrue(reopened.update(1, "accepted", inFlight));
+
+        long next = reopened.edit("name", "ab");
+        assertTrue(next > inFlight);
+        assertTrue(reopened.update(1, "refresh", inFlight));
+        assertEquals("ab", reopened.value("name", "a"));
+    }
+
+    @Test
     void delayedAcknowledgementPreservesNewerLocalEdit() {
         var edits = new FieldEdits<String, String>(1, "form", 0);
         long old = edits.edit("name", "a");

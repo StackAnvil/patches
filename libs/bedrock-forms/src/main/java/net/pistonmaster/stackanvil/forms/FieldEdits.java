@@ -47,6 +47,7 @@ public final class FieldEdits<B, F> {
         if (screen != this.screen || form == null || acknowledged < this.acknowledged) return false;
         this.form = form;
         this.acknowledged = acknowledged;
+        this.edits = Math.max(this.edits, acknowledged);
         this.local.values().removeIf(edit -> edit.number <= acknowledged);
         return true;
     }
