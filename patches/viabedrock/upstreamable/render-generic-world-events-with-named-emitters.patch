@@ -47,8 +47,15 @@ At 0x14cb2894d, a draw below that same strength triggers sound 380.
 Keep this independent of the face count and route the sampled volume
 and pitch through the existing positional sound translator.
 
+The 1.26.70.3 point cloud loop at 0x145d48610 forwards each position
+and direction to the legacy particle listener. Preserve the vector
+in variable.direction for types that bind it directly. The portal
+branches at 0x14382b528 and 0x14382b760 distinguish a basic portal
+from an omitted reverse portal at or below float epsilon. Preserve
+the Java velocity packet as the fallback for each emitted point.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef54840edc92b 100644
+index d4971ac18800fb40b0e4793eb6330df2e5470d9e..eedee123665df5e9ce1d651f14082cfde4092703 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 @@ -87,6 +87,7 @@ import java.util.Map;
@@ -71,7 +78,7 @@ index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef548
  
      static void labTable(final PacketWrapper wrapper) {
          wrapper.cancel();
-@@ -771,18 +777,25 @@ public final class WorldEffectPackets {
+@@ -771,18 +777,23 @@ public final class WorldEffectPackets {
                      }
                  }
                  case ParticlesSculkShriek -> {
@@ -84,9 +91,7 @@ index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef548
 +                    if (NativeParticlePlaybackMessage.supports(wrapper.user())) {
 +                        // The emitter schedules the sequence. Retain the initial packet for the add-on fallback.
 +                        PacketFactory.writeJavaLevelParticles(wrapper, position, shriek(0));
-+                        final int dimension = wrapper.user().get(ChunkTracker.class).getDimension().ordinal();
-+                        final var effect = new SpawnParticleEffect(dimension, SpawnParticleEffect.WORLD, position, "minecraft:shriek_particle", null);
-+                        writeNativeParticle(wrapper, effect, position, null, true);
++                        wrapWorldEmitter(wrapper, position, "minecraft:shriek_particle", null);
 +                    } else {
 +                        wrapper.cancel();
 +                        for (int delay = 0; delay <= 70; delay += 5) {
@@ -105,7 +110,7 @@ index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef548
                      final PacketWrapper sound = PacketWrapper.create(ClientboundPackets26_4.SOUND, wrapper.user());
                      sound.write(Types.SOUND_EVENT, Holder.of((int) BedrockProtocol.MAPPINGS.getJavaSounds().get("minecraft:block.sculk_catalyst.bloom"))); // sound id
                      sound.write(Types.VAR_INT, SoundSource.BLOCKS.ordinal()); // category
-@@ -794,22 +807,13 @@ public final class WorldEffectPackets {
+@@ -794,22 +805,13 @@ public final class WorldEffectPackets {
                      sound.write(Types.LONG, ThreadLocalRandom.current().nextLong()); // seed
                      sound.send(BedrockProtocol.class);
                  }
@@ -134,8 +139,14 @@ index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef548
                  }
                  case ParticlesPointCloud -> {
                      wrapper.cancel();
-@@ -825,11 +829,6 @@ public final class WorldEffectPackets {
-                                 javaParticle.particle(), point.direction().x(), point.direction().y(), point.direction().z(), 1F, 0));
+@@ -820,16 +822,9 @@ public final class WorldEffectPackets {
+                         return;
+                     }
+                     for (final PointCloudParticle point : pointCloudParticles(data)) {
+-                        // A zero count makes Java use the offsets as the particle's initial velocity.
+-                        PacketFactory.sendJavaLevelParticles(wrapper.user(), point.position(), new BedrockMappingData.JavaParticle(
+-                                javaParticle.particle(), point.direction().x(), point.direction().y(), point.direction().z(), 1F, 0));
++                        sendCloudPoint(wrapper.user(), particleType, javaParticle, point);
                      }
                  }
 -                case DustPlume -> {
@@ -146,10 +157,42 @@ index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef548
                  case QueueCustomMusic, PlayCustomMusic, StopCustomMusic, SetMusicVolume -> {
                      final CustomMusic.Command command = CustomMusic.Command.read(levelEvent, data);
                      String fallback = "";
-@@ -1105,6 +1104,122 @@ public final class WorldEffectPackets {
+@@ -1105,6 +1100,156 @@ public final class WorldEffectPackets {
          }
      }
  
++    private static void sendCloudPoint(final UserConnection user, final ParticleType type, final BedrockMappingData.JavaParticle fallback,
++                                       final PointCloudParticle point) {
++        final Position3f direction = point.direction();
++        final float x = direction.x();
++        final float y = direction.y();
++        final float z = direction.z();
++        final boolean portal = type == ParticleType.Portal || type == ParticleType.PortalReverse;
++        final boolean stationary = portal && !((float) Math.sqrt(x * x + y * y + z * z) > Math.ulp(1F));
++        if (stationary && type == ParticleType.PortalReverse) {
++            return;
++        }
++        final String emitter = switch (type) {
++            case Crit -> "minecraft:basic_crit_particle";
++            case Portal -> stationary ? "minecraft:basic_portal_particle" : "minecraft:portal_directional";
++            case WaterWake -> "minecraft:water_wake_particle";
++            case EnchantingTable -> "minecraft:enchanting_table_particle";
++            case BalloonGas -> "minecraft:balloon_gas_particle";
++            case Soul -> "minecraft:soul_particle";
++            case PortalReverse -> "minecraft:portal_reverse_particle";
++            case SculkSensorRedstone -> "minecraft:sculk_sensor_redstone_particle";
++            case SculkSoul -> "minecraft:sculk_soul_particle";
++            default -> null;
++        };
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.LEVEL_PARTICLES, user);
++        // Count zero makes Java use the offsets as the initial velocity.
++        PacketFactory.writeJavaLevelParticles(packet, point.position(), new BedrockMappingData.JavaParticle(fallback.particle(), x, y, z, 1F, 0));
++        if (emitter != null && NativeParticlePlaybackMessage.supports(user)) {
++            wrapWorldEmitter(packet, point.position(), emitter, stationary ? null : directionVariables(x, y, z));
++        }
++        packet.send(BedrockProtocol.class);
++    }
++
 +    private static BedrockMappingData.JavaParticle shriek(final int delay) {
 +        final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:shriek"));
 +        particle.add(Types.VAR_INT, delay);
@@ -199,11 +242,9 @@ index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef548
 +        particle.add(Types.FLOAT, inverted ? (float) Math.PI : 0F);
 +        PacketFactory.writeJavaLevelParticles(packet, position, new BedrockMappingData.JavaParticle(particle, 0F, 0F, 0F, 0F, 0));
 +        if (NativeParticlePlaybackMessage.supports(user)) {
-+            final int dimension = user.get(ChunkTracker.class).getDimension().ordinal();
 +            final String variables = "[" + directionVariable(0F, 0F, 0F) + """
 +                    ,{"name":"variable.rotation","value":{"type":"float","value":%d}}]""".formatted(inverted ? 180 : 0);
-+            final var effect = new SpawnParticleEffect(dimension, SpawnParticleEffect.WORLD, position, "minecraft:sculk_charge_particle", variables);
-+            writeNativeParticle(packet, effect, position, null, true);
++            wrapWorldEmitter(packet, position, "minecraft:sculk_charge_particle", variables);
 +        }
 +        packet.send(BedrockProtocol.class);
 +    }
@@ -260,16 +301,20 @@ index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef548
 +        final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get(fallback));
 +        PacketFactory.writeJavaLevelParticles(wrapper, position, new BedrockMappingData.JavaParticle(particle, 0F, 0F, 0F, 0F, count));
 +        if (NativeParticlePlaybackMessage.supports(wrapper.user())) {
-+            final int dimension = wrapper.user().get(ChunkTracker.class).getDimension().ordinal();
-+            final var effect = new SpawnParticleEffect(dimension, SpawnParticleEffect.WORLD, position, emitter, variables);
-+            writeNativeParticle(wrapper, effect, position, null, true);
++            wrapWorldEmitter(wrapper, position, emitter, variables);
 +        }
++    }
++
++    private static void wrapWorldEmitter(final PacketWrapper wrapper, final Position3f position, final String emitter, final String variables) {
++        final int dimension = wrapper.user().get(ChunkTracker.class).getDimension().ordinal();
++        final var effect = new SpawnParticleEffect(dimension, SpawnParticleEffect.WORLD, position, emitter, variables);
++        writeNativeParticle(wrapper, effect, position, null, true);
 +    }
 +
      private static void writeNativeParticle(final PacketWrapper wrapper, final SpawnParticleEffect effect, final Position3f position,
                                              final Entity actor, final boolean hasFallback) {
          final var message = nativeParticle(wrapper, effect, position, actor, hasFallback);
-@@ -1413,6 +1528,9 @@ public final class WorldEffectPackets {
+@@ -1413,6 +1558,9 @@ public final class WorldEffectPackets {
          }
      }
  
@@ -281,10 +326,10 @@ index d4971ac18800fb40b0e4793eb6330df2e5470d9e..96810dd6922ea37908e140091c7ef548
  
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/GenericParticlePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/GenericParticlePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..132a0241341c0bf2a62b412998bf9568dee6d930
+index 0000000000000000000000000000000000000000..07733293d14be956d9d693c643eaec9c65a12c6e
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/GenericParticlePacketTest.java
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,453 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -308,6 +353,7 @@ index 0000000000000000000000000000000000000000..132a0241341c0bf2a62b412998bf9568
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.Particle;
 +import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
@@ -321,7 +367,9 @@ index 0000000000000000000000000000000000000000..132a0241341c0bf2a62b412998bf9568
 +import net.raphimc.viabedrock.api.model.NativeParticlePlaybackMessage;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
 +import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ParticleType;
 +import net.raphimc.viabedrock.protocol.model.PlaySound;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
@@ -334,6 +382,7 @@ index 0000000000000000000000000000000000000000..132a0241341c0bf2a62b412998bf9568
 +
 +import java.util.ArrayList;
 +import java.util.List;
++import java.util.Map;
 +import java.util.random.RandomGenerator;
 +
 +import static org.junit.jupiter.api.Assertions.*;
@@ -366,6 +415,64 @@ index 0000000000000000000000000000000000000000..132a0241341c0bf2a62b412998bf9568
 +            }).when(next).send(BedrockProtocol.class);
 +            return next;
 +        });
++    }
++
++    @Test
++    void pointCloudSeparatesStationaryAndMovingPortalsAndKeepsTheStockVelocity() throws Exception {
++        final PacketHandler handler = this.handler(Dimension.OVERWORLD);
++        final var data = new CompoundTag();
++        data.putInt("size", 3);
++        data.putFloat("d1y", Math.ulp(1F));
++        data.putFloat("p2x", -1.25F);
++        data.putFloat("p2y", 2.5F);
++        data.putFloat("p2z", 3.75F);
++        data.putFloat("d2x", .25F);
++        data.putFloat("d2y", .5F);
++        data.putFloat("d2z", -.75F);
++        final var input = Unpooled.buffer();
++        final var output = Unpooled.buffer();
++        try (MappingOverrides mappings = new MappingOverrides();
++             var factory = mockStatic(PacketWrapper.class)) {
++            final var fallback = new BedrockMappingData.JavaParticle(new Particle(12), 0F, 0F, 0F, 0F, 1);
++            mappings.set("bedrockToJavaLevelEventParticles", Map.of(ParticleType.Portal, fallback, ParticleType.PortalReverse, fallback, ParticleType.SculkSoul, fallback));
++            final var packets = new ArrayList<PacketWrapper>();
++            this.captureParticles(factory, packets);
++            for (int type : new int[]{23, 75, 84}) {
++                data.putInt("particalType", type);
++                BedrockTypes.VAR_INT.writePrimitive(input.clear(), 2024);
++                BedrockTypes.COMPOUND_TAG_VALUE.write(input, data);
++                when(this.channels.hasChannel(NativeParticlePlaybackMessage.CHANNEL)).thenReturn(true);
++                packets.clear();
++                handler.handle(new PacketWrapperImpl(ClientboundPackets26_4.LEVEL_PARTICLES, input.duplicate(), this.user));
++                assertEquals(type == 75 ? 1 : 3, packets.size());
++                if (type == 23) {
++                    assertEquals("minecraft:basic_portal_particle", packets.get(1).get(NativeParticlePlaybackMessage.TYPE, 0).effect().identifier());
++                }
++                final var message = packets.getLast().get(NativeParticlePlaybackMessage.TYPE, 0);
++                assertEquals(type == 23 ? "minecraft:portal_directional" : type == 75 ? "minecraft:portal_reverse_particle" : "minecraft:sculk_soul_particle",
++                        message.effect().identifier());
++                assertEquals(new Position3f(-1.25F, 2.5F, 3.75F), message.effect().position());
++                final var variable = MolangVariables.parse(message.effect().molangVariables()).entries().getFirst();
++                assertEquals("variable.direction", variable.name());
++                assertEquals(new MolangVariables.Members(List.of(new MolangVariables.Member("x", new MolangVariables.Scalar(.25F)),
++                        new MolangVariables.Member("y", new MolangVariables.Scalar(.5F)), new MolangVariables.Member("z", new MolangVariables.Scalar(-.75F)))), variable.value());
++                packets.clear();
++                when(this.channels.hasChannel(NativeParticlePlaybackMessage.CHANNEL)).thenReturn(false);
++                handler.handle(new PacketWrapperImpl(ClientboundPackets26_4.LEVEL_PARTICLES, input, this.user));
++                assertEquals(type == 75 ? 1 : 3, packets.size());
++                final var stock = packets.getLast();
++                assertEquals(-.75F, stock.get(Types.FLOAT, 2));
++                assertEquals(0, stock.get(Types.VAR_INT, 0));
++                stock.writeToBuffer(output.clear());
++                Types.VAR_INT.readPrimitive(output);
++                final byte[] body = new byte[output.readableBytes()];
++                output.readBytes(body);
++                assertArrayEquals(body, message.fallback());
++            }
++        } finally {
++            input.release();
++            output.release();
++        }
 +    }
 +
 +    @Test
