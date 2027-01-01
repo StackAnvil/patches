@@ -7,8 +7,56 @@ Respect template locks when displaying or submitting permissions. Confirm host r
 
 Restrict these controls to host or owner sessions with operator commands. Check the actor, session, role and settings again on the network thread. Keep edits locked pending a server unlock and wait for SetCommandsEnabled before displaying the new state. The offline fixture exercises both directions without changing live permissions.
 
+Bind the local permission view to its world as well as the player.
+Discard pending choices on a template lock or session replacement,
+including a transition that retains the same ability object. Check
+the session again before writing the protocol 2259 request.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissions.java
+index 48d9cde31930deadaa50ca1e86b1119497765c62..0b9e17dd9aa6a0f369877b35428d3178974f4d03 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissions.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissions.java
+@@ -29,6 +29,7 @@ import java.util.Set;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerPermissionLevel;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.jetbrains.annotations.Nullable;
+ 
+@@ -70,13 +71,14 @@ record BedrockPlayerPermissions(PlayerPermissionLevel level, Set<AbilitiesIndex>
+     }
+ 
+     // Keep an unacknowledged choice in the menu only, until the server replaces or changes the abilities.
+-    record View(PlayerAbilities source, BedrockPlayerPermissions server, BedrockPlayerPermissions displayed,
++    record View(GameSessionStorage session, PlayerAbilities source, BedrockPlayerPermissions server, BedrockPlayerPermissions displayed,
+                 @Nullable Object submittingPanel) implements StorableObject {
+-        static @Nullable View read(final @Nullable PlayerAbilities current, final @Nullable View pending) {
+-            final var settings = current == null ? null : snapshot(current);
++        static @Nullable View read(final @Nullable GameSessionStorage session, final @Nullable PlayerAbilities current, final @Nullable View pending) {
++            final var settings = session == null || current == null ? null : snapshot(current);
+             if (settings == null) return null;
+-            if (pending != null && pending.source == current && pending.server.equals(settings)) return pending;
+-            return new View(current, settings, settings, null);
++            if (pending != null && pending.session == session && !session.isWorldTemplateOptionLocked()
++                    && pending.source == current && pending.server.equals(settings)) return pending;
++            return new View(session, current, settings, settings, null);
+         }
+ 
+         boolean editable(final Object panel) {
+@@ -84,7 +86,9 @@ record BedrockPlayerPermissions(PlayerPermissionLevel level, Set<AbilitiesIndex>
+         }
+     }
+ 
+-    boolean writeChange(final PacketWrapper packet, final View expected, final PlayerAbilities current, final Object panel) {
++    boolean writeChange(final PacketWrapper packet, final View expected, final GameSessionStorage session,
++                        final PlayerAbilities current, final Object panel) {
++        if (session != expected.session || session.isWorldTemplateOptionLocked()) return false;
+         if (current != expected.source || current.entityUniqueId() == -1) return false;
+         if (!expected.editable(panel) || expected.displayed.equals(this) || !expected.server.equals(snapshot(current))) return false;
+         int flags = 0;
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsScreen.java
-index 4f7947c9a187d0b5497451510bfe1310adf7c07e..10eb20775a8d558216770bd85ed740f34cd2c22b 100644
+index 4f7947c9a187d0b5497451510bfe1310adf7c07e..40c26bbb8d9085658acef84f35f25c9037eb3d99 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsScreen.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsScreen.java
 @@ -33,6 +33,7 @@ import java.util.UUID;
@@ -119,26 +167,39 @@ index 4f7947c9a187d0b5497451510bfe1310adf7c07e..10eb20775a8d558216770bd85ed740f3
          if (this.original != snapshot) {
              this.original = snapshot;
              this.selection = snapshot == null ? null : snapshot.displayed();
-@@ -190,6 +245,9 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+@@ -190,10 +245,14 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
          this.refreshRoster();
          this.owner.getChannel().eventLoop().execute(() -> {
              final var abilities = this.abilities();
-+            final var settingsSnapshot = BedrockWorldSettings.read(this.owner.get(GameSessionStorage.class), abilities);
++            final var session = this.owner.get(GameSessionStorage.class);
++            final var settingsSnapshot = BedrockWorldSettings.read(session, abilities);
 +            if (settingsSnapshot == null || this.latestWorld == null || this.latestWorld.source() != abilities
 +                    || !this.latestWorld.equals(settingsSnapshot)) this.latestWorld = settingsSnapshot;
              final var pending = this.owner.get(View.class);
-             final var view = View.read(abilities, pending);
+-            final var view = View.read(abilities, pending);
++            final var view = View.read(session, abilities, pending);
              if (pending != null && pending != view) this.owner.remove(View.class);
-@@ -239,7 +297,8 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
+-            if (view == null || this.latest == null || this.latest.source() != abilities || !this.latest.equals(view)) {
++            if (view == null || this.latest == null || this.latest.session() != session || this.latest.source() != abilities || !this.latest.equals(view)) {
+                 this.latest = view;
+             }
+         });
+@@ -239,11 +298,12 @@ public final class BedrockPlayerPermissionsScreen extends Screen {
              this.owner.getChannel().eventLoop().execute(() -> {
                  if (!this.owner.getChannel().isActive() || this.latest != initial) return;
                  final var current = this.abilities();
 -                if (current == null) return;
 +                final var session = this.owner.get(GameSessionStorage.class);
-+                if (current == null || session == null || session.isWorldTemplateOptionLocked()) return;
++                if (current == null || session == null) return;
                  final var packet = PacketWrapper.create(ServerboundBedrockPackets.REQUEST_PERMISSIONS, this.owner);
-                 if (edited.writeChange(packet, initial, current, this.panel)) {
+-                if (edited.writeChange(packet, initial, current, this.panel)) {
++                if (edited.writeChange(packet, initial, session, current, this.panel)) {
                      packet.sendToServer(BedrockProtocol.class);
+-                    this.owner.put(new View(current, initial.server(), edited, this.panel));
++                    this.owner.put(new View(session, current, initial.server(), edited, this.panel));
+                 }
+             });
+         }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettings.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..2a2f46aa999e50d3e4c9aec217a7570ffec4db9c
@@ -214,6 +275,130 @@ index 0e2b55e4d05505a7604ac8742a16ec8f2032efb6..a7ec6ed0f7283119409ea27ade626410
    "permissions.viafabricplus.button": "Permissions",
    "permissions.viafabricplus.title": "Your player permissions",
    "permissions.viafabricplus.empty": "Nothing to see here",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsTest.java
+index 93eeb4aa731877a0dba4b9a9a2129125c57591c9..cc062298dad4abe86a45d1844cf04ab30703d7e2 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPlayerPermissionsTest.java
+@@ -30,13 +30,43 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerPermissionLevel;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.SerializedAbilitiesData_SerializedAbilitiesLayer;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import org.junit.jupiter.api.Test;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
+ 
+ final class BedrockPlayerPermissionsTest {
++    private static final GameSessionStorage SESSION = mock(GameSessionStorage.class);
+     private static final Object PANEL = new Object();
+ 
++    @Test
++    void templateLockDiscardsPendingSelectionAndRejectsLateEdits() {
++        final var session = mock(GameSessionStorage.class);
++        final var actor = operator();
++        final var initial = BedrockPlayerPermissions.snapshot(actor);
++        final var visitor = initial.select(PlayerPermissionLevel.Visitor);
++        final var pending = new BedrockPlayerPermissions.View(session, actor, initial, visitor, PANEL);
++        when(session.isWorldTemplateOptionLocked()).thenReturn(true);
++        assertEquals(initial, BedrockPlayerPermissions.View.read(session, actor, pending).displayed());
++        final var request = new PacketWrapperImpl(ServerboundBedrockPackets.REQUEST_PERMISSIONS, null, null);
++        assertFalse(initial.writeChange(request, pending, session, actor, PANEL));
++    }
++
++    @Test
++    void replacementWorldDropsPendingChoicesEvenWhenThePlayerIsReused() {
++        final var actor = operator();
++        final var initial = BedrockPlayerPermissions.snapshot(actor);
++        final var visitor = initial.select(PlayerPermissionLevel.Visitor);
++        final var pending = new BedrockPlayerPermissions.View(SESSION, actor, initial, visitor, PANEL);
++        final var replacement = mock(GameSessionStorage.class);
++        final var reopened = BedrockPlayerPermissions.View.read(replacement, actor, pending);
++        assertEquals(initial, reopened.displayed());
++        final var request = new PacketWrapperImpl(ServerboundBedrockPackets.REQUEST_PERMISSIONS, null, null);
++        assertFalse(initial.writeChange(request, pending, replacement, actor, PANEL));
++    }
++
+     @Test
+     void customLayersOverrideMemberDefaultsWithoutChangingPreviousFrames() {
+         final var abilities = new PlayerAbilities(41, (byte) 3, (byte) 0);
+@@ -75,12 +105,12 @@ final class BedrockPlayerPermissionsTest {
+         final var original = BedrockPlayerPermissions.snapshot(actor);
+         final var edited = original.select(PlayerPermissionLevel.Member);
+         final var request = new PacketWrapperImpl(ServerboundBedrockPackets.REQUEST_PERMISSIONS, null, null);
+-        assertFalse(original.writeChange(request, BedrockPlayerPermissions.View.read(actor, null), actor, PANEL));
+-        assertFalse(edited.writeChange(request, BedrockPlayerPermissions.View.read(actor, null), operator(), PANEL));
++        assertFalse(original.writeChange(request, BedrockPlayerPermissions.View.read(SESSION, actor, null), SESSION, actor, PANEL));
++        assertFalse(edited.writeChange(request, BedrockPlayerPermissions.View.read(SESSION, actor, null), SESSION, operator(), PANEL));
+         final var member = new PlayerAbilities(41, (byte) 1, (byte) 0);
+-        assertFalse(original.writeChange(request, BedrockPlayerPermissions.View.read(member, null), member, PANEL));
++        assertFalse(original.writeChange(request, BedrockPlayerPermissions.View.read(SESSION, member, null), SESSION, member, PANEL));
+         actor.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base).setAbility(AbilitiesIndex.OperatorCommands, false);
+-        assertFalse(edited.writeChange(request, BedrockPlayerPermissions.View.read(actor, null), actor, PANEL));
++        assertFalse(edited.writeChange(request, BedrockPlayerPermissions.View.read(SESSION, actor, null), SESSION, actor, PANEL));
+     }
+ 
+     @Test
+@@ -96,7 +126,7 @@ final class BedrockPlayerPermissionsTest {
+         assertRequest(actor, member.select(PlayerPermissionLevel.Custom), "063f00");
+         layer.setAbility(AbilitiesIndex.OperatorCommands, false);
+         final var request = new PacketWrapperImpl(ServerboundBedrockPackets.REQUEST_PERMISSIONS, null, null);
+-        assertFalse(restoredMine.writeChange(request, BedrockPlayerPermissions.View.read(actor, null), actor, PANEL));
++        assertFalse(restoredMine.writeChange(request, BedrockPlayerPermissions.View.read(SESSION, actor, null), SESSION, actor, PANEL));
+     }
+ 
+     @Test
+@@ -106,16 +136,16 @@ final class BedrockPlayerPermissionsTest {
+         final var initial = BedrockPlayerPermissions.snapshot(actor);
+         final var promoted = initial.toggle(AbilitiesIndex.Teleport);
+         assertEquals(PlayerPermissionLevel.Operator, promoted.level());
+-        final var pending = new BedrockPlayerPermissions.View(actor, initial, promoted, PANEL);
+-        final var reopened = BedrockPlayerPermissions.View.read(actor, pending);
++        final var pending = new BedrockPlayerPermissions.View(SESSION, actor, initial, promoted, PANEL);
++        final var reopened = BedrockPlayerPermissions.View.read(SESSION, actor, pending);
+         final var request = new PacketWrapperImpl(ServerboundBedrockPackets.REQUEST_PERMISSIONS, null, null);
+-        assertFalse(promoted.writeChange(request, reopened, actor, PANEL));
+-        assertTrue(initial.writeChange(request, reopened, actor, PANEL));
++        assertFalse(promoted.writeChange(request, reopened, SESSION, actor, PANEL));
++        assertTrue(initial.writeChange(request, reopened, SESSION, actor, PANEL));
+         assertFalse(actor.getBooleanValue(AbilitiesIndex.Teleport));
+         final var replacement = new PlayerAbilities(41, (byte) 1, (byte) 0);
+-        final var rejected = BedrockPlayerPermissions.View.read(replacement, pending);
++        final var rejected = BedrockPlayerPermissions.View.read(SESSION, replacement, pending);
+         assertEquals(PlayerPermissionLevel.Member, rejected.displayed().level());
+-        assertFalse(promoted.writeChange(request, rejected, replacement, PANEL));
++        assertFalse(promoted.writeChange(request, rejected, SESSION, replacement, PANEL));
+     }
+ 
+     @Test
+@@ -123,13 +153,13 @@ final class BedrockPlayerPermissionsTest {
+         final var actor = operator();
+         final var initial = BedrockPlayerPermissions.snapshot(actor);
+         final var visitor = initial.select(PlayerPermissionLevel.Visitor);
+-        final var pending = new BedrockPlayerPermissions.View(actor, initial, visitor, PANEL);
++        final var pending = new BedrockPlayerPermissions.View(SESSION, actor, initial, visitor, PANEL);
+         final var edited = visitor.toggle(AbilitiesIndex.Build);
+         final var request = new PacketWrapperImpl(ServerboundBedrockPackets.REQUEST_PERMISSIONS, null, null);
+-        assertFalse(edited.writeChange(request, pending, actor, new Object()));
+-        assertTrue(edited.writeChange(request, pending, actor, PANEL));
++        assertFalse(edited.writeChange(request, pending, SESSION, actor, new Object()));
++        assertTrue(edited.writeChange(request, pending, SESSION, actor, PANEL));
+         actor.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base).setAbility(AbilitiesIndex.OperatorCommands, false);
+-        assertFalse(edited.writeChange(request, pending, actor, PANEL));
++        assertFalse(edited.writeChange(request, pending, SESSION, actor, PANEL));
+     }
+ 
+     private static PlayerAbilities operator() {
+@@ -142,7 +172,7 @@ final class BedrockPlayerPermissionsTest {
+ 
+     private static void assertRequest(final PlayerAbilities actor, final BedrockPlayerPermissions edited, final String suffix) throws Exception {
+         final var request = new PacketWrapperImpl(ServerboundBedrockPackets.REQUEST_PERMISSIONS, null, null);
+-        assertTrue(edited.writeChange(request, BedrockPlayerPermissions.View.read(actor, null), actor, PANEL));
++        assertTrue(edited.writeChange(request, BedrockPlayerPermissions.View.read(SESSION, actor, null), SESSION, actor, PANEL));
+         final var buffer = Unpooled.buffer();
+         try {
+             request.writeToBuffer(buffer);
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettingsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockWorldSettingsTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..4aa7ff8138732bd176d499bb2f096b8431017631
