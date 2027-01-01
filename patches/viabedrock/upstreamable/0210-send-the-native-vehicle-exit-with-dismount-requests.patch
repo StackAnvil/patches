@@ -56,16 +56,24 @@ head height blocked the exit, but a stone block one column over and
 open iron trapdoors at all four edges did not. Keep the fractional
 seat offset in the returned position and preserve local prediction.
 
+The first input after a server unlink repeats the elevated exit
+even though the player's standing position is already on the floor.
+In three Bedrock 1.26.70.3 BDS boat ejections, StopRiding and the
+first PlayerAuthInput both sent Y 119.62101. The next frame sent
+119.62001. Discard the pending exit on a teleport, new mount or
+movement away from that position.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 6437ca797d3c560415aafac9e05fc8c0d8987e82..204c4d7581e9b486910ebc9e786910fb64a642bb 100644
+index 6437ca797d3c560415aafac9e05fc8c0d8987e82..dc2be495aede8655a0fd5ecb57310a29ccd53ce7 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-@@ -119,9 +119,12 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -119,9 +119,13 @@ public class ClientPlayerEntity extends PlayerEntity {
      // Riding
      private BlockSeatView blockSeatView;
      private boolean requestedDismount = false;
 +    private boolean dismountSneakHeld;
 +    private Position3f requestedDismountExit;
++    private Position3f pendingUnlinkExit;
      private boolean groundedAtBoarding;
      private long predictedVehicleRuntimeId = -1;
      private Position3f previousVehiclePosition;
@@ -73,7 +81,7 @@ index 6437ca797d3c560415aafac9e05fc8c0d8987e82..204c4d7581e9b486910ebc9e786910fb
  
      // Misc data
      private GameType gameType;
-@@ -191,12 +194,35 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -191,12 +195,35 @@ public class ClientPlayerEntity extends PlayerEntity {
          this.prevPosition = this.position;
          this.prevOnGround = this.onGround;
          this.prevInputFlags = this.inputFlags;
@@ -98,11 +106,11 @@ index 6437ca797d3c560415aafac9e05fc8c0d8987e82..204c4d7581e9b486910ebc9e786910fb
 +            final Entity vehicle = entityTracker == null ? null : entityTracker.getEntityByRid(this.mountRuntimeId);
 +            this.requestDismount(vehicle == null ? null : this.dismountExit(vehicle));
 +            this.dismountSneakHeld = true;
-         }
++        }
 +        final boolean held = this.dismountSneakHeld;
 +        if (held && !rawSneaking && !this.inputFlags.contains(InputFlag.SHIFT)) {
 +            this.dismountSneakHeld = false;
-+        }
+         }
 +        return held;
 +    }
 +
@@ -112,7 +120,15 @@ index 6437ca797d3c560415aafac9e05fc8c0d8987e82..204c4d7581e9b486910ebc9e786910fb
      }
  
      public void sendPlayerPositionPacketToClient(final Set<Relative> relatives) {
-@@ -696,18 +722,58 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -486,6 +513,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     @Override
+     public void setPosition(final Position3f position) {
+         super.setPosition(position);
++        this.pendingUnlinkExit = null;
+         this.sleepingInputPosition = null;
+         this.prevPosition = position;
+         final PlayerPredictionStorage predictions = this.user.get(PlayerPredictionStorage.class);
+@@ -696,18 +724,72 @@ public class ClientPlayerEntity extends PlayerEntity {
              return;
          }
  
@@ -133,14 +149,28 @@ index 6437ca797d3c560415aafac9e05fc8c0d8987e82..204c4d7581e9b486910ebc9e786910fb
 +            final Position3f exit = this.dismountExit(vehicle);
 +            if (exit != null) {
 +                this.requestDismount(exit);
++                this.dismountVehicle(vehicle);
++                this.pendingUnlinkExit = exit;
++                return;
 +            }
 +        }
 +        this.dismountVehicle(vehicle);
 +    }
 +
++    /** The first input after a forced unlink repeats the exit request unless movement has already replaced it. */
++    public Position3f takeDismountInputPosition() {
++        final Position3f exit = this.pendingUnlinkExit;
++        this.pendingUnlinkExit = null;
++        return exit != null && this.position.equals(exit.add(0F, this.eyeOffset(), 0F)) ? this.dismountEye(exit) : this.position;
++    }
++
++    private Position3f dismountEye(final Position3f exit) {
++        return exit.add(0F, this.eyeOffset() + 0.001F, 0F);
++    }
++
 +    private void requestDismount(final Position3f exit) {
 +        // The interact and initial input include a small clearance. The unlink places the player on the floor.
-+        final Position3f eye = exit == null ? null : exit.add(0F, this.eyeOffset() + 0.001F, 0F);
++        final Position3f eye = exit == null ? null : this.dismountEye(exit);
 +        this.sendDismountRequest(eye);
 +        this.requestedDismount = true;
 +        this.requestedDismountExit = exit;
@@ -175,7 +205,7 @@ index 6437ca797d3c560415aafac9e05fc8c0d8987e82..204c4d7581e9b486910ebc9e786910fb
      public boolean isShieldBlocking() {
          return this.shieldBlockingHand != null;
      }
-@@ -756,12 +822,14 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -756,12 +838,14 @@ public class ClientPlayerEntity extends PlayerEntity {
                  : Position3f.ZERO;
          this.predictedVehicleRuntimeId = vehicle.runtimeId();
          this.previousVehiclePosition = vehicle.position();
@@ -190,10 +220,11 @@ index 6437ca797d3c560415aafac9e05fc8c0d8987e82..204c4d7581e9b486910ebc9e786910fb
      }
  
      /** Local free look survives entry. Replacing a seat applies the previous view limit before setting a new one. */
-@@ -789,6 +857,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -789,6 +873,10 @@ public class ClientPlayerEntity extends PlayerEntity {
          }
          if (this.mountRuntimeId != runtimeId) {
              this.groundedAtBoarding = this.isOnGround();
++            this.pendingUnlinkExit = null;
 +            // A new riding link can replace the old mount before its unlink arrives.
 +            this.requestedDismount = false;
 +            this.requestedDismountExit = null;
@@ -535,7 +566,7 @@ index 9909bd219d2b3e41a7846fdab7a023fda5342c62..5eda0050415268f23579f1902970f1ad
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 9223be2a5e799969c89243e2e8eee15b3f949ec7..f775db8c5c3548e77234a0bfd0857e3346d7600a 100644
+index 9223be2a5e799969c89243e2e8eee15b3f949ec7..48c66db9026decd726cdc42f7475eff23f1fa854 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -78,6 +78,7 @@ import net.raphimc.viabedrock.protocol.rewriter.item.AdventureModeBlocks;
@@ -604,6 +635,15 @@ index 9223be2a5e799969c89243e2e8eee15b3f949ec7..f775db8c5c3548e77234a0bfd0857e33
                  clientPlayer.setSneaking(true);
              }
              if (prevInputFlags.contains(InputFlag.SHIFT) && !clientPlayer.inputFlags().contains(InputFlag.SHIFT)) {
+@@ -907,7 +919,7 @@ public final class ClientPlayerPackets {
+                 positionDelta = clientPlayer.vehiclePositionDelta(vehicle);
+             } else {
+                 clientPlayer.resetPredictedVehicle();
+-                inputPosition = clientPlayer.position();
++                inputPosition = clientPlayer.takeDismountInputPosition();
+                 // Only entry retains the floor contact. Sleeping does not collide again each tick.
+                 if (clientPlayer.hasSleepingInput() && inputPosition.equals(prevPosition)) {
+                     clientPlayer.authInputData().remove(PlayerAuthInputData.VerticalCollision);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
 index 3814f63ee524dbb22417b534555a0e83a893b92d..7ca36b4133ce45d3f5fc189ce00ed69e10e96fc8 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
@@ -789,7 +829,7 @@ index 0000000000000000000000000000000000000000..2521bff160847d9e3ac6db832a337614
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
-index 30ab94211359dac8bc65b1ade9f4ba7df50348f4..76d29fdbe85d3c39b9e0fc008cae2823da99fdef 100644
+index 30ab94211359dac8bc65b1ade9f4ba7df50348f4..c9d10013995da05b743a07c81180782c339b7180 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
 @@ -23,6 +23,7 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
@@ -813,7 +853,7 @@ index 30ab94211359dac8bc65b1ade9f4ba7df50348f4..76d29fdbe85d3c39b9e0fc008cae2823
  import static org.junit.jupiter.api.Assertions.assertSame;
  import static org.junit.jupiter.api.Assertions.assertTrue;
  import static org.junit.jupiter.api.Assumptions.assumeTrue;
-@@ -254,6 +257,162 @@ class EntityTrackerTest {
+@@ -254,6 +257,164 @@ class EntityTrackerTest {
          assertEquals(List.of(), second.passengers());
      }
  
@@ -849,6 +889,8 @@ index 30ab94211359dac8bc65b1ade9f4ba7df50348f4..76d29fdbe85d3c39b9e0fc008cae2823
 +
 +        assertEquals(List.of(new Position3f(50.5F, 102.62101F, 52.5F)), requests);
 +        assertEquals(new Position3f(50.5F, 102.62001F, 52.5F), player.position());
++        assertEquals(requests.getFirst(), player.takeDismountInputPosition());
++        assertEquals(player.position(), player.takeDismountInputPosition());
 +        assertEquals(-1, player.mountEntityRuntimeId());
 +    }
 +
