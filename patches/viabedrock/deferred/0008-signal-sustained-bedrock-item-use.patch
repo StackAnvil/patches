@@ -78,6 +78,12 @@ End feeding when the selected hotbar slot actually changes. Protocol
 Java acknowledges it, or change it back without an acknowledgment.
 Ignore invalid and repeated slots so they cannot cancel a held use.
 
+Protocol 2259 sends CompletedUsingItem before refreshing the stack
+in the Bedrock 1.26.70.3 food capture. A fresh Java use can arrive
+before the next input tick takes the restart. Drop the older callback
+when the fresh use starts so it cannot replay the transaction or
+suppress completion of the new use.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
 index 0fea9f84eb550e59a27031ee50f1ee073eeed13d..439861bf55cb43e36daf9c5933e9eb41c9bea511 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
@@ -153,10 +159,10 @@ index 8cf6297a9a31e24dc07cf3903b019c3e94fccce1..d6fee63f6dbb26ea410194383c2ff636
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a5f180b652e416511516242fdf3fd755b4db54c
+index 0000000000000000000000000000000000000000..fa26ddb08f515643148a91aab94d140d3c8c4bd2
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,116 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -196,6 +202,9 @@ index 0000000000000000000000000000000000000000..5a5f180b652e416511516242fdf3fd75
 +     * @param data the eaten item as {@code runtime id << 16 | aux}, the FEED event data
 +     */
 +    public void start(final int data) {
++        // A new use can arrive between completion and the next input tick.
++        this.restart = null;
++        this.queuedRestart = null;
 +        this.data = data;
 +        this.ticks = 0;
 +    }
@@ -1552,10 +1561,10 @@ index 0000000000000000000000000000000000000000..6123814c4a44a57db5248774d5a5901b
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6b43765c405474286c5682eb88eaee9d2a71f6fc
+index 0000000000000000000000000000000000000000..4b8bcd8c972b9e771bee9562bd9607ba19770841
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,261 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1715,20 +1724,33 @@ index 0000000000000000000000000000000000000000..6b43765c405474286c5682eb88eaee9d
 +    }
 +
 +    @Test
++    void freshFoodUseBeforeTheNextInputTickSupersedesTheQueuedRestart() throws Exception {
++        final var fixture = foodFixture();
++        final var player = fixture.entities.getClientPlayer();
++        fixture.user.get(GameSessionStorage.class).setDifficulty(Difficulty.Peaceful);
++        final var feed = player.foodUseFeed();
++        feed.start(fixture.held.identifier() << 16);
++        try (var packets = mockStatic(PacketFactory.class)) {
++            assertFalse(fixture.use(1));
++            assertFalse(feed.complete(fixture.held.identifier()));
++
++            assertTrue(fixture.use(2));
++            assertTrue(player.authInputData().contains(PlayerAuthInputData.StartUsingItem));
++            assertNull(feed.takeQueuedRestart());
++            assertTrue(feed.complete(fixture.held.identifier()));
++            packets.verifyNoInteractions();
++        }
++    }
++
++    @Test
 +    void queuedUseStopsWhenPeacefulEndsAtFullHunger() throws Exception {
 +        final var fixture = foodFixture();
 +        final var player = fixture.entities.getClientPlayer();
 +        final var session = fixture.user.get(GameSessionStorage.class);
 +        session.setDifficulty(Difficulty.Peaceful);
 +        player.foodUseFeed().start(fixture.held.identifier() << 16);
-+        final var input = Unpooled.buffer();
 +        try (var packets = mockStatic(PacketFactory.class)) {
-+            Types.VAR_INT.writePrimitive(input, InteractionHand.MAIN_HAND.ordinal());
-+            Types.VAR_INT.writePrimitive(input, 2);
-+            input.writeFloat(0F).writeFloat(0F);
-+            final var packet = new PacketWrapperImpl(ServerboundPackets26_3.USE_ITEM, input, fixture.user);
-+            fixture.protocol.translate(packet);
-+            assertTrue(packet.isCancelled());
++            assertFalse(fixture.use(2));
 +            assertFalse(player.foodUseFeed().complete(fixture.held.identifier()));
 +            session.setDifficulty(Difficulty.Normal);
 +            final Runnable restart = player.foodUseFeed().takeQueuedRestart();
@@ -1737,8 +1759,6 @@ index 0000000000000000000000000000000000000000..6b43765c405474286c5682eb88eaee9d
 +            assertFalse(player.foodUseFeed().active());
 +            assertFalse(player.authInputData().contains(PlayerAuthInputData.StartUsingItem));
 +            packets.verifyNoInteractions();
-+        } finally {
-+            input.release();
 +        }
 +    }
 +
@@ -1771,6 +1791,19 @@ index 0000000000000000000000000000000000000000..6b43765c405474286c5682eb88eaee9d
 +
 +    private record FoodFixture(UserConnection user, EntityTracker entities, BedrockItem held, ItemRewriter items,
 +                               InventoryTransactionRewriter transactions, TestProtocol protocol) {
++        private boolean use(final int sequence) throws Exception {
++            final var input = Unpooled.buffer();
++            try {
++                Types.VAR_INT.writePrimitive(input, InteractionHand.MAIN_HAND.ordinal());
++                Types.VAR_INT.writePrimitive(input, sequence);
++                input.writeFloat(0F).writeFloat(0F);
++                final var packet = new PacketWrapperImpl(ServerboundPackets26_3.USE_ITEM, input, this.user);
++                this.protocol.translate(packet);
++                return !packet.isCancelled();
++            } finally {
++                input.release();
++            }
++        }
 +    }
 +
 +    private static final class TestProtocol extends BedrockProtocol {
