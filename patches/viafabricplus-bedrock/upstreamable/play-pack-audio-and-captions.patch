@@ -16,6 +16,12 @@ its stored sound position. Bedrock 1.26.70.3 updates direction at
 0x14677ca54 while the row is alive. Avoid freezing the bearing at
 audio submission, before asynchronous caption lookup completes.
 
+Bedrock 1.26.70.3 dispatches the legacy music stop separately from
+the name or all stop. Its listener calls the audio backend at slots
++0x60, +0x78 and +0xb8 respectively. Use the resolved playback
+category for music filtering. A server pack can override an event
+whose Java 26.4.1 fallback would play on the music channel.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..db56ed9ed1e7a597f698fcf81fb8c57fc80e6086
@@ -322,10 +328,10 @@ index 0000000000000000000000000000000000000000..9da39d1616e3358cb534ccd30c887dfd
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..407576db0a0c465d447e4c52047030b486ba7e73
+index 0000000000000000000000000000000000000000..0461e3c3870f61ab1adc9217ab1afe3877a2e7a4
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,587 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -598,6 +604,11 @@ index 0000000000000000000000000000000000000000..407576db0a0c465d447e4c52047030b4
 +        private final long deadline;
 +        private ScheduledFuture<?> pendingStart;
 +        private int reservedBytes;
++
++        private boolean isMusic() {
++            // The mapped Java category applies only if the pack lookup falls back to Java.
++            return this.sound != null && this.sound.event().category().equals("music");
++        }
 +
 +        ServerRequest(final SoundPlaybackMessage.Play play) {
 +            this(play, System.nanoTime());
@@ -872,7 +883,7 @@ index 0000000000000000000000000000000000000000..407576db0a0c465d447e4c52047030b4
 +            // Publish the pack category before checking the counter. A later stop can then
 +            // find this request even while it waits for an audio channel.
 +            request.sound = sound;
-+            if (request.musicGeneration != this.musicStops.get() && sound.event().category().equals("music")) {
++            if (request.musicGeneration != this.musicStops.get() && request.isMusic()) {
 +                cancel(this, request);
 +            }
 +            return !request.cancelled;
@@ -882,8 +893,7 @@ index 0000000000000000000000000000000000000000..407576db0a0c465d447e4c52047030b4
 +            if (stop.music()) this.musicStops.incrementAndGet();
 +            this.requests.forEach(request -> {
 +                if (stop.all() || request.play.sound().name().equals(stop.name())
-+                        || stop.music() && (request.play.category() == SoundSource.MUSIC.ordinal()
-+                        || request.sound != null && request.sound.event().category().equals("music"))) cancel(this, request);
++                        || stop.music() && request.isMusic()) cancel(this, request);
 +            });
 +        }
 +    }
@@ -1357,10 +1367,10 @@ index 0000000000000000000000000000000000000000..717a39390f14669b8d4fe78490bfce8a
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f76a628f5c2093fe9f6e6c2a83695de88305945a
+index 0000000000000000000000000000000000000000..f32d865242d05530df9ff2d5aa1a8e50b9dc1919
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,192 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1491,9 +1501,45 @@ index 0000000000000000000000000000000000000000..f76a628f5c2093fe9f6e6c2a83695de8
 +        assertTrue(state.resolved(request(state, "pack.next"), music));
 +    }
 +
++    @Test
++    void musicStopUsesThePackCategoryEvenIfTheJavaFallbackIsMusic() {
++        final var state = new BedrockSoundPlayback.State();
++        final var decoding = request(state, "pack.pending", SoundSource.MUSIC);
++        final var ready = request(state, "pack.ready", SoundSource.MUSIC);
++        final var effect = resolved("block");
++        assertTrue(state.resolved(ready, effect));
++
++        state.stop(new SoundPlaybackMessage.Stop("", false, true));
++
++        assertTrue(state.resolved(decoding, effect));
++        assertTrue(BedrockSoundPlayback.current(state, 0, 0, ready));
++    }
++
++    @Test
++    void musicFlagAlsoStopsTheNamedEffectOrAllEffects() {
++        final var state = new BedrockSoundPlayback.State();
++        final var named = request(state, "pack.named");
++        final var other = request(state, "pack.other");
++        final var music = request(state, "pack.music");
++
++        state.stop(new SoundPlaybackMessage.Stop("pack.named", false, true));
++
++        assertFalse(state.resolved(music, resolved("music")));
++        assertFalse(BedrockSoundPlayback.current(state, 0, 0, named));
++        assertTrue(state.resolved(other, resolved("block")));
++        state.stop(new SoundPlaybackMessage.Stop("", true, true));
++        assertFalse(BedrockSoundPlayback.current(state, 0, 0, other));
++        assertTrue(state.resolved(request(state, "pack.next"), resolved("music")));
++    }
++
 +    private static BedrockSoundPlayback.ServerRequest request(final BedrockSoundPlayback.State state, final String name) {
++        return request(state, name, SoundSource.MASTER);
++    }
++
++    private static BedrockSoundPlayback.ServerRequest request(final BedrockSoundPlayback.State state, final String name,
++                                                              final SoundSource fallback) {
 +        final var sound = new PlaySound(name, new BlockPosition(0, 0, 0), 1, 1, 0, true, null, null, null, null);
-+        final var request = new BedrockSoundPlayback.ServerRequest(new SoundPlaybackMessage.Play(sound, "", SoundSource.MASTER.ordinal()));
++        final var request = new BedrockSoundPlayback.ServerRequest(new SoundPlaybackMessage.Play(sound, "", fallback.ordinal()));
 +        state.register(request);
 +        return request;
 +    }
