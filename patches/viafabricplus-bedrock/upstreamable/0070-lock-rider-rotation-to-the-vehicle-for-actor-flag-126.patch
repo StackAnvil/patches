@@ -9,6 +9,17 @@ turn limits. Apply the rider flags and actor data to the mounted view and
 use the seat's camera radius in third person. Restore ordinary camera
 control after dismount.
 
+Bedrock 1.26.70.3 on BDS 1.26.71.1 carried the vehicle yaw change into
+the next rider input when a new boat link arrived before the old unlink.
+Changes of 29.53, 149.06 and -135 degrees added 29.53, 90 and -90
+degrees. Java 26.4.1 lost the turn when vehicle identity changed.
+Track consecutive rider ticks so a direct transfer uses the seat limit
+and one or more unmounted ticks discard the previous heading.
+
+Java boat yaw already includes the stock seat offset of -90 degrees.
+Apply seat offsets from Bedrock actor yaw and retain the transfer turn
+through mouse samples before the first mounted input.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinAbstractHorseRider.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinAbstractHorseRider.java
@@ -209,10 +220,10 @@ index a4781de876f0ff4734d729ca91b7497c6b827c50..7d75059b1a7e161a29ef1b8eac58b8ff
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c46ed8b48a332b820cc6f982d5b0f5f6005c6c06
+index 0000000000000000000000000000000000000000..dc750248039d3663a2d95ef9fb7a13b414c3a585
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotation.java
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,134 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -236,18 +247,22 @@ index 0000000000000000000000000000000000000000..c46ed8b48a332b820cc6f982d5b0f5f6
 +
 +package com.viaversion.viafabricplus.bedrock.input;
 +
++import java.lang.ref.WeakReference;
 +import java.util.Map;
 +import net.minecraft.util.Mth;
 +import net.minecraft.world.entity.Entity;
 +import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
 +
 +/** Rider rotation locks: actor flag 126 and the seat rotation lock in actor data 57, 58 and 60. */
 +public final class BedrockRiderRotation {
 +
-+    /** Vehicle and yaw at the last seat lock update, like the native camera's stored vehicle yaw. */
-+    private static Entity previousVehicle;
-+    private static int previousVehicleTick;
++    /** The local camera retains the last vehicle yaw across a direct seat transfer. */
++    private static WeakReference<LivingEntity> previousRider = new WeakReference<>(null);
++    private static int previousVehicleId;
++    private static float transferTurn;
++    private static int previousRiderTick;
 +    private static float previousVehicleYaw;
 +
 +    private BedrockRiderRotation() {
@@ -291,17 +306,26 @@ index 0000000000000000000000000000000000000000..c46ed8b48a332b820cc6f982d5b0f5f6
 +     */
 +    public static void applySeatLock(final LivingEntity rider, final Entity vehicle, final SeatLock lock, final boolean tick) {
 +        if (lock == null) {
-+            previousVehicle = null;
++            previousRider.clear();
 +            return;
 +        }
 +        // The native camera starts without a stored vehicle yaw, so the first update after a gap adds no vehicle turn.
 +        final float vehicleYaw = vehicle.getYRot();
-+        final boolean continued = previousVehicle == vehicle && vehicle.tickCount - previousVehicleTick <= 1;
-+        final float vehicleYawChange = continued ? Mth.wrapDegrees(vehicleYaw - previousVehicleYaw) : 0F;
-+        previousVehicle = vehicle;
-+        previousVehicleTick = vehicle.tickCount;
-+        previousVehicleYaw = vehicleYaw;
-+        final float center = vehicleYaw + lock.offset();
++        final boolean continued = previousRider.get() == rider && rider.tickCount >= previousRiderTick
++                && rider.tickCount - previousRiderTick <= 1;
++        final boolean transfer = continued && previousVehicleId != vehicle.getId();
++        // Mouse samples can arrive between the link and the first mounted input.
++        // Leave the previous heading intact until the new seat completes that tick.
++        final float vehicleYawChange = continued && !transfer ? Mth.wrapDegrees(vehicleYaw - previousVehicleYaw) + transferTurn : 0F;
++        if (!transfer || tick) {
++            transferTurn = transfer ? Mth.wrapDegrees(vehicleYaw - previousVehicleYaw) : 0F;
++            if (previousRider.get() != rider) previousRider = new WeakReference<>(rider);
++            previousVehicleId = vehicle.getId();
++            previousRiderTick = rider.tickCount;
++            previousVehicleYaw = vehicleYaw;
++        }
++        // Java boat yaw is already 90 degrees behind the Bedrock actor yaw.
++        final float center = vehicleYaw + (vehicle instanceof AbstractBoat ? 90F : 0F) + lock.offset();
 +        final float yaw = rider.getYRot();
 +        final float lockedYaw = lockedYaw(yaw, center, lock.limit(), vehicleYawChange);
 +        rider.setYRot(lockedYaw);
@@ -386,10 +410,10 @@ index 1b0216ac50327f822fc95a83b4428e47259d7d9f..6626a18a837b5068586d2098c50f5da0
              if (start.z() < z || end.z() > z) return null;
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e1cbe6277fa9c77fd84fb3171e774a7196d11565
+index 0000000000000000000000000000000000000000..b366c32bd3504caecf19f17253003bc836b90f43
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotationTest.java
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,137 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -459,6 +483,31 @@ index 0000000000000000000000000000000000000000..e1cbe6277fa9c77fd84fb3171e774a71
 +        verify(rider, never()).setYBodyRot(anyFloat());
 +    }
 +
++
++    @Test
++    void directTransferCarriesTheVehicleTurnButAnUnmountedTickBreaksContinuity() {
++        final LivingEntity rider = mock(LivingEntity.class);
++        final Boat first = mock(Boat.class);
++        final Boat second = mock(Boat.class);
++        final var lock = new BedrockRiderRotation.SeatLock(90F, -90F);
++        when(second.getId()).thenReturn(2);
++        when(first.getYRot()).thenReturn(-90F);
++        when(second.getYRot()).thenReturn(59F);
++        when(rider.getYRot()).thenReturn(-90F, 59F, 59F, 59F, -90F, -90F);
++        first.tickCount = 300;
++        second.tickCount = 10;
++        BedrockRiderRotation.applySeatLock(rider, first, lock, true);
++        BedrockRiderRotation.applySeatLock(rider, second, lock, false);
++        rider.tickCount++;
++        BedrockRiderRotation.applySeatLock(rider, second, lock, true);
++        verify(rider, times(2)).setYRot(59F);
++        BedrockRiderRotation.applySeatLock(rider, second, lock, false);
++        verify(rider).setYRot(149F);
++        rider.tickCount += 2;
++        BedrockRiderRotation.applySeatLock(rider, first, lock, true);
++        BedrockRiderRotation.applySeatLock(rider, first, lock, false);
++        verify(rider, times(3)).setYRot(-90F);
++    }
 +
 +    @Test
 +    void seatLockClampsTheYawToTheLimitAroundTheVehicleYawPlusTheOffset() {
