@@ -38,6 +38,19 @@ Exercise an upper door entry before its opening lower half. The
 section packet must contain the final open state for both halves,
 even if the first conversion saw a closed lower block.
 
+Resolve water displacement and containment separately for generic
+custom blocks. A Java carrier can lack a waterlogged variant, and a
+permeable block can pass water without containing it. Resolve the
+rule once per permutation before loading any visual resources.
+
+BDS 1.26.71.1 on protocol 2259 returned matching liquid flags for
+all 25,047 stock states and their defaults. The private StartGame
+fixture sent minecraft:liquid_detection.detectionRules with liquidType,
+onLiquidTouches and canContainLiquid. BlockPermutation reported
+blocking without containment for a plain block. The same custom ID
+changed containment when its switch was set. The no_reaction, broken
+and popped variants neither blocked nor contained water.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java b/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java
 index e7f09b4bdec633e9718f61931aab17b75f501733..2ee436724ba5332892fed5246f62af7bb4f4dfca 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/chunk/section/BedrockChunkSection.java
@@ -262,23 +275,73 @@ index 36e3ecd8e327727d7caaee46e1228f60afbfa179..1141092392830ddce2122e4b92bcc667
          protocol.registerClientbound(ClientboundBedrockPackets.BLOCK_ENTITY_DATA, ClientboundPackets26_4.BLOCK_ENTITY_DATA, new PacketHandlers() {
              @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
-index d8339bc466bd3d0d96b49324691e8ff015266de9..062150a38800df3a8d230a1cfd50e4930e55c7f8 100644
+index d8339bc466bd3d0d96b49324691e8ff015266de9..f1cb1725f62a9956cbe6246ca2aee9a440753b0c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
-@@ -415,6 +415,11 @@ public class BlockStateRewriter implements StorableObject {
+@@ -66,6 +66,7 @@ public class BlockStateRewriter implements StorableObject {
+     private final Set<BlockState> genericCustomStates = Collections.newSetFromMap(new IdentityHashMap<>());
+     private final Map<BlockState, NativeBlockGeometry> customBlockGeometry = new IdentityHashMap<>();
+     private final Set<String> nativeVanillaBlocks;
++    private final Map<BedrockBlockState, WaterBehavior> customWater = new IdentityHashMap<>();
+     private final Map<BedrockBlockState, CompoundTag> customBlockComponents = new IdentityHashMap<>();
+     private final Map<BedrockBlockState, Integer> customBlockItemOwners = new IdentityHashMap<>();
+     private final Map<String, Integer> registeredBlockItemIds = new HashMap<>();
+@@ -160,6 +161,7 @@ public class BlockStateRewriter implements StorableObject {
+                     final CompoundTag components = definition.resolve(state.blockStateTag().getCompoundTag("states"));
+                     this.customBlockComponents.put(state, components);
+                     if (this.genericCustomStates.contains(state)) {
++                        this.customWater.put(state, WaterBehavior.resolve(components));
+                         this.customBlockGeometry.put(state, new NativeBlockGeometry(NativeBlockCollision.decode(components),
+                                 CustomBlockOffsets.fromComponent(components.getCompoundTag("minecraft:random_offset"))));
+                     }
+@@ -415,6 +417,45 @@ public class BlockStateRewriter implements StorableObject {
          storage.setCustomBlockStateMappings(Map.of());
      }
  
 +    public boolean displacesWater(final int runtimeId) {
 +        final BlockState state = this.blockState(runtimeId);
++        final WaterBehavior custom = this.customWater.get(state);
++        if (custom != null) {
++            return custom == WaterBehavior.DISPLACE;
++        }
 +        return state != null && BedrockProtocol.MAPPINGS.displacesWater(state.namespacedIdentifier());
++    }
++
++    public boolean canContainWater(final int runtimeId) {
++        final WaterBehavior custom = this.customWater.get(this.blockState(runtimeId));
++        if (custom != null) {
++            return custom == WaterBehavior.CONTAIN;
++        }
++        final int javaId = this.javaId(runtimeId);
++        return javaId != -1 && this.waterlog(javaId) != -1;
++    }
++
++    private enum WaterBehavior {
++        DISPLACE, CONTAIN, PASS_THROUGH;
++
++        static WaterBehavior resolve(final CompoundTag components) {
++            final CompoundTag detection = components.getCompoundTag("minecraft:liquid_detection");
++            final ListTag<CompoundTag> rules = detection != null ? detection.getListTag("detectionRules", CompoundTag.class) : null;
++            if (rules != null) {
++                for (CompoundTag rule : rules) {
++                    if (!"water".equals(rule.getString("liquidType"))) {
++                        continue;
++                    }
++                    if (rule.getByte("canContainLiquid") != 0) {
++                        return CONTAIN;
++                    }
++                    return "blocking".equals(rule.getString("onLiquidTouches", "blocking")) ? DISPLACE : PASS_THROUGH;
++                }
++            }
++            return DISPLACE;
++        }
 +    }
 +
      public int waterlog(final int javaBlockStateId) {
          if (BedrockProtocol.MAPPINGS.getJavaPreWaterloggedBlockStates().contains(javaBlockStateId)) {
              return javaBlockStateId;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index 38ad3f5958738205c45cf01c7c6d0b4ddb1191dd..0f007b47c7dbef8c69a48b4886ea0853b9e00da4 100644
+index 38ad3f5958738205c45cf01c7c6d0b4ddb1191dd..8e3280ee9988ae6db476e6be26b744773e8971ab 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 @@ -572,7 +572,8 @@ public class ChunkTracker extends StoredObject {
@@ -291,7 +354,7 @@ index 38ad3f5958738205c45cf01c7c6d0b4ddb1191dd..0f007b47c7dbef8c69a48b4886ea0853
              return false;
          }
          this.invalidateJavaBlockStates(chunkX, subChunkY, chunkZ);
-@@ -581,13 +582,25 @@ public class ChunkTracker extends StoredObject {
+@@ -581,13 +582,24 @@ public class ChunkTracker extends StoredObject {
          return true;
      }
  
@@ -303,8 +366,7 @@ index 38ad3f5958738205c45cf01c7c6d0b4ddb1191dd..0f007b47c7dbef8c69a48b4886ea0853
 +        if (!CustomBlockTags.WATER.equals(rewriter.tag(previous)) || CustomBlockTags.WATER.equals(rewriter.tag(replacement))) {
 +            return false;
 +        }
-+        final int javaId = rewriter.javaId(replacement);
-+        return javaId != -1 && rewriter.waterlog(javaId) != -1;
++        return rewriter.canContainWater(replacement);
 +    }
 +
      static boolean mergeSectionIfPending(final BedrockChunkSection section,
@@ -319,7 +381,7 @@ index 38ad3f5958738205c45cf01c7c6d0b4ddb1191dd..0f007b47c7dbef8c69a48b4886ea0853
          return true;
      }
  
-@@ -611,6 +624,16 @@ public class ChunkTracker extends StoredObject {
+@@ -611,6 +623,16 @@ public class ChunkTracker extends StoredObject {
          final int sectionY = blockPosition.y() & 15;
          final int sectionZ = blockPosition.z() & 15;
  
@@ -336,7 +398,7 @@ index 38ad3f5958738205c45cf01c7c6d0b4ddb1191dd..0f007b47c7dbef8c69a48b4886ea0853
          if (section.hasPendingBlockUpdates()) {
              section.addPendingBlockUpdate(sectionX, sectionY, sectionZ, layer, blockState);
              return null;
-@@ -626,6 +649,10 @@ public class ChunkTracker extends StoredObject {
+@@ -626,6 +648,10 @@ public class ChunkTracker extends StoredObject {
          final int previousJavaState = this.getLightBlockState(section, sectionX, sectionY, sectionZ);
          final String prevTag = blockStateRewriter.tag(prevBlockState);
          palette.setIdAt(sectionX, sectionY, sectionZ, blockState);
@@ -1229,8 +1291,81 @@ index 0000000000000000000000000000000000000000..d7fa3db1a8e396c81e55405ea852285b
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/NativeBlockGeometryRegistrationTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/NativeBlockGeometryRegistrationTest.java
+index e05a7f2da3d942ab829142698cfe5b87453e90b9..c83ef05806d20d8574c7349ff5e714615395d4bc 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/NativeBlockGeometryRegistrationTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/NativeBlockGeometryRegistrationTest.java
+@@ -19,6 +19,7 @@ package net.raphimc.viabedrock.protocol.rewriter;
+ 
+ import com.google.common.collect.HashBiMap;
+ import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.IntTag;
+ import com.viaversion.nbt.tag.ListTag;
+ import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
+ import net.raphimc.viabedrock.MappingOverrides;
+@@ -45,6 +46,60 @@ import static org.mockito.Mockito.*;
+ 
+ class NativeBlockGeometryRegistrationTest {
+ 
++    @Test
++    void customWaterDisplacementFollowsTheResolvedPermutationWithoutVisualResources() throws Exception {
++        final var air = BlockState.fromString("minecraft:air");
++        final var update = BlockState.fromString("minecraft:info_update");
++        final var javaStates = HashBiMap.<BlockState, Integer>create();
++        javaStates.put(air, 0);
++        javaStates.put(update, 1);
++        try (var via = mockStatic(ViaBedrock.class);
++             var overrides = new MappingOverrides()) {
++            overrides.setAll(Map.of("bedrockBlockStates", Set.of(nativeState("minecraft:air"), nativeState("minecraft:info_update")),
++                    "dataDrivenBedrockBlocks", Set.of(), "javaBlockStates", javaStates,
++                    "bedrockToJavaBlockStates", Map.of(BedrockBlockState.AIR, air, BedrockBlockState.INFO_UPDATE, update),
++                    "bedrockCustomBlockTags", Map.of(), "bedrockLegacyBlocks", HashBiMap.<String, Integer>create(),
++                    "bedrockLegacyBlockStates", new Int2ObjectOpenHashMap<BedrockBlockState>()));
++            final var platform = mock(ViaBedrockPlatform.class);
++            when(platform.getLogger()).thenReturn(Logger.getAnonymousLogger());
++            via.when(ViaBedrock::getPlatform).thenReturn(platform);
++            overrides.set("waterDisplacingBlocks", Set.of("minecraft:stone"));
++            final var toggle = tile("probe:toggle", 60001, "opaque");
++            final var property = new CompoundTag();
++            property.putString("name", "probe:variant");
++            property.put("enum", new ListTag<>(List.of(new IntTag(0), new IntTag(1))));
++            toggle.properties().put("properties", new ListTag<>(List.of(property)));
++            final var permutation = new CompoundTag();
++            permutation.putString("condition", "q.block_state('probe:variant') == 1");
++            permutation.put("components", liquid("blocking", true));
++            toggle.properties().put("permutations", new ListTag<>(List.of(permutation)));
++            final var open = tile("probe:open", 60002, "opaque");
++            open.properties().put("components", liquid("no_reaction", false));
++            final var rewriter = new BlockStateRewriter(new BlockProperties[]{toggle, open}, true, new ResourcePackStorage(List.of()));
++            final int sealed = rewriter.bedrockId(BlockState.fromString("probe:toggle[probe:variant=0]"));
++            final int hollow = rewriter.bedrockId(BlockState.fromString("probe:toggle[probe:variant=1]"));
++            final int permeable = rewriter.bedrockId(BlockState.fromString("probe:open"));
++            assertTrue(rewriter.displacesWater(sealed));
++            assertFalse(rewriter.displacesWater(hollow));
++            assertFalse(rewriter.displacesWater(permeable));
++            assertFalse(rewriter.canContainWater(sealed));
++            assertTrue(rewriter.canContainWater(hollow));
++            assertFalse(rewriter.canContainWater(permeable));
++        }
++    }
++
++    private static CompoundTag liquid(final String reaction, final boolean canContain) {
++        final var rule = new CompoundTag();
++        rule.putString("liquidType", "water");
++        rule.putString("onLiquidTouches", reaction);
++        rule.putByte("canContainLiquid", (byte) (canContain ? 1 : 0));
++        final var detection = new CompoundTag();
++        detection.put("detectionRules", new ListTag<>(List.of(rule)));
++        final var components = new CompoundTag();
++        components.put("minecraft:liquid_detection", detection);
++        return components;
++    }
++
+     @Test
+     void keepsOpaqueAndCutoutFacesDistinctWhileSharingIdenticalBlocks() throws Exception {
+         final var air = BlockState.fromString("minecraft:air");
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
-index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..03d87139e57290aa6b5bebe394416dacf77a8eaa 100644
+index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..e1039a0c10017c4e99e7edf0c3bfef3dfd0462da 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
 @@ -58,6 +58,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
@@ -1242,7 +1377,7 @@ index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..03d87139e57290aa6b5bebe394416dac
  import static org.mockito.Mockito.CALLS_REAL_METHODS;
  import static org.mockito.Mockito.doCallRealMethod;
  import static org.mockito.Mockito.mock;
-@@ -376,15 +378,73 @@ class ChunkTrackerTest {
+@@ -376,15 +378,70 @@ class ChunkTrackerTest {
          assertTrue(dirty.isEmpty());
      }
  
@@ -1281,10 +1416,7 @@ index 54022830ff06fc2fe984bb3a9f90da3d297d8cdb..03d87139e57290aa6b5bebe394416dac
 +        final var rewriter = mock(BlockStateRewriter.class);
 +        final int fence = 12;
 +        when(rewriter.tag(WATER)).thenReturn(CustomBlockTags.WATER);
-+        when(rewriter.javaId(fence)).thenReturn(14);
-+        when(rewriter.waterlog(14)).thenReturn(15);
-+        when(rewriter.javaId(STONE)).thenReturn(16);
-+        when(rewriter.waterlog(16)).thenReturn(-1);
++        when(rewriter.canContainWater(fence)).thenReturn(true);
 +
 +        section.addPendingBlockUpdate(0, 0, 0, 0, WATER);
 +        section.addPendingBlockUpdate(1, 0, 0, 0, STONE);
