@@ -9,6 +9,12 @@ Accept the packet during configuration and play. Bound NBT decoding and check th
 
 Discard stale rules on replacement and consume one set at join. Keep chunk generation on the server as negotiated. This does not evaluate nested world generation rules or open a jigsaw editor.
 
+Protocol 2259 carries one network compound in packet 313. The
+1.26.70.3 reader at 0x1451ea190 returns no pending value when
+decoding fails. Reject incomplete or concatenated data before
+publishing any rules. Allow a valid replacement before StartGame
+to recover without keeping a partial or older set.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index 79da5e781c32fabbb9fbe95489385fb317ec90a6..7a9a856c851956374739d38acb99c95de147a100 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
@@ -22,7 +28,7 @@ index 79da5e781c32fabbb9fbe95489385fb317ec90a6..7a9a856c851956374739d38acb99c95d
          ClientboundBedrockPackets.DIMENSION_DATA,
          ClientboundBedrockPackets.SYNC_ENTITY_PROPERTY,
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
-index 6817559a75ef05a0d3b18e1af9706b93f7c2473e..a1348f28bf6058b17e12258bd647c76c875aba18 100644
+index 6817559a75ef05a0d3b18e1af9706b93f7c2473e..5cddefcdb906cda9699b332d8a872b8907980748 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 @@ -20,10 +20,13 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -39,7 +45,15 @@ index 6817559a75ef05a0d3b18e1af9706b93f7c2473e..a1348f28bf6058b17e12258bd647c76c
  import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.GameProfile;
  import com.viaversion.viaversion.api.minecraft.RegistryEntry;
-@@ -61,6 +64,7 @@ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+@@ -33,6 +36,7 @@ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+ import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
+ import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.protocols.base.ClientboundLoginPackets;
+ import com.viaversion.viaversion.protocols.base.v1_7.ClientboundBaseProtocol1_7;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundConfigurationPackets26_4;
+@@ -61,6 +65,7 @@ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
  import net.raphimc.viabedrock.protocol.storage.*;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
@@ -47,7 +61,7 @@ index 6817559a75ef05a0d3b18e1af9706b93f7c2473e..a1348f28bf6058b17e12258bd647c76c
  
  import java.util.*;
  import java.util.concurrent.CompletableFuture;
-@@ -73,6 +77,8 @@ import java.util.logging.Level;
+@@ -73,6 +78,8 @@ import java.util.logging.Level;
  
  public final class JoinPackets {
  
@@ -56,7 +70,7 @@ index 6817559a75ef05a0d3b18e1af9706b93f7c2473e..a1348f28bf6058b17e12258bd647c76c
      @SuppressWarnings("checkstyle:UnusedPrivateField")
      private static final PacketHandler BIOME_DEFINITION_LIST_HANDLER = wrapper -> {
          if (wrapper.isCancelled()) {
-@@ -212,6 +218,7 @@ public final class JoinPackets {
+@@ -212,6 +219,7 @@ public final class JoinPackets {
                  }
              }
          );
@@ -64,7 +78,7 @@ index 6817559a75ef05a0d3b18e1af9706b93f7c2473e..a1348f28bf6058b17e12258bd647c76c
          protocol.registerClientboundTransition(ClientboundBedrockPackets.START_GAME,
              State.CONFIGURATION, (PacketHandler) wrapper -> {
                  wrapper.cancel();
-@@ -224,6 +231,14 @@ public final class JoinPackets {
+@@ -224,6 +232,14 @@ public final class JoinPackets {
                      wrapper.user().put(resourcePackStorage);
                  }
  
@@ -79,7 +93,7 @@ index 6817559a75ef05a0d3b18e1af9706b93f7c2473e..a1348f28bf6058b17e12258bd647c76c
                  final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // entity unique id
                  final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
                  final GameType playerGameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined); // player game type
-@@ -785,7 +800,25 @@ public final class JoinPackets {
+@@ -785,7 +801,31 @@ public final class JoinPackets {
          return definition;
      }
  
@@ -87,7 +101,13 @@ index 6817559a75ef05a0d3b18e1af9706b93f7c2473e..a1348f28bf6058b17e12258bd647c76c
 +        wrapper.cancel();
 +        // A failed replacement must not leave the previous packet available to START_GAME.
 +        wrapper.user().remove(PendingStructures.class);
-+        if (!(wrapper.read(STRUCTURE_TAG) instanceof CompoundTag rules)) {
++        final Tag tag;
++        try {
++            tag = wrapper.read(STRUCTURE_TAG);
++        } catch (final InformativeException malformed) {
++            return;
++        }
++        if (wrapper.read(Types.REMAINING_BYTES).length != 0 || !(tag instanceof CompoundTag rules)) {
 +            return;
 +        }
 +        for (final String name : List.of("processors", "template_pools", "jigsaws", "structure_sets")) {
@@ -140,10 +160,10 @@ index 5aa45f084a19d502e07d35fcdfaa6e998c2cad8c..b667e6fb85a3187c04d17c74969992ee
          }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/JigsawStructureDataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/JigsawStructureDataTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..151512ee9066b349bf490aa0f2a26f3d22a719c4
+index 0000000000000000000000000000000000000000..dd156ca84c5c3dc6ba87e70e74885fb922455829
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/JigsawStructureDataTest.java
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,163 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -211,6 +231,30 @@ index 0000000000000000000000000000000000000000..151512ee9066b349bf490aa0f2a26f3d
 +    @AfterEach
 +    void closePlatform() {
 +        this.via.close();
++    }
++
++    @Test
++    void malformedRulesBlockJoinUntilReplaced() {
++        final CompoundTag rules = new CompoundTag();
++        for (final String name : new String[]{"processors", "template_pools", "jigsaws", "structure_sets"}) {
++            rules.put(name, new ListTag<>());
++        }
++        this.send(rules);
++        final ByteBuf duplicate = Unpooled.buffer();
++        BedrockTypes.NETWORK_TAG.write(duplicate, rules);
++        BedrockTypes.NETWORK_TAG.write(duplicate, rules);
++        this.receive(duplicate);
++        assertNull(this.user.get(JoinPackets.PendingStructures.class));
++
++        this.send(rules);
++        final ByteBuf incomplete = Unpooled.buffer();
++        BedrockTypes.NETWORK_TAG.write(incomplete, rules);
++        incomplete.writerIndex(incomplete.writerIndex() - 1);
++        this.receive(incomplete);
++        assertNull(this.user.get(JoinPackets.PendingStructures.class));
++
++        this.send(rules);
++        assertEquals(rules, this.user.remove(JoinPackets.PendingStructures.class).rules());
 +    }
 +
 +    @Test
