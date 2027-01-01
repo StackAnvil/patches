@@ -27,6 +27,12 @@ Bedrock 1.26.70.3 walks the active voice vector for both named
 a server handle. Retain the event name on local voices too. Leave
 channel release and buffer disposal to the normal sound tick.
 
+Bedrock 1.26.70.3 checks listener reach with the original volume
+before 0x141a756f0 clamps it to [0, 1]. Keep silent requests only
+when a handle allows later updates. Slot +0x110 at 0x1496714b0
+looks for duplicate handles in the active voice list, so preserve
+playing channels and allow replacement before allocation.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..db56ed9ed1e7a597f698fcf81fb8c57fc80e6086
@@ -333,10 +339,10 @@ index 0000000000000000000000000000000000000000..9da39d1616e3358cb534ccd30c887dfd
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f70740c273b7f3f3f519bda38690e7d491d35cc0
+index 0000000000000000000000000000000000000000..040fd5d4ad0bc1a02660039ce2d38955128126d8
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
-@@ -0,0 +1,592 @@
+@@ -0,0 +1,621 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -377,6 +383,7 @@ index 0000000000000000000000000000000000000000..f70740c273b7f3f3f519bda38690e7d4
 +import net.minecraft.sounds.SoundSource;
 +import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
 +import net.raphimc.viabedrock.api.model.SoundListenerRange;
++import net.raphimc.viabedrock.protocol.model.PlaySound;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +import net.raphimc.viabedrock.protocol.model.SoundUpdate;
 +import net.minecraft.world.phys.Vec3;
@@ -453,12 +460,14 @@ index 0000000000000000000000000000000000000000..f70740c273b7f3f3f519bda38690e7d4
 +        if (!access.viaFabricPlusBedrock$isLoaded()) return;
 +        if (request != null) {
 +            final Vec3 listener = engine.getListenerTransform().position();
-+            if (!request.play.sound().passesListenerRange((float) listener.x, (float) listener.y, (float) listener.z)) return;
-+            if (request.play.sound().startDelay() == null) BedrockSoundCaptions.accept(request.play);
++            if (!request.source.passesListenerRange((float) listener.x, (float) listener.y, (float) listener.z)) return;
 +        }
 +        final State state = STATES.computeIfAbsent(engine, _ -> new State());
 +        if (state.abandoned) return;
-+        if (request != null) state.register(request);
++        if (request != null) {
++            if (!state.register(request)) return;
++            if (request.play.sound().startDelay() == null) BedrockSoundCaptions.accept(request.play);
++        }
 +        if (state.pending.incrementAndGet() > 32) { state.pending.decrementAndGet(); cancel(state, request); return; }
 +        final long generation = state.generation.get();
 +        final long animationGeneration = state.animationGeneration.get();
@@ -520,9 +529,11 @@ index 0000000000000000000000000000000000000000..f70740c273b7f3f3f519bda38690e7d4
 +                ViaFabricPlusBedrock.impl().logger().warn("Invalid server sound start delay");
 +                return;
 +            }
++            final ServerRequest request = ServerRequest.fromPacket(play);
++            if (request == null) return;
 +            final var position = play.sound().positionEighths();
 +            play(play.sound().name(), new Vec3(position.x() / 8D, position.y() / 8D, position.z() / 8D),
-+                    () -> BedrockServerSounds.resolve(play), new ServerRequest(play));
++                    () -> BedrockServerSounds.resolve(request.play), request);
 +        } else if (message instanceof SoundPlaybackMessage.Update update) {
 +            STATES.values().forEach(state -> {
 +                final ServerRequest request = state.handles.get(update.handle());
@@ -594,12 +605,13 @@ index 0000000000000000000000000000000000000000..f70740c273b7f3f3f519bda38690e7d4
 +    }
 +
 +    static final class ServerRequest {
-+        private final SoundPlaybackMessage.Play play;
++        final PlaySound source;
++        final SoundPlaybackMessage.Play play;
 +        private final BedrockSoundEnvelope envelope;
 +        private final ArrayDeque<Command> commands = new ArrayDeque<>();
 +        private volatile boolean cancelled, paused;
 +        private long musicGeneration;
-+        private volatile ChannelAccess.ChannelHandle handle;
++        volatile ChannelAccess.ChannelHandle handle;
 +        private volatile BedrockBuiltinAssets.Contents.ResolvedSound sound;
 +        private Voice voice;
 +        BedrockPcmStream stream;
@@ -615,11 +627,28 @@ index 0000000000000000000000000000000000000000..f70740c273b7f3f3f519bda38690e7d4
 +            return this.sound != null && this.sound.event().category().equals("music");
 +        }
 +
++        static ServerRequest fromPacket(final SoundPlaybackMessage.Play play) {
++            final PlaySound source = play.sound();
++            // The listener radius uses the supplied volume. Only the backend gain is limited.
++            final float volume = source.volume() > 0 ? Math.min(source.volume(), 1F) : 0F;
++            if (volume == 0 && source.serverHandle() == null) return null;
++            if (volume == source.volume()) return new ServerRequest(play);
++            final var sound = new PlaySound(source.name(), source.positionEighths(), volume, source.pitch(),
++                    source.loopCount(), source.bypassListenerRange(), source.serverHandle(), source.playbackPosition(),
++                    source.startDelay(), source.soundOptions());
++            return new ServerRequest(new SoundPlaybackMessage.Play(sound, play.fallback(), play.category()), source, System.nanoTime());
++        }
++
 +        ServerRequest(final SoundPlaybackMessage.Play play) {
 +            this(play, System.nanoTime());
 +        }
 +
 +        ServerRequest(final SoundPlaybackMessage.Play play, final long now) {
++            this(play, play.sound(), now);
++        }
++
++        private ServerRequest(final SoundPlaybackMessage.Play play, final PlaySound source, final long now) {
++            this.source = source;
 +            this.play = play;
 +            this.envelope = new BedrockSoundEnvelope(play.sound().volume());
 +            final Float delay = play.sound().startDelay();
@@ -874,14 +903,20 @@ index 0000000000000000000000000000000000000000..f70740c273b7f3f3f519bda38690e7d4
 +        private volatile boolean paused, abandoned;
 +        private volatile Set<SoundSource> pauseExceptions = Set.of();
 +
-+        void register(final ServerRequest request) {
-+            request.musicGeneration = this.musicStops.get();
-+            this.requests.add(request);
++        boolean register(final ServerRequest request) {
 +            final Long id = request.play.sound().serverHandle();
 +            if (id != null) {
-+                final ServerRequest replaced = this.handles.put(id, request);
-+                if (replaced != null) cancel(this, replaced);
++                final ServerRequest existing = this.handles.get(id);
++                // Serialize replacement with the sound thread assigning the channel.
++                if (existing != null) synchronized (existing) {
++                    if (existing.handle != null && !existing.handle.isStopped()) return false;
++                    cancel(this, existing);
++                }
++                this.handles.put(id, request);
 +            }
++            request.musicGeneration = this.musicStops.get();
++            this.requests.add(request);
++            return true;
 +        }
 +
 +        boolean resolved(final ServerRequest request, final BedrockBuiltinAssets.Contents.ResolvedSound sound) {
@@ -1377,10 +1412,10 @@ index 0000000000000000000000000000000000000000..717a39390f14669b8d4fe78490bfce8a
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b9ea95029d97f80cb15eb2b9ee68d905cbe37a29
+index 0000000000000000000000000000000000000000..8c92f3f694257cf87621215086d27024b4a845f3
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,256 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1460,6 +1495,41 @@ index 0000000000000000000000000000000000000000..b9ea95029d97f80cb15eb2b9ee68d905
 +        assertEquals(2, request.prepare(PCM, FORMAT, SELECTION, 1_375_000_000L));
 +        assertEquals(7, request.stream.read(2).get());
 +        assertEquals(2, request.stream.read(100).remaining());
++    }
++
++    @Test
++    void loudRequestsKeepTheirExtendedReachButUseUnitPlaybackGain() {
++        final var request = packet(2, null);
++        assertTrue(request.source.passesListenerRange(24, 0, 0));
++        assertFalse(request.source.passesListenerRange(32, 0, 0));
++        assertEquals(1F, request.play.sound().volume());
++        assertEquals(.5F, packet(.5F, null).play.sound().volume());
++    }
++
++    @Test
++    void silentRequestsRequireAHandleForLaterUpdates() {
++        for (final float volume : new float[]{0, -1, Float.NaN, Float.NEGATIVE_INFINITY}) {
++            assertNull(packet(volume, null));
++            assertEquals(0F, packet(volume, 0L).play.sound().volume());
++        }
++    }
++
++    private static BedrockSoundPlayback.ServerRequest packet(final float volume, final Long handle) {
++        final var sound = new PlaySound("effect", new BlockPosition(0, 0, 0), volume, 1, 0, false, handle, null, null, null);
++        return BedrockSoundPlayback.ServerRequest.fromPacket(new SoundPlaybackMessage.Play(sound, "", SoundSource.MASTER.ordinal()));
++    }
++
++    @Test
++    void duplicateHandleKeepsThePlayingVoiceUntilItStops() {
++        final var state = new BedrockSoundPlayback.State();
++        final var active = packet(1, 0L);
++        assertTrue(state.register(active));
++        active.handle = mock(ChannelAccess.ChannelHandle.class);
++        assertFalse(state.register(packet(1, 0L)));
++        assertTrue(BedrockSoundPlayback.current(state, 0, 0, active));
++        when(active.handle.isStopped()).thenReturn(true);
++        assertTrue(state.register(packet(1, 0L)));
++        assertFalse(BedrockSoundPlayback.current(state, 0, 0, active));
 +    }
 +
 +    @Test
