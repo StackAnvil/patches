@@ -152,6 +152,22 @@ final class MapPixelsTest {
     }
 
     @Test
+    void paintsFlatRisingAndFallingSandAlongTheShore() {
+        // Bedrock 1.26.70.3, seed 42, X 54 and Z 37 through 40.
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 54 || z < 37 || z > 40) return Float.NaN;
+            colors[0] = MapPixels.color("sand");
+            if (colors[0] == MapPixels.UNKNOWN) return Float.NaN;
+            return z == 39 ? 65 : 64;
+        });
+        final int start = (38 + 64) * 128 + 54 + 64;
+        assertEquals(0xFF8CC9D5, pixels[start]);
+        assertEquals(0xFFA3E9F7, pixels[start + 128]);
+        assertEquals(0xFF73A4AE, pixels[start + 256]);
+    }
+
+    @Test
     void keepsServerPixelsAndSkipsMissingTerrain() {
         final int[] pixels = new int[128 * 128];
         final BitSet sent = new BitSet();

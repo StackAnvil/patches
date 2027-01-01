@@ -507,7 +507,7 @@ public final class MapPixels {
                     "birch_standing_sign", "birch_wood", "bone_block", "candle", "chiseled_sandstone",
                     "cut_sandstone", "cut_sandstone_double_slab", "cut_sandstone_slab", "end_brick_stairs",
                     "end_bricks", "end_stone", "end_stone_brick_double_slab", "end_stone_brick_slab",
-                    "end_stone_brick_wall", "glowstone", "ochre_froglight", "sandstone", "sandstone_double_slab",
+                    "end_stone_brick_wall", "glowstone", "ochre_froglight", "sand", "sandstone", "sandstone_double_slab",
                     "sandstone_slab", "sandstone_stairs", "sandstone_wall", "smooth_sandstone",
                     "smooth_sandstone_double_slab", "smooth_sandstone_slab", "smooth_sandstone_stairs",
                     "stripped_birch_log", "stripped_birch_wood", "turtle_egg" -> 0xA3E9F7;
