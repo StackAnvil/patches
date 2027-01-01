@@ -547,6 +547,7 @@ public final class MapPixels {
                     "polished_diorite_stairs", "quartz_block", "quartz_bricks", "quartz_double_slab", "quartz_pillar",
                     "quartz_slab", "quartz_stairs", "sea_lantern", "smooth_quartz", "smooth_quartz_double_slab",
                     "smooth_quartz_slab", "smooth_quartz_stairs", "stripped_pale_oak_log", "stripped_pale_oak_wood" -> 0xF5FCFF;
+            case "seagrass" -> 0xFF4040;
             case "lapis_block" -> 0xFF804A;
             case "blue_ice", "frosted_ice", "ice", "packed_ice" -> 0xFFA0A0;
             case "compound_creator", "element_constructor", "hard_white_stained_glass", "lab_table", "lodestone",

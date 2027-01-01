@@ -168,6 +168,20 @@ final class MapPixelsTest {
     }
 
     @Test
+    void paintsSeagrassAtTheSurfaceBesideIce() {
+        // Bedrock 1.26.70.3, X 61 and Z 28 through 29. Both surfaces are at sea level.
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 61 || z < 28 || z > 29) return Float.NaN;
+            colors[0] = MapPixels.color(z == 28 ? "ice" : "seagrass");
+            return colors[0] == MapPixels.UNKNOWN ? Float.NaN : 62;
+        });
+        final int ice = (28 + 64) * 128 + 61 + 64;
+        assertEquals(0xFFDC8A8A, pixels[ice]);
+        assertEquals(0xFFDC3737, pixels[ice + 128]);
+    }
+
+    @Test
     void keepsServerPixelsAndSkipsMissingTerrain() {
         final int[] pixels = new int[128 * 128];
         final BitSet sent = new BitSet();
