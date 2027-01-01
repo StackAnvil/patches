@@ -73,6 +73,28 @@ hunger on Normal and Hard. It started eating on Peaceful. A held
 restart can straddle a difficulty or hunger update, so check the
 current admission rules and food variant before restarting FEED.
 
+End feeding when the selected hotbar slot actually changes. Protocol
+2259 PlayerHotbar and local MobEquipment can change selection before
+Java acknowledges it, or change it back without an acknowledgment.
+Ignore invalid and repeated slots so they cannot cancel a held use.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
+index 0fea9f84eb550e59a27031ee50f1ee073eeed13d..439861bf55cb43e36daf9c5933e9eb41c9bea511 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
+@@ -262,6 +262,12 @@ public class InventoryContainer extends Container {
+         if (slot < 0 || slot >= 9) {
+             return false;
+         }
++        if (slot != this.selectedHotbarSlot) {
++            final EntityTracker entities = this.user.get(EntityTracker.class);
++            if (entities != null && entities.getClientPlayer() != null) {
++                entities.getClientPlayer().foodUseFeed().stop();
++            }
++        }
+         // A server burst may select several slots before Java reports one equipment change.
+         // Returning to the original slot can leave Java with nothing to report.
+         if (this.pendingSelection != null && slot == this.pendingSelection.previousSlot()) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index 8cf6297a9a31e24dc07cf3903b019c3e94fccce1..d6fee63f6dbb26ea410194383c2ff636af893345 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -759,21 +781,6 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd7782
          return new BedrockInventoryTransaction(
                  0, null, null, ComplexInventoryTransaction_Type.ItemUseTransaction,
                  new InventoryTransactionData.UseItemTransactionData(
-diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 9888d02228929ddb49a12b92f3be9501adfc4676..36549db8fed7477a4fcb4e4e6f88debc66c71e26 100644
---- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-+++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-@@ -1195,6 +1195,10 @@ public final class InventoryPackets {
-                 ServerboundBedrockPackets.MOB_EQUIPMENT,
-                 wrapper -> {
-                     final short slot = wrapper.read(Types.SHORT); // slot
-+                    final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-+                    if (entityTracker != null && entityTracker.getClientPlayer() != null) {
-+                        entityTracker.getClientPlayer().foodUseFeed().stop();
-+                    }
-                     wrapper.user()
-                             .get(InventoryTracker.class)
-                             .getInventoryContainer()
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ShooterRelease.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ShooterRelease.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..90d955c55d398d7fc269778bb3856fccb9e96d54
@@ -1786,6 +1793,78 @@ index 0000000000000000000000000000000000000000..6b43765c405474286c5682eb88eaee9d
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java
+index eab8439bea6da2c46b08cbb49a2cc1aa3cb20622..f814a6e165d0184aa17dadecc5fbbfd4856ce21c 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java
+@@ -29,6 +29,7 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets
+ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.api.model.entity.FoodUseFeed;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+@@ -51,6 +52,17 @@ import static org.mockito.Mockito.*;
+ 
+ class HotbarSelectionPacketTest {
+ 
++    @Test
++    void serverSelectionEndsFoodUseBeforeTheJavaEquipmentReply() throws Exception {
++        final Fixture fixture = new Fixture();
++        final FoodUseFeed feed = fixture.startEating();
++        fixture.serverSelection(2, false, false);
++        fixture.serverSelection(0, true, true);
++        assertTrue(feed.active());
++        fixture.serverSelection(2, true, true);
++        assertFalse(feed.active());
++    }
++
+     @Test
+     void onlyTheFinalItemReportedByJavaRefreshesTheHoveredActor() throws Exception {
+         final Fixture fixture = new Fixture();
+@@ -72,6 +84,7 @@ class HotbarSelectionPacketTest {
+         final EntityTracker entities = mock(EntityTracker.class);
+         final ClientPlayerEntity player = mock(ClientPlayerEntity.class);
+         when(entities.getClientPlayer()).thenReturn(player);
++        when(player.foodUseFeed()).thenReturn(new FoodUseFeed());
+         when(player.hoveredActorRuntimeId()).thenReturn(174L);
+         fixture.stores.put(EntityTracker.class, entities);
+         fixture.stores.put(ItemRewriter.class, mock(ItemRewriter.class));
+@@ -149,6 +162,7 @@ class HotbarSelectionPacketTest {
+     void javaSlotsAreRejectedBeforeByteNarrowing(final int slot) throws Exception {
+         final Fixture fixture = new Fixture();
+         assertTrue(fixture.inventory.setSelectedHotbarSlot(4));
++        final FoodUseFeed feed = fixture.startEating();
+         final var input = Unpooled.buffer();
+         try {
+             input.writeShort(slot);
+@@ -156,6 +170,7 @@ class HotbarSelectionPacketTest {
+             fixture.protocol.serverbound(packet);
+             assertTrue(packet.isCancelled());
+             assertFalse(input.isReadable());
++            assertTrue(feed.active());
+             assertEquals(4, fixture.inventory.getSelectedHotbarSlot());
+         } finally {
+             input.release();
+@@ -189,6 +204,17 @@ class HotbarSelectionPacketTest {
+             this.inventory = tracker.getInventoryContainer();
+         }
+ 
++        private FoodUseFeed startEating() {
++            final EntityTracker entities = mock(EntityTracker.class);
++            final ClientPlayerEntity player = mock(ClientPlayerEntity.class);
++            final FoodUseFeed feed = new FoodUseFeed();
++            when(entities.getClientPlayer()).thenReturn(player);
++            when(player.foodUseFeed()).thenReturn(feed);
++            this.stores.put(EntityTracker.class, entities);
++            feed.start(5 << 16);
++            return feed;
++        }
++
+         private void serverSelection(final int slot, final boolean select, final boolean accepted) throws Exception {
+             final var input = Unpooled.buffer();
+             final var output = Unpooled.buffer();
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/InteractionPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/InteractionPacketsTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..df80204c1d9af7fa502a521072009ea0dd96c4ac
