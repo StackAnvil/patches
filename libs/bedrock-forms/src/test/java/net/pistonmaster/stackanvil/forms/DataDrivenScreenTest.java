@@ -71,6 +71,27 @@ final class DataDrivenScreenTest {
     }
 
     @Test
+    void dropdownsKeepTheSameOrderedValuesAndActionForLiteralAndBoundOptions() {
+        var screens = new DataDrivenScreen(List.of(pack("""
+                [{"component":"minecraft:form_dropdown","attribs":{
+                    "options":[{"label":"North","value":12},{"label":"South","value":-3}],
+                    "value":-3,"onChange":{"$path":"$.menu.box.direction.setNumber"}}},
+                 {"component":"minecraft:form_dropdown","attribs":{
+                    "options":{"$path":"$.menu.box.choices.getObjectArray"},
+                    "value":-3,"onChange":{"$path":"$.menu.box.direction.setNumber"}}}]
+                """)));
+
+        var controls = screens.resolve("menu", null, (store, property, path) ->
+                Map.of("length", 2, "1", Map.of("label", "South", "value", -3),
+                        "0", Map.of("label", "North", "value", 12)), text -> text).controls();
+        var dropdown = assertInstanceOf(DataDrivenScreen.Dropdown.class, controls.getFirst());
+        assertEquals(List.of(new DataDrivenScreen.Option("North", 12), new DataDrivenScreen.Option("South", -3)), dropdown.options());
+        assertEquals(-3, dropdown.value());
+        assertEquals(new DataDrivenScreen.Binding("menu", "box", "direction"), dropdown.binding());
+        assertEquals(dropdown, controls.get(1));
+    }
+
+    @Test
     void malformedPathsCannotRedirectAnActionOrHideLaterControls() {
         var screens = new DataDrivenScreen(List.of(pack("""
                 [{"component":"minecraft:context","attribs":{"data":{"$path":"$.menu.box"}},"children":[

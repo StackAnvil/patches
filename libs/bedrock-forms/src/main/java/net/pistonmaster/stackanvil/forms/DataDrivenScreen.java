@@ -323,10 +323,16 @@ public class DataDrivenScreen {
                 }
                 case "Form.Dropdown", "minecraft:form_dropdown" -> {
                     final List<Option> options = new ArrayList<>();
-                    final List<?> entries = entries(this.value(attribs, "options", context));
+                    final JsonElement source = attribs.get("options");
+                    final List<?> entries = source instanceof JsonArray array ? array.asList() : entries(this.evaluate(source, context));
                     if (entries != null) {
                         for (int index = 0; index < entries.size(); index++) {
-                            if (entries.get(index) instanceof Map<?, ?> option) {
+                            final Object entry = entries.get(index);
+                            if (entry instanceof JsonObject option) {
+                                final String label = stringMember(option, "label");
+                                final double value = option.get("value") instanceof JsonPrimitive id && id.isNumber() ? id.getAsDouble() : index;
+                                options.add(new Option(this.text.apply(label == null ? "" : label), value));
+                            } else if (entry instanceof Map<?, ?> option) {
                                 options.add(new Option(this.text.apply(option.get("label") instanceof String label ? label : ""),
                                         number(option.get("value"), index)));
                             }
