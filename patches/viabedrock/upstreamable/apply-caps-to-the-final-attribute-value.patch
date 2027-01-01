@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:25:45 +0100
+Subject: [PATCH] fix(attributes): apply caps to the final attribute value
+
+Protocol 2259 uses operation 3 for a cap. Bedrock 1.26.70.3 at
+0x144295ca0 takes the lowest cap across all operands and tests it
+before the minimum. Arithmetic modifiers still use their operand.
+
+Apply the same limit to server values and locally recalculated
+movement. Check the transmitted walking and sprint speeds and
+restore ordinary speed once the server removes both caps.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/EntityAttribute.java b/src/main/java/net/raphimc/viabedrock/protocol/model/EntityAttribute.java
+index 439eaf5fe7f71f60cb26ad7877acaa1a1fc8de04..11cd57d9d2af7460dc9e30833eed8e04001aadb4 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/model/EntityAttribute.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/EntityAttribute.java
+@@ -17,7 +17,6 @@
+  */
+ package net.raphimc.viabedrock.protocol.model;
+ 
+-import net.raphimc.viabedrock.api.util.MathUtil;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.AttributeModifierOperation;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.AttributeOperands;
+ 
+@@ -39,9 +38,15 @@ public record EntityAttribute(String name, float currentValue, float minValue, f
+     }
+ 
+     public float computeClampedValue() {
+-        final float minValue = this.computeMinValue();
+-        final float maxValue = this.computeMaxValue();
+-        return MathUtil.clamp(this.currentValue, minValue, maxValue);
++        // A cap limits the final value, independent of the operand used for arithmetic modifiers.
++        float upper = this.computeMaxValue();
++        for (final Modifier modifier : this.modifiers) {
++            if (modifier.operation == AttributeModifierOperation.OPERATION_CAP) {
++                upper = Math.min(upper, modifier.amount);
++            }
++        }
++        // Bedrock checks the upper limit first, even if a cap falls below the minimum.
++        return this.currentValue > upper ? upper : Math.max(this.currentValue, this.computeMinValue());
+     }
+ 
+     public float computeCurrentValue() {
+@@ -84,13 +89,6 @@ public record EntityAttribute(String name, float currentValue, float minValue, f
+                 applied.add(modifier.name);
+             }
+         }
+-        applied.clear();
+-        for (Modifier modifier : this.modifiers) {
+-            if (modifier.operation == AttributeModifierOperation.OPERATION_CAP && modifier.operand == operand && !applied.contains(modifier.name)) {
+-                result = Math.min(result, modifier.amount);
+-                applied.add(modifier.name);
+-            }
+-        }
+         return result;
+     }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerMovementAttributeTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerMovementAttributeTest.java
+index 8706cd0f0d7416c01edf39b47728079088369806..a844c633b0b572e656c51ad61d739d6a541e6a68 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerMovementAttributeTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerMovementAttributeTest.java
+@@ -162,6 +162,23 @@ class ClientPlayerMovementAttributeTest {
+         assertEquals((double) walking.currentValue(), this.lastPacket().get(Types.DOUBLE, 0));
+     }
+ 
++    @Test
++    void movementPacketUsesTheLowestCapRegardlessOfOperandOrSprintState() throws Exception {
++        final var cap = new EntityAttribute.Modifier("a", "limit", 0.09F,
++                AttributeModifierOperation.OPERATION_CAP, AttributeOperands.OPERAND_MIN, false);
++        final var lower = new EntityAttribute.Modifier("b", "slow", 0.05F,
++                AttributeModifierOperation.OPERATION_CAP, AttributeOperands.OPERAND_CURRENT, false);
++        final var walking = movement(0.1F, 0.1F, 0F, 1F).withModifiers(new EntityAttribute.Modifier[]{cap});
++        this.player.updateAttributes(new EntityAttribute[]{walking});
++        assertEquals((double) 0.09F, this.lastPacket().get(Types.DOUBLE, 0));
++        this.player.updateAttributes(new EntityAttribute[]{walking.withModifiers(new EntityAttribute.Modifier[]{cap, lower})});
++        assertEquals((double) 0.05F, this.lastPacket().get(Types.DOUBLE, 0));
++        this.player.setSprinting(true);
++        assertSprint(this.lastPacket(), 0.05F);
++        this.player.updateAttributes(new EntityAttribute[]{movement(0.13F, 0.1F, 0F, 1F)});
++        assertSprint(this.lastPacket(), 0.13F);
++    }
++
+     @Test
+     void normalizesAfterNativeLimitsAndRetainsOtherNativeModifiers() throws Exception {
+         final EntityAttribute.Modifier custom = new EntityAttribute.Modifier("custom", "custom", 0.5F,
