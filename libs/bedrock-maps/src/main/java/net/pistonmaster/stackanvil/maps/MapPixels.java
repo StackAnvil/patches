@@ -249,6 +249,19 @@ public final class MapPixels {
         return result;
     }
 
+    /** Bedrock 1.26.70.3 logs expose bark to the map when their pillar axis is horizontal. */
+    public static int color(final String identifier, final String pillarAxis) {
+        if (!"x".equals(pillarAxis) && !"z".equals(pillarAxis)) return color(identifier);
+        return switch (identifier) {
+            case "oak_log", "jungle_log", "mangrove_log" -> 0x315681;
+            case "acacia_log", "pale_oak_log" -> 0x707070;
+            case "spruce_log" -> 0x334C66;
+            case "birch_log" -> 0xF5FCFF;
+            case "cherry_log" -> 0x232939;
+            default -> color(identifier);
+        };
+    }
+
     public static int color(final String identifier) {
         return switch (identifier) {
             // The surface below supplied the color on both the gold and diamond test floors.
