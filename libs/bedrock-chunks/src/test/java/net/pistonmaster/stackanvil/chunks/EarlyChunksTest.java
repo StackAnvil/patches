@@ -23,6 +23,21 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class EarlyChunksTest {
     @Test
+    void expandingRadiusReleasesNearbyChunksOnceAndKeepsTheTeleportDestination() {
+        var chunks = new EarlyChunks();
+        chunks.keep(-6, 0, new byte[]{1});
+        chunks.keep(100, 10, new byte[]{2});
+        chunks.keep(7, 0, new byte[]{3});
+        var nearby = chunks.takeNewlyLoadable((x, z) -> ChunkWindow.contains(x, z, 0, 0, 7));
+        assertEquals(2, nearby.size());
+        assertArrayEquals(new byte[]{1}, nearby.getFirst());
+        assertArrayEquals(new byte[]{3}, nearby.getLast());
+        var remaining = chunks.takeLoadable((x, z) -> true);
+        assertEquals(1, remaining.size());
+        assertArrayEquals(new byte[]{2}, remaining.getFirst());
+    }
+
+    @Test
     void replacesNegativeChunkAndDrainsOnlyLoadablePackets() {
         var chunks = new EarlyChunks();
         chunks.keep(-1, -3, new byte[]{1});

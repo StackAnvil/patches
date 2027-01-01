@@ -48,13 +48,22 @@ public class EarlyChunks {
 
     /** Returns the kept packets now inside the load range in arrival order and forgets every kept packet. */
     public List<byte[]> takeLoadable(final LoadRange range) {
+        final List<byte[]> loadable = this.takeNewlyLoadable(range);
+        this.packets.clear();
+        return loadable;
+    }
+
+    /** Radius increases can release nearby chunks before the next center update. */
+    public List<byte[]> takeNewlyLoadable(final LoadRange range) {
         final List<byte[]> loadable = new ArrayList<>();
-        for (final Map.Entry<Long, byte[]> entry : this.packets.entrySet()) {
+        final Iterator<Map.Entry<Long, byte[]>> entries = this.packets.entrySet().iterator();
+        while (entries.hasNext()) {
+            final Map.Entry<Long, byte[]> entry = entries.next();
             if (range.contains((int) (entry.getKey() >> 32), entry.getKey().intValue())) {
                 loadable.add(entry.getValue());
+                entries.remove();
             }
         }
-        this.packets.clear();
         return loadable;
     }
 
