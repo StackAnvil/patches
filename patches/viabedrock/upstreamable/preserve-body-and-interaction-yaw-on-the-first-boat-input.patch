@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 16:51:34 +0100
+Subject: [PATCH] fix(input): preserve body and interaction yaw on the first
+ boat input
+
+Bedrock 1.26.70.3 sends the turned head on the first predicted
+boat frame and retains the previous body and interaction yaw until
+the next frame. Keep the two transmitted angles together so a
+rendered camera turn cannot move the interaction ahead of the body.
+
+BDS 1.26.71.1 trials on protocol 2259 boarded boats at three angles
+from the air and the ground. PlayerAuthInput reported 45 to -90,
+45 to 0 and -45 to -180 degrees with the same one-frame delay.
+Compare the first two frames and the first input after unlink.
+Repeated links must not restart the delay.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 7e231221d610d5d0cf2535a53ca32d2797ade588..6a90cf8c0a821233320386643249c88ab2c8ae0d 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -139,6 +139,8 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private Position3f requestedDismountExit;
+     private NativeVehicleLerp vehicleLerp;
+     private boolean groundedAtBoarding;
++    private boolean boarding;
++    private InputYaw previousInputYaw;
+     private long predictedVehicleRuntimeId = -1;
+     private Position3f previousVehiclePosition;
+     private Position3f lastVehicleDelta = Position3f.ZERO;
+@@ -1124,6 +1126,16 @@ public class ClientPlayerEntity extends PlayerEntity {
+         }
+     }
+ 
++    /** Boat steering turns the head one input before body and interaction yaw. */
++    public InputYaw advanceInputYaw(final Entity vehicle, final float body, final float interaction) {
++        final boolean firstBoatInput = this.boarding && vehicle != null && vehicle.javaType().isOrHasParent(EntityTypes26_4.ABSTRACT_BOAT);
++        this.boarding = false;
++        if (!firstBoatInput || this.previousInputYaw == null) {
++            this.previousInputYaw = new InputYaw(body, interaction);
++        }
++        return this.previousInputYaw;
++    }
++
+     public void addPredictedVehicleInput(final Entity vehicle) {
+         this.addAuthInputData(PlayerAuthInputData.IsInClientPredictedVehicle);
+         if (vehicle.javaType().isOrHasParent(EntityTypes26_4.ABSTRACT_BOAT)) {
+@@ -1179,6 +1191,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+         }
+         if (this.mountRuntimeId != runtimeId) {
+             this.groundedAtBoarding = this.isOnGround();
++            this.boarding = runtimeId != -1;
+             this.vehicleLerp = null;
+             // A new riding link can replace the old mount before its unlink arrives.
+             this.requestedDismount = false;
+@@ -1413,6 +1426,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+                 || newRotation != null && !this.rotation.equals(newRotation) || this.onGround != newOnGround;
+     }
+ 
++    public record InputYaw(float body, float interaction) {
++    }
++
+     public record DimensionChangeInfo(Long loadingScreenId) {
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 408b61cdb2f844a7eb3438ea48b3724a076765bc..2d46e1fc976412cedea71626ac7a005e1d87c077 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -1097,7 +1097,9 @@ public final class ClientPlayerPackets {
+             final Position2f movement = CameraMovement.movement(scheme, directions, clientPlayer.rotation().y(), view.y());
+             wrapper.write(BedrockTypes.FLOAT_LE, clientPlayer.rotation().x()); // pitch
+             final float bodyYaw = scheme == null || scheme == 0 ? clientPlayer.rotation().y() : effects.heading().advance(scheme, directions, clientPlayer.rotation().y());
+-            wrapper.write(BedrockTypes.FLOAT_LE, bodyYaw); // yaw
++            final Position2f interactRotation = camera.interactionRotation(wrapper.user(), clientPlayer.rotation(), clientPlayer.position());
++            final var inputYaw = clientPlayer.advanceInputYaw(vehicle, bodyYaw, interactRotation.y());
++            wrapper.write(BedrockTypes.FLOAT_LE, inputYaw.body()); // yaw
+             wrapper.write(BedrockTypes.POSITION_3F, inputPosition); // predicted player or vehicle position
+             wrapper.write(BedrockTypes.POSITION_2F, ItemUseModifiers.apply(movement, itemUseScale)); // move vector
+             wrapper.write(BedrockTypes.FLOAT_LE, clientPlayer.rotation().z()); // head yaw
+@@ -1111,9 +1113,8 @@ public final class ClientPlayerPackets {
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, InputMode.Mouse.getValue()); // input mode
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, ClientPlayMode.Screen.getValue()); // play mode
+             wrapper.write(BedrockTypes.VAR_INT, NewInteractionModel.Touch.getValue()); // interaction mode
+-            final Position2f interactRotation = camera.interactionRotation(wrapper.user(), clientPlayer.rotation(), clientPlayer.position());
+             wrapper.write(BedrockTypes.FLOAT_LE, interactRotation.x()); // interact pitch
+-            wrapper.write(BedrockTypes.FLOAT_LE, interactRotation.y()); // interact yaw
++            wrapper.write(BedrockTypes.FLOAT_LE, inputYaw.interaction()); // interact yaw
+             if (predictionStorage.movementSyncDue(clientPlayer.age())) {
+                 final var sync = PacketWrapper.create(ServerboundBedrockPackets.MOVEMENT_PREDICTION_SYNC, wrapper.user());
+                 writeMovementSync(sync, clientPlayer, completedPrediction ? prediction.posture() : inputPosture);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
+index 34c68f6f4486a511198d78566b4e8c542151a302..ef9f8c7eb0366910be5d73d4a0877b9a1111fc3a 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
+@@ -139,6 +139,26 @@ class CompletedFramePositionTest {
+         }
+     }
+ 
++    @Test
++    void firstBoatInputTurnsTheHeadBeforeTheBodyAndInteraction() throws Exception {
++        try (Fixture fixture = new Fixture()) {
++            fixture.player.setRotation(new Position3f(12F, 45F, 45F));
++            final Input walking = fixture.tick();
++            final Entity boat = fixture.mount(EntityTypes26_4.OAK_BOAT);
++            fixture.player.setRotation(new Position3f(12F, -90F, -90F));
++            final Input boarding = fixture.tick();
++            assertEquals(boat.uniqueId(), boarding.vehicleId());
++            assertEquals(-90F, boarding.headYaw());
++            assertEquals(45F, boarding.bodyYaw());
++            assertEquals(walking.interactYaw(), boarding.interactYaw());
++
++            fixture.player.setMountEntityRuntimeId(boat.runtimeId());
++            final Input seated = fixture.tick();
++            assertEquals(-90F, seated.bodyYaw());
++            assertEquals(-90F, seated.interactYaw());
++        }
++    }
++
+     @Test
+     void freeCameraReportsItsViewDirectionWithoutTurningThePlayer() throws Exception {
+         try (Fixture fixture = new Fixture()) {
+@@ -1080,7 +1100,8 @@ class CompletedFramePositionTest {
+                 PlayerPosture.STANDING, false, false, false, false, 1F, false, false);
+     }
+ 
+-    private record Input(Position3f position, Position3f velocity, long tick, Long vehicleId, Set<PlayerAuthInputData> flags, float interactYaw, Position3f camera) { }
++    private record Input(Position3f position, Position3f velocity, long tick, Long vehicleId, Set<PlayerAuthInputData> flags,
++                         float bodyYaw, float headYaw, float interactYaw, Position3f camera) { }
+ 
+     private static final class TestProtocol extends BedrockProtocol {
+ 
+@@ -1390,10 +1411,10 @@ class CompletedFramePositionTest {
+                 wrapper.writeToBuffer(bytes);
+                 assertEquals(ServerboundBedrockPackets.PLAYER_AUTH_INPUT.getId(), Types.VAR_INT.readPrimitive(bytes));
+                 BedrockTypes.FLOAT_LE.read(bytes);
+-                BedrockTypes.FLOAT_LE.read(bytes);
++                final float bodyYaw = BedrockTypes.FLOAT_LE.read(bytes);
+                 final Position3f position = BedrockTypes.POSITION_3F.read(bytes);
+                 BedrockTypes.POSITION_2F.read(bytes);
+-                BedrockTypes.FLOAT_LE.read(bytes);
++                final float headYaw = BedrockTypes.FLOAT_LE.read(bytes);
+                 final int count = BedrockTypes.UNSIGNED_VAR_INT.read(bytes);
+                 final Set<PlayerAuthInputData> flags = EnumSet.noneOf(PlayerAuthInputData.class);
+                 for (int i = 0; i < count; i++) {
+@@ -1417,7 +1438,7 @@ class CompletedFramePositionTest {
+                 final Position3f camera = BedrockTypes.POSITION_3F.read(bytes);
+                 BedrockTypes.POSITION_2F.read(bytes);
+                 assertFalse(bytes.isReadable());
+-                return new Input(position, velocity, tick, vehicleId, flags, interactYaw, camera);
++                return new Input(position, velocity, tick, vehicleId, flags, bodyYaw, headYaw, interactYaw, camera);
+             } finally {
+                 bytes.release();
+             }
