@@ -18,8 +18,17 @@ Bedrock 1.26.70.3 samples the current fade at 0x1428184d0 and
 sets new points from the DSP clock at 0x142818650. Reusing the
 initial deadline for each fade loses elapsed time between updates.
 
+Bedrock 1.26.70.3 queues an unresolved runtime ID with the internal
+voice at 0x144106a00. The visitor at 0x147721940 keeps the pair
+on a lookup miss and transfers it to the actor once resolved. Keep
+the packet position during lookup and drop the lookup after binding.
+
+Use the actor position as the movement baseline, separate from the
+packet origin. Bedrock 1.26.70.3 at 0x148bbdbc0 updates the voice
+and its baseline only when squared displacement exceeds 0.1F.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
-index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d67031abf5 100644
+index 33aadd0159e5863852a75850993b0aea0c1197bf..6420de2dc93dd3ef465e19088d628b424b35714a 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 @@ -21,8 +21,12 @@
@@ -59,26 +68,35 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
  import java.nio.ByteBuffer;
  import java.util.ArrayDeque;
  import java.util.Arrays;
-@@ -119,6 +126,14 @@ public final class BedrockSoundPlayback {
+@@ -65,6 +72,7 @@ import java.util.concurrent.ThreadLocalRandom;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicLong;
++import java.util.function.Supplier;
+ 
+ /** Bedrock PCM channels in the client's existing audio device and listener. */
+ public final class BedrockSoundPlayback {
+@@ -119,6 +127,15 @@ public final class BedrockSoundPlayback {
          final var access = (IBedrockSoundEngine) engine;
          if (!access.viaFabricPlusBedrock$isLoaded()) return;
          if (request != null) {
 +            final Long runtimeId = request.play.sound().soundOptions();
 +            if (runtimeId != null && minecraft.level != null) {
-+                final var actor = BedrockActorState.stateByRuntimeId(runtimeId);
-+                if (actor != null) {
-+                    final Entity entity = actor.localPlayer() ? minecraft.player : minecraft.level.getEntity(actor.uuid());
-+                    if (entity != null) request.attachment = new Attachment(entity);
-+                }
++                request.attachment = new Attachment(position, () -> {
++                    if (minecraft.level == null) return null;
++                    final var actor = BedrockActorState.stateByRuntimeId(runtimeId);
++                    if (actor == null) return null;
++                    return actor.localPlayer() ? minecraft.player : minecraft.level.getEntity(actor.uuid());
++                });
 +            }
              final Vec3 listener = engine.getListenerTransform().position();
              if (!request.source.passesListenerRange((float) listener.x, (float) listener.y, (float) listener.z)) return;
          }
-@@ -146,6 +161,12 @@ public final class BedrockSoundPlayback {
+@@ -146,6 +163,12 @@ public final class BedrockSoundPlayback {
                          cancel(state, request);
                          return;
                      }
-+                    final Vec3 origin = request != null && request.attachment != null ? request.attachment.position() : position;
++                    final Vec3 origin = request != null && request.attachment != null ? request.attachment.sample() : position;
 +                    if (origin == null) {
 +                        state.bytes.addAndGet(-size);
 +                        cancel(state, request);
@@ -87,7 +105,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
                      final ChannelAccess channels = access.viaFabricPlusBedrock$channels();
                      channels.createHandle(sound.selection().sample().stream() ? Library.Pool.STREAMING : Library.Pool.STATIC)
                              .whenComplete((handle, error) -> {
-@@ -167,7 +188,7 @@ public final class BedrockSoundPlayback {
+@@ -167,7 +190,7 @@ public final class BedrockSoundPlayback {
                                                  handle, () -> state.bytes.addAndGet(-size));
                                          return;
                                      }
@@ -96,7 +114,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
                                  });
                              });
                  });
-@@ -185,7 +206,7 @@ public final class BedrockSoundPlayback {
+@@ -185,7 +208,7 @@ public final class BedrockSoundPlayback {
      public static void accept(final SoundPlaybackMessage message) {
          if (message instanceof SoundPlaybackMessage.Play play) {
              final Float delay = play.sound().startDelay();
@@ -105,21 +123,46 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
                  ViaFabricPlusBedrock.impl().logger().warn("Invalid server sound start delay");
                  return;
              }
-@@ -306,10 +327,25 @@ public final class BedrockSoundPlayback {
+@@ -306,10 +329,50 @@ public final class BedrockSoundPlayback {
          }
      }
  
-+    // Resolve once on the client thread. A replacement can reuse both the runtime ID and UUID.
 +    static final class Attachment {
-+        private final WeakReference<Entity> target;
++        private Supplier<Entity> lookup;
++        private WeakReference<Entity> target;
++        private Vec3 anchor;
++        private Vec3 position;
 +
-+        Attachment(final Entity entity) {
-+            this.target = new WeakReference<>(entity);
++        Attachment(final Vec3 position, final Supplier<Entity> lookup) {
++            this.position = position;
++            this.lookup = lookup;
++            sample();
 +        }
 +
-+        Vec3 position() {
++        // Sample on the client thread. Never resolve a reused runtime ID after binding.
++        Vec3 sample() {
++            if (this.lookup != null) {
++                final Entity entity = this.lookup.get();
++                if (entity != null && !entity.isRemoved()) {
++                    this.target = new WeakReference<>(entity);
++                    this.anchor = entity.position();
++                    this.lookup = null;
++                }
++                return this.position;
++            }
 +            final Entity entity = this.target.get();
-+            return entity == null || entity.isRemoved() ? null : entity.position();
++            if (entity == null || entity.isRemoved()) return null;
++
++            // Bedrock compares float coordinates against the last dispatched actor position.
++            final Vec3 current = entity.position();
++            final float x = (float) current.x - (float) this.anchor.x;
++            final float y = (float) current.y - (float) this.anchor.y;
++            final float z = (float) current.z - (float) this.anchor.z;
++            if (x * x + y * y + z * z > 0.1F) {
++                this.anchor = current;
++                this.position = current;
++            }
++            return this.position;
 +        }
 +    }
 +
@@ -132,7 +175,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
          private final ArrayDeque<Command> commands = new ArrayDeque<>();
          private volatile boolean cancelled, paused, music;
          private volatile Runnable ended;
-@@ -356,7 +392,7 @@ public final class BedrockSoundPlayback {
+@@ -356,7 +419,7 @@ public final class BedrockSoundPlayback {
              this.play = play;
              this.envelope = new BedrockSoundEnvelope(play.sound().volume());
              final Float delay = play.sound().startDelay();
@@ -141,7 +184,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
          }
  
          // Decode immediately, but reserve a channel only once the timeline starts. The timer
-@@ -402,34 +438,30 @@ public final class BedrockSoundPlayback {
+@@ -402,34 +465,30 @@ public final class BedrockSoundPlayback {
              final var sound = this.play.sound();
              this.stream = new BedrockPcmStream(pcm, format, sound.loopCount(),
                      sound.playbackPosition() == null ? 0 : sound.playbackPosition());
@@ -188,7 +231,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
          }
  
          private static boolean valid(final float value) {
-@@ -496,7 +528,8 @@ public final class BedrockSoundPlayback {
+@@ -496,7 +555,8 @@ public final class BedrockSoundPlayback {
                  AL10.alSourcef(source, AL10.AL_MAX_DISTANCE, attenuation.maximum());
                  AL10.alSourcef(source, AL10.AL_ROLLOFF_FACTOR, 1);
              } else channel.disableAttenuation();
@@ -198,7 +241,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
              state.voices.put(handle, voice);
              if (request != null) request.voice = voice;
              volume(channel, voice, engine);
-@@ -531,10 +564,7 @@ public final class BedrockSoundPlayback {
+@@ -531,10 +591,7 @@ public final class BedrockSoundPlayback {
          BedrockCustomMusic.tick();
          final State state = STATES.get(engine);
          if (state == null) return;
@@ -210,13 +253,13 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
          final var access = (IBedrockSoundEngine) engine;
          state.voices.forEach((handle, voice) -> {
              if (handle.isStopped()) {
-@@ -543,7 +573,13 @@ public final class BedrockSoundPlayback {
+@@ -543,7 +600,13 @@ public final class BedrockSoundPlayback {
                      state.bytes.addAndGet(-voice.bytes);
                      cancel(state, voice.request);
                  }
 -            } else handle.execute(channel -> volume(channel, voice, access));
 +            } else {
-+                final Vec3 position = voice.attachment == null ? null : voice.attachment.position();
++                final Vec3 position = voice.attachment == null ? null : voice.attachment.position;
 +                handle.execute(channel -> {
 +                    if (position != null) channel.setSelfPosition(position);
 +                    volume(channel, voice, access);
@@ -225,14 +268,14 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
          });
      }
  
-@@ -616,6 +652,15 @@ public final class BedrockSoundPlayback {
+@@ -616,6 +679,15 @@ public final class BedrockSoundPlayback {
          private volatile boolean paused, abandoned;
          private volatile Set<SoundSource> pauseExceptions = Set.of();
  
 +        void tickRequests(final long now) {
 +            this.requests.forEach(request -> {
 +                if ((request.stopAt != 0 && now - request.stopAt >= 0)
-+                        || (request.attachment != null && request.attachment.position() == null)) {
++                        || (request.attachment != null && request.attachment.sample() == null)) {
 +                    cancel(this, request);
 +                }
 +            });
@@ -241,7 +284,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
          boolean register(final ServerRequest request) {
              final Long id = request.play.sound().serverHandle();
              if (id != null) {
-@@ -656,7 +701,8 @@ public final class BedrockSoundPlayback {
+@@ -656,7 +728,8 @@ public final class BedrockSoundPlayback {
          }
      }
  
@@ -252,7 +295,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..96566cb6b5c8e4adaa61ceb35cf6e9d6
      private static final class PcmStream implements AudioStream {
          private final AudioFormat format;
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
-index 003a4801ca2f75fca1f42aac03c78759c90ff00e..6a973e528a4001c3152603de68e8a0bd47cfdf5a 100644
+index 003a4801ca2f75fca1f42aac03c78759c90ff00e..8656120aedddccd8ddf60f3ee6177d69c3f76eb1 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
 @@ -25,8 +25,12 @@ import com.mojang.blaze3d.audio.Channel;
@@ -268,22 +311,53 @@ index 003a4801ca2f75fca1f42aac03c78759c90ff00e..6a973e528a4001c3152603de68e8a0bd
  import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
  import net.raphimc.viabedrock.protocol.model.PlaySound;
  import net.raphimc.viabedrock.protocol.model.SoundUpdate;
-@@ -52,6 +56,50 @@ final class BedrockSoundPlaybackTest {
+@@ -52,6 +56,81 @@ final class BedrockSoundPlaybackTest {
      private static final BedrockSoundEvent.Selection SELECTION = new BedrockSoundEvent.Selection(
              new BedrockSoundEvent.Sample("effect", 1, 1, 1, false, false, true, true), 1, 1, false);
  
 +    @Test
-+    void attachedSoundFollowsMovementAndLosesItsSourceOnRemoval() {
++    void attachedSoundMovesOnlyAfterCumulativeDisplacementExceedsTheNativeThreshold() {
 +        SharedConstants.tryDetectVersion();
 +        Bootstrap.bootStrap();
 +        final Entity actor = mock(Entity.class);
-+        final Vec3 moved = new Vec3(3, 10, -5);
-+        when(actor.position()).thenReturn(Vec3.ZERO, moved);
-+        final var attachment = new BedrockSoundPlayback.Attachment(actor);
-+        assertEquals(Vec3.ZERO, attachment.position());
-+        assertEquals(moved, attachment.position());
++        final Vec3 packetPosition = new Vec3(6, 8, 2);
++        final Vec3 moved = new Vec3(.25, .25, 0);
++        when(actor.position()).thenReturn(Vec3.ZERO, new Vec3(.2, 0, 0),
++                new Vec3((float) Math.sqrt(.1), 0, 0), moved, new Vec3(.25, .25, .3));
++        final var attachment = new BedrockSoundPlayback.Attachment(packetPosition, () -> actor);
++        assertEquals(packetPosition, attachment.sample());
++        assertEquals(packetPosition, attachment.sample());
++        assertEquals(moved, attachment.sample());
++        assertEquals(moved, attachment.sample());
 +        when(actor.isRemoved()).thenReturn(true);
-+        assertNull(attachment.position());
++        assertNull(attachment.sample());
++    }
++
++    @Test
++    void lateSoundTargetKeepsThePacketPositionUntilMovementAndNeverFollowsAReplacement() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++        final var state = new BedrockSoundPlayback.State();
++        final var pending = request(state, "effect");
++        final Vec3 packetPosition = new Vec3(6, 8, 2);
++        final Vec3 actorPosition = new Vec3(3, 10, -5);
++        final Entity actor = mock(Entity.class);
++        when(actor.position()).thenReturn(actorPosition);
++        final Entity[] target = {null};
++        pending.attachment = new BedrockSoundPlayback.Attachment(packetPosition, () -> target[0]);
++        state.tickRequests(1);
++        assertEquals(packetPosition, pending.attachment.sample());
++        assertTrue(BedrockSoundPlayback.current(state, 0, 0, pending));
++        target[0] = actor;
++        state.tickRequests(2);
++        assertEquals(packetPosition, pending.attachment.sample());
++        when(actor.position()).thenReturn(Vec3.ZERO);
++        assertEquals(Vec3.ZERO, pending.attachment.sample());
++        when(actor.isRemoved()).thenReturn(true);
++        target[0] = mock(Entity.class);
++        state.tickRequests(3);
++        assertFalse(BedrockSoundPlayback.current(state, 0, 0, pending));
++        verifyNoInteractions(target[0]);
 +    }
 +
 +    @Test
@@ -294,7 +368,7 @@ index 003a4801ca2f75fca1f42aac03c78759c90ff00e..6a973e528a4001c3152603de68e8a0bd
 +        final Entity actor = mock(Entity.class);
 +        when(actor.position()).thenReturn(Vec3.ZERO);
 +        final var active = packet(1, 42L);
-+        active.attachment = new BedrockSoundPlayback.Attachment(actor);
++        active.attachment = new BedrockSoundPlayback.Attachment(Vec3.ZERO, () -> actor);
 +        active.handle = mock(ChannelAccess.ChannelHandle.class);
 +        final Channel channel = mock(Channel.class);
 +        doAnswer(call -> {
@@ -319,7 +393,7 @@ index 003a4801ca2f75fca1f42aac03c78759c90ff00e..6a973e528a4001c3152603de68e8a0bd
      @Test
      void omittedDelayStartsWhenReadyButZeroAndPositiveDelaysCatchUpAcrossLoops() {
          final var ready = scheduled(null, 0);
-@@ -79,6 +127,20 @@ final class BedrockSoundPlaybackTest {
+@@ -79,6 +158,20 @@ final class BedrockSoundPlaybackTest {
          assertEquals(2, request.stream.read(100).remaining());
      }
  
@@ -340,7 +414,7 @@ index 003a4801ca2f75fca1f42aac03c78759c90ff00e..6a973e528a4001c3152603de68e8a0bd
      @Test
      void queuedPitchReplacesTheResolvedPitchWithoutRepeatingTheSampleMultiplier() {
          final var selection = new BedrockSoundEvent.Selection(
-@@ -254,7 +316,7 @@ final class BedrockSoundPlaybackTest {
+@@ -254,7 +347,7 @@ final class BedrockSoundPlaybackTest {
              call.<Consumer<Channel>>getArgument(0).accept(channel);
              return null;
          }).when(handle).execute(any());
