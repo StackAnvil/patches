@@ -13,6 +13,15 @@ and multiplies the interpolated billboard size at 0x14385d0c6.
 Apply these inputs to manual server particles, leaving ordinary
 emitter requests and resource-authored speeds intact.
 
+Load a burst once before starting its independent emitters. Otherwise
+a cold graph fills the 48 pending slots before a 500-copy fertilizer
+effect can finish queuing. Fall back only for rejected copies.
+
+Bedrock 1.26.70.3 also schedules 100 vapor and 200 flame positions
+in one MiscFire reaction. Allow that many independently positioned
+starts to await a cold graph. Keep the 512 live emitter limit and
+the 16384 particle budget.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 405419dc3fb36e903c3f6b7a2c4fcd871431f0d3..7acc224e27990f7b1487ccfb95faa6cd0c7652db 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -99,7 +108,7 @@ index 654defbd8d9f99f3dbfd55192c01e31c306ee612..449bac36b2d73f519e0ab180d41ff389
                      view.u0, view.v0, view.u1, view.v1, packed, billboard.mode,
                      BedrockParticleFacing.direction(matrix, this.hadDynamics
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
-index 98ceeee235ca6b346078f8790d179a887d9ee1bb..469563a7039570b39cff611ab68fae34ce078795 100644
+index 98ceeee235ca6b346078f8790d179a887d9ee1bb..e912fd0a6119670df67976a9293d72f228dbaf5d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
 @@ -56,6 +56,7 @@ import java.awt.image.BufferedImage;
@@ -110,7 +119,26 @@ index 98ceeee235ca6b346078f8790d179a887d9ee1bb..469563a7039570b39cff611ab68fae34
  import net.raphimc.viabedrock.api.util.Fnv1;
  import java.util.ArrayList;
  import java.util.HashMap;
-@@ -95,15 +96,16 @@ public final class BedrockParticlePlayback {
+@@ -67,6 +68,7 @@ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.ThreadLocalRandom;
+ import java.util.concurrent.atomic.AtomicLong;
++import java.util.function.Predicate;
+ import java.util.function.Supplier;
+ 
+ /** Bounded Bedrock emitters and rectangular billboards in the world's particle render pass. */
+@@ -74,8 +76,8 @@ public final class BedrockParticlePlayback {
+     private static final int MAX_PARTICLES = 16384;
+     private static final long MAX_IMAGE_BYTES = 64L * 1024 * 1024;
+     private static final AtomicLong GENERATION = new AtomicLong(), IMAGE_BYTES = new AtomicLong();
+-    // Allow one full dragon breath burst to wait for its particle resource on first use.
+-    private static final BedrockParticlePending PENDING = new BedrockParticlePending(48);
++    // A single lab fire reaction queues 100 vapor and 200 flame positions before either asset loads.
++    private static final BedrockParticlePending PENDING = new BedrockParticlePending(300);
+     private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(
+             Thread.ofPlatform().daemon().name("Bedrock particle decoder").factory());
+     private static final Map<Key, CompletableFuture<Loaded>> ASSETS = new HashMap<>();
+@@ -95,15 +97,16 @@ public final class BedrockParticlePlayback {
      }
  
      static CompletableFuture<Boolean> playServer(final BedrockResourceLibrary resources, final NativeParticlePlaybackMessage message,
@@ -129,7 +157,39 @@ index 98ceeee235ca6b346078f8790d179a887d9ee1bb..469563a7039570b39cff611ab68fae34
          if (!FeelFeature.NATIVE_PARTICLES.enabled()) return CompletableFuture.completedFuture(false);
          final Minecraft minecraft = Minecraft.getInstance();
          if (minecraft.level == null || EMITTERS.size() >= 512) return CompletableFuture.completedFuture(false);
-@@ -148,7 +150,7 @@ public final class BedrockParticlePlayback {
+@@ -118,13 +121,28 @@ public final class BedrockParticlePlayback {
+         final var started = new CompletableFuture<Boolean>();
+         graph.whenComplete((_, error) -> minecraft.execute(() -> PENDING.complete(started, () -> {
+             final Loaded loaded = loaded(key);
+-            return error == null && generation == GENERATION.get() && minecraft.level == requestedLevel
+-                    && loaded != null && start(key, loaded, environment, initialization,
+-                    BedrockParticleAttachment.Matrix.translation(origin), attachment, 0, null, null, serverRequest);
++            if (error != null || generation != GENERATION.get() || minecraft.level != requestedLevel || loaded == null) return false;
++            final var transform = BedrockParticleAttachment.Matrix.translation(origin);
++            if (serverRequest == null || serverRequest.burst() == null || serverRequest.burst().copies() == 1)
++                return start(key, loaded, environment, initialization, transform, attachment, 0, null, null, serverRequest);
++
++            // Reserve one pending load for the whole burst. Only live emitters consume the per-copy budget.
++            final int missing = startCopies(serverRequest.burst().copies(), environment,
++                    copy -> start(key, loaded, copy, initialization, transform, attachment, 0, null, null, serverRequest));
++            if (missing > 0) BedrockServerParticles.fallback(serverRequest.message(), requestedLevel, missing);
++            return true;
+         })));
+         return started;
+     }
+ 
++    static int startCopies(final int copies, final BedrockMolang environment, final Predicate<BedrockMolang> start) {
++        int missing = 0;
++        for (int i = 0; i < copies; i++) {
++            if (!start.test(environment.copy())) missing++;
++        }
++        return missing;
++    }
++
+     private static CompletableFuture<Loaded> asset(final Key key, final long generation) {
+         if (generation != GENERATION.get())
+             return CompletableFuture.failedFuture(new IOException("Particle resource load was cancelled"));
+@@ -148,7 +166,7 @@ public final class BedrockParticlePlayback {
      private static boolean start(final Key key, final Loaded loaded, final BedrockMolang environment,
                                final BedrockMolang.Program initialization, final BedrockParticleAttachment.Matrix transform,
                                final Supplier<BedrockParticleAttachment> attachment, final int depth,
@@ -138,7 +198,7 @@ index 98ceeee235ca6b346078f8790d179a887d9ee1bb..469563a7039570b39cff611ab68fae34
          final Minecraft minecraft = Minecraft.getInstance();
          if (minecraft.level == null || depth > 16) return false;
          Playing created = null;
-@@ -156,7 +158,7 @@ public final class BedrockParticlePlayback {
+@@ -156,7 +174,7 @@ public final class BedrockParticlePlayback {
              final var sampledAttachment = attachment == null ? null : attachment.get();
              if (!valid(transform.origin()) || attachment != null && sampledAttachment == null) return false;
              if ("atlas.terrain".equals(loaded.effect.texture) && "minecraft:block_destruct".equals(key.event)) {
@@ -147,7 +207,7 @@ index 98ceeee235ca6b346078f8790d179a887d9ee1bb..469563a7039570b39cff611ab68fae34
                  final var surface = BedrockParticleSurface.support(minecraft.level, transform.origin(), state);
                  if (surface == BedrockParticleSurface.EMPTY) return false;
                  surface.bind(environment);
-@@ -172,7 +174,14 @@ public final class BedrockParticlePlayback {
+@@ -172,7 +190,14 @@ public final class BedrockParticlePlayback {
              if (playing == null) return false;
              playing.emitter.queryContext(sampledAttachment, minecraft.gameRenderer.mainCamera().position());
              if (parent != null) playing.emitter.initialize(initialization);
@@ -163,7 +223,7 @@ index 98ceeee235ca6b346078f8790d179a887d9ee1bb..469563a7039570b39cff611ab68fae34
              if (manual != null) playing.emitter.emit(manual.position(), manual.velocity(), available());
              return true;
          } catch (RuntimeException invalid) {
-@@ -435,6 +444,8 @@ public final class BedrockParticlePlayback {
+@@ -435,6 +460,8 @@ public final class BedrockParticlePlayback {
          private long nativeHash() { return Fnv1.fnv1_64(this.event.getBytes(StandardCharsets.UTF_8)); }
      }
      private record Rendering(Identifier texture, RenderType type, long bytes) {}
@@ -173,7 +233,7 @@ index 98ceeee235ca6b346078f8790d179a887d9ee1bb..469563a7039570b39cff611ab68fae34
      private static final class Playing {
          final Key key;
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerParticles.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerParticles.java
-index 9187c96e54c5ea32bd9fc4602f51ba1c16cb3181..45e60dc066d2fd1e1578f190591d00a05d62e2b3 100644
+index 9187c96e54c5ea32bd9fc4602f51ba1c16cb3181..60a427ba9b27946d9884eb8b8c330c0d5907dad2 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerParticles.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerParticles.java
 @@ -42,6 +42,7 @@ import net.minecraft.world.level.block.state.BlockState;
@@ -184,14 +244,12 @@ index 9187c96e54c5ea32bd9fc4602f51ba1c16cb3181..45e60dc066d2fd1e1578f190591d00a0
  import net.raphimc.viabedrock.api.model.NativeFishingEvent;
  import net.raphimc.viabedrock.api.model.NativeParticleRange;
  import net.raphimc.viabedrock.api.model.MolangVariables;
-@@ -158,9 +159,19 @@ public final class BedrockServerParticles {
+@@ -158,9 +159,17 @@ public final class BedrockServerParticles {
          }
      }
  
 +    public static void accept(final NativeParticleBurstMessage burst) {
-+        final Minecraft minecraft = Minecraft.getInstance();
-+        if (!minecraft.isSameThread()) { minecraft.execute(() -> accept(burst)); return; }
-+        for (int i = 0; i < burst.copies(); i++) accept(burst.particle(), burst);
++        accept(burst.particle(), burst);
 +    }
 +
      public static void accept(final NativeParticlePlaybackMessage message) {
@@ -205,15 +263,46 @@ index 9187c96e54c5ea32bd9fc4602f51ba1c16cb3181..45e60dc066d2fd1e1578f190591d00a0
          final ClientLevel level = minecraft.level;
          if (level == null) return;
          final Supplier<BedrockParticleAttachment> attachment;
-@@ -186,7 +197,7 @@ public final class BedrockServerParticles {
+@@ -183,16 +192,17 @@ public final class BedrockServerParticles {
+                         actor.getInterpolatedBoundingBox(partialTick), BedrockActorQueries.sample(actor, current, Map.of())).withOffset(offset);
+             };
+         }
++        final int copies = burst == null ? 1 : burst.copies();
          try {
              final var environment = new BedrockMolang();
              environment.variables(message.variables());
 -            BedrockParticlePlayback.playServer(BedrockServerResources.library(), message, environment,
 +            BedrockParticlePlayback.playServer(BedrockServerResources.library(), message, burst, environment,
                      origin, attachment).whenComplete((started, error) -> minecraft.execute(() -> {
-                 if (minecraft.level == level && (error != null || !Boolean.TRUE.equals(started))) fallback(message, level);
+-                if (minecraft.level == level && (error != null || !Boolean.TRUE.equals(started))) fallback(message, level);
++                if (minecraft.level == level && (error != null || !Boolean.TRUE.equals(started))) fallback(message, level, copies);
              }));
+         } catch (IOException | RuntimeException invalid) {
+             ViaFabricPlusBedrock.impl().logger().debug("Could not prepare server particle {}", message.effect().identifier(), invalid);
+-            fallback(message, level);
++            fallback(message, level, copies);
+         }
+     }
+ 
+@@ -200,7 +210,7 @@ public final class BedrockServerParticles {
+         return new Vec3(position.x(), position.y(), position.z());
+     }
+ 
+-    private static void fallback(final NativeParticlePlaybackMessage message, final ClientLevel level) {
++    static void fallback(final NativeParticlePlaybackMessage message, final ClientLevel level, final int copies) {
+         final byte[] body = message.fallback();
+         final Minecraft minecraft = Minecraft.getInstance();
+         if (body.length == 0 || minecraft.level != level || minecraft.getConnection() == null) return;
+@@ -209,7 +219,8 @@ public final class BedrockServerParticles {
+             if (actor == null || actor.isRemoved() || !actor.getUUID().equals(message.actor().javaUuid())) return;
+         }
+         try {
+-            minecraft.getConnection().handleParticleEvent(decodeFallback(body, level.registryAccess()));
++            final var packet = decodeFallback(body, level.registryAccess());
++            for (int i = 0; i < copies && minecraft.level == level; i++) minecraft.getConnection().handleParticleEvent(packet);
+         } catch (RuntimeException invalid) {
+             ViaFabricPlusBedrock.impl().logger().warn("Could not decode Java particle fallback {}", message.effect().identifier(), invalid);
+         }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeParticleBurstPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeParticleBurstPayload.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c01b1b746f365ced358c879b4670673a11571a76
@@ -259,21 +348,38 @@ index 0000000000000000000000000000000000000000..c01b1b746f365ced358c879b4670673a
 +    public Type<NativeParticleBurstPayload> type() { return TYPE; }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEventsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEventsTest.java
-index 80f4378dd5ef7e27a5a1925abded0f7476d00f10..599d564c995e8288cc12320666f730c1d198fa72 100644
+index 80f4378dd5ef7e27a5a1925abded0f7476d00f10..e6431a8e6dcbbe0c41ae0e17f007fc3e1d26bc05 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEventsTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEventsTest.java
-@@ -28,6 +28,7 @@ import com.google.gson.JsonObject;
- import com.google.gson.JsonParser;
- import net.minecraft.world.phys.Vec3;
- import org.joml.Matrix4f;
+@@ -21,6 +21,7 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.appearance;
+ 
 +import net.pistonmaster.stackanvil.particles.BedrockParticleInterpolation;
- import org.joml.Vector3f;
- import org.junit.jupiter.api.Test;
- import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
-@@ -198,6 +199,23 @@ final class BedrockParticleEventsTest {
+ import net.pistonmaster.stackanvil.particles.ParticleTimeline;
+ 
+ import com.google.gson.JsonArray;
+@@ -198,6 +199,40 @@ final class BedrockParticleEventsTest {
          }
      }
  
++    @Test
++    void fertilizerBurstKeepsIndependentVariablesAndFallsBackOnlyForRejectedEmitters() throws Exception {
++        final var source = new BedrockMolang();
++        source.variable("trace", 42);
++        final var value = BedrockMolang.Program.parse(JsonParser.parseString("\"v.trace\""), 0);
++        final var seen = new ArrayList<Float>();
++        final int missing = BedrockParticlePlayback.startCopies(500, source, copy -> {
++            seen.add(copy.evaluate(value, 0));
++            copy.variable("trace", 0);
++            return seen.size() <= 490;
++        });
++        assertEquals(500, seen.size());
++        assertTrue(seen.stream().allMatch(initial -> initial == 42));
++        assertEquals(10, missing);
++        assertEquals(42, source.evaluate(value, 0));
++    }
++
 +    @Test
 +    void serverMotionAddsToAuthoredSpeedAndScalesBothBillboardAxes() throws Exception {
 +        final var document = manual();
