@@ -33,12 +33,18 @@ when a handle allows later updates. Slot +0x110 at 0x1496714b0
 looks for duplicate handles in the active voice list, so preserve
 playing channels and allow replacement before allocation.
 
+For packet 348 on Bedrock 1.26.70.3, the ordinary channel at
+0x14965f170 passes the update directly to setPitch. The seek at
+0x14965f200 truncates seconds times 1000 to integer milliseconds.
+Apply both rules to queued controls and live playback, leaving the
+initial sample pitch and initial playback offset unchanged.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..db56ed9ed1e7a597f698fcf81fb8c57fc80e6086
+index 0000000000000000000000000000000000000000..d3a2b0adc5dca91c82fe01ceb95fb5dbd0706956
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,44 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -67,11 +73,20 @@ index 0000000000000000000000000000000000000000..db56ed9ed1e7a597f698fcf81fb8c57f
 +import net.minecraft.client.sounds.AudioStream;
 +
 +import javax.sound.sampled.AudioFormat;
++import java.time.Duration;
 +
 +public final class BedrockPcmStream extends PcmPlayback implements AudioStream {
 +
 +    BedrockPcmStream(final byte[] pcm, final AudioFormat format, final int loops, final float offset) {
 +        super(pcm, format, loops, offset);
++    }
++
++    private BedrockPcmStream(final byte[] pcm, final AudioFormat format, final int loops, final Duration offset) {
++        super(pcm, format, loops, offset);
++    }
++
++    static BedrockPcmStream seek(final byte[] pcm, final AudioFormat format, final int loops, final float seconds) {
++        return new BedrockPcmStream(pcm, format, loops, Duration.ofMillis((long) (seconds * 1000F)));
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerSounds.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerSounds.java
@@ -339,7 +354,7 @@ index 0000000000000000000000000000000000000000..9da39d1616e3358cb534ccd30c887dfd
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..040fd5d4ad0bc1a02660039ce2d38955128126d8
+index 0000000000000000000000000000000000000000..342e09c0b5ebc9cab67609bf8bbd316323f0346b
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 @@ -0,0 +1,621 @@
@@ -579,7 +594,7 @@ index 0000000000000000000000000000000000000000..040fd5d4ad0bc1a02660039ce2d38955
 +            else if (event instanceof SoundUpdate.Fade fade) request.envelope.fade(fade.duration(), fade.targetVolume(), System.nanoTime());
 +            else if (event instanceof SoundUpdate.Pitch pitch) {
 +                if (!Float.isFinite(pitch.pitch()) || pitch.pitch() <= 0) return;
-+                channel.setPitch(pitch.pitch() * request.sound.selection().sample().pitch());
++                channel.setPitch(pitch.pitch());
 +            } else if (event instanceof SoundUpdate.Pause) {
 +                request.paused = true;
 +                channel.pause();
@@ -593,7 +608,7 @@ index 0000000000000000000000000000000000000000..040fd5d4ad0bc1a02660039ce2d38955
 +                channel.stop();
 +                ((MixinBedrockChannel) channel).viaFabricPlusBedrock$removeProcessedBuffers();
 +                request.stream.close();
-+                request.stream = new BedrockPcmStream(audio.pcm(), request.stream.getFormat(), loops, seek.seconds());
++                request.stream = BedrockPcmStream.seek(audio.pcm(), request.stream.getFormat(), loops, seek.seconds());
 +                channel.attachBufferStream(request.stream);
 +                channel.play();
 +                if (request.paused || state.paused && !state.pauseExceptions.contains(request.voice.category)) channel.pause();
@@ -711,11 +726,11 @@ index 0000000000000000000000000000000000000000..040fd5d4ad0bc1a02660039ce2d38955
 +                if (event instanceof SoundUpdate.Pause) this.paused = true;
 +                else if (event instanceof SoundUpdate.Resume) this.paused = false;
 +                else if (event instanceof SoundUpdate.Pitch change && Float.isFinite(change.pitch()) && change.pitch() > 0) {
-+                    pitch = change.pitch() * selection.sample().pitch();
++                    pitch = change.pitch();
 +                } else if (event instanceof SoundUpdate.Seek seek && valid(seek.seconds())) {
 +                    this.stream.catchUp(elapsed);
 +                    if (this.stream.finished()) break;
-+                    this.stream = new BedrockPcmStream(pcm, format, this.stream.remainingLoops(0), seek.seconds());
++                    this.stream = BedrockPcmStream.seek(pcm, format, this.stream.remainingLoops(0), seek.seconds());
 +                    elapsed = 0;
 +                } else if (event instanceof SoundUpdate.Volume volume && valid(volume.volume())) {
 +                    this.envelope.set(volume.volume());
@@ -1412,10 +1427,10 @@ index 0000000000000000000000000000000000000000..717a39390f14669b8d4fe78490bfce8a
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8c92f3f694257cf87621215086d27024b4a845f3
+index 0000000000000000000000000000000000000000..003a4801ca2f75fca1f42aac03c78759c90ff00e
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,274 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1495,6 +1510,24 @@ index 0000000000000000000000000000000000000000..8c92f3f694257cf87621215086d27024
 +        assertEquals(2, request.prepare(PCM, FORMAT, SELECTION, 1_375_000_000L));
 +        assertEquals(7, request.stream.read(2).get());
 +        assertEquals(2, request.stream.read(100).remaining());
++    }
++
++    @Test
++    void queuedPitchReplacesTheResolvedPitchWithoutRepeatingTheSampleMultiplier() {
++        final var selection = new BedrockSoundEvent.Selection(
++                new BedrockSoundEvent.Sample("effect", 1, .5F, 1, false, false, true, true), 1, .5F, false);
++        final var request = scheduled(0F, 0);
++        request.enqueue(new SoundUpdate.Pitch(1.5F), 0);
++        assertEquals(1.5F, request.prepare(PCM, FORMAT, selection, 250_000_000L));
++        assertEquals(5, request.stream.read(2).get());
++    }
++
++    @Test
++    void queuedSeekDropsSubmillisecondTimeBeforeSelectingTheFrame() {
++        final var request = packet(1, 0L);
++        request.enqueue(new SoundUpdate.Seek(.0019F), 0);
++        request.prepare(PCM, new AudioFormat(4000, 16, 1, true, false), SELECTION, 0);
++        assertEquals(5, request.stream.read(2).get());
 +    }
 +
 +    @Test

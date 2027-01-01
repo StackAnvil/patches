@@ -23,6 +23,7 @@ package net.pistonmaster.stackanvil.audio;
 
 import javax.sound.sampled.AudioFormat;
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.ArrayDeque;
 
 /** Repeats whole PCM frames without duplicating the sample, and tracks queued OpenAL frames. */
@@ -45,6 +46,14 @@ public class PcmPlayback implements AutoCloseable {
         this.loops = loops;
         this.end = loops == -1 ? Long.MAX_VALUE : (loops + 1L) * this.frameCount;
         this.cursor = this.processed = Math.min(this.frameCount, (long) (offset * format.getSampleRate()));
+    }
+
+    /** A server seek supplies whole milliseconds. Convert directly to frames to avoid rounding twice. */
+    protected PcmPlayback(final byte[] pcm, final AudioFormat format, final int loops, final Duration offset) {
+        this(pcm, format, loops, 0F);
+        if (offset.isNegative()) throw new IllegalArgumentException("Invalid sound playback bounds");
+        final long frames = (long) (offset.toMillis() * (double) format.getSampleRate() / 1000D);
+        this.cursor = this.processed = Math.min(this.frameCount, frames);
     }
 
     /** Advance an explicitly scheduled sound before the first OpenAL buffer is filled. */
