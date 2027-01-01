@@ -182,6 +182,26 @@ final class MapPixelsTest {
     }
 
     @Test
+    void distinguishesCrimsonDoorsFromTrapdoorsOnRaisedAndLevelMapPixels() {
+        // Bedrock 1.26.70.3 atlas pairs at (26, -23) and (-24, -20).
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 26 && x != -24) return Float.NaN;
+            final int offset = z + (x == 26 ? 23 : 20);
+            if (offset < -1 || offset > 1) return Float.NaN;
+            if (offset == -1) return x == 26 ? 68 : 71;
+            colors[0] = MapPixels.color(x == 26 ? "crimson_door" : "crimson_trapdoor");
+            return colors[0] == MapPixels.UNKNOWN ? Float.NaN : 123;
+        });
+        final int door = (64 - 23) * 128 + 64 + 26;
+        final int trapdoor = (64 - 20) * 128 + 64 - 24;
+        assertEquals(0xFF613F94, pixels[door]);
+        assertEquals(0xFF53367F, pixels[door + 128]);
+        assertEquals(0xFF000270, pixels[trapdoor]);
+        assertEquals(0xFF000160, pixels[trapdoor + 128]);
+    }
+
+    @Test
     void keepsServerPixelsAndSkipsMissingTerrain() {
         final int[] pixels = new int[128 * 128];
         final BitSet sent = new BitSet();
