@@ -20,8 +20,13 @@ speed updates, other native modifiers, zero speed, and both native limits.
 A local probe against Minecraft 26.3 attribute operations reproduces the
 reported double boost. CubeCraft gameplay speed remains unmeasured.
 
+Bedrock 1.26.70.3 checks for the sprint modifier at 0x1437857aa
+and 0x14378582f. Its identity includes the operand but ignores the
+amount. Preserve an existing server boost on entry. Only recalculate
+when adding or removing the matching current-value modifier.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 475b84de4467046f2098388fb758699491fecb77..d4de9ef20d47fff0e20ece2b0dd22760ee4eccd9 100644
+index 475b84de4467046f2098388fb758699491fecb77..428d61b3890cc3dd098571e0045591572beb8988 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -30,6 +30,7 @@ import net.raphimc.viabedrock.api.util.EnumUtil;
@@ -32,25 +37,56 @@ index 475b84de4467046f2098388fb758699491fecb77..d4de9ef20d47fff0e20ece2b0dd22760
  import net.raphimc.viabedrock.protocol.PlayerActionPacketFactory;
  import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.data.enums.Direction;
-@@ -56,6 +57,8 @@ import java.util.logging.Level;
+@@ -56,6 +57,11 @@ import java.util.logging.Level;
  
  public class ClientPlayerEntity extends PlayerEntity {
  
 +    private static final float SPRINT_SPEED_BOOST = 0.3F;
++    private static final EntityAttribute.Modifier SPRINT_MODIFIER = new EntityAttribute.Modifier(
++            "d208fc00-42aa-4aad-9276-d5446530de43", "Sprinting speed boost", SPRINT_SPEED_BOOST,
++            AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL, AttributeOperands.OPERAND_CURRENT, false);
 +
      private final AtomicInteger teleportId = new AtomicInteger(1);
      private final GameSessionStorage gameSession;
  
-@@ -505,7 +508,7 @@ public class ClientPlayerEntity extends PlayerEntity {
-         final List<EntityAttribute.Modifier> modifiers = new ArrayList<>(Arrays.asList(oldMovementAttribute.modifiers()));
-         modifiers.removeIf(modifier -> modifier.id().equals("d208fc00-42aa-4aad-9276-d5446530de43") && modifier.name().equals("Sprinting speed boost") && modifier.operation() == AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL);
-         if (this.sprinting) {
+@@ -498,18 +504,28 @@ public class ClientPlayerEntity extends PlayerEntity {
+         return this.sprinting;
+     }
+ 
++    private static boolean isSprintBoost(final EntityAttribute.Modifier modifier) {
++        return modifier.id().equals(SPRINT_MODIFIER.id()) && modifier.name().equals(SPRINT_MODIFIER.name())
++                && modifier.operation() == SPRINT_MODIFIER.operation() && modifier.operand() == SPRINT_MODIFIER.operand();
++    }
++
+     public void setSprinting(final boolean sprinting) {
+         this.sprinting = sprinting;
+ 
+-        final EntityAttribute oldMovementAttribute = this.attributes.get("minecraft:movement");
+-        final List<EntityAttribute.Modifier> modifiers = new ArrayList<>(Arrays.asList(oldMovementAttribute.modifiers()));
+-        modifiers.removeIf(modifier -> modifier.id().equals("d208fc00-42aa-4aad-9276-d5446530de43") && modifier.name().equals("Sprinting speed boost") && modifier.operation() == AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL);
+-        if (this.sprinting) {
 -            modifiers.add(new EntityAttribute.Modifier("d208fc00-42aa-4aad-9276-d5446530de43", "Sprinting speed boost", 0.3F, AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL, AttributeOperands.OPERAND_CURRENT, false));
-+            modifiers.add(new EntityAttribute.Modifier("d208fc00-42aa-4aad-9276-d5446530de43", "Sprinting speed boost", SPRINT_SPEED_BOOST, AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL, AttributeOperands.OPERAND_CURRENT, false));
++        final EntityAttribute movement = this.attributes.get("minecraft:movement");
++        if (Arrays.stream(movement.modifiers()).anyMatch(ClientPlayerEntity::isSprintBoost) == sprinting) {
++            // Keep the server value while refreshing the Java sprint modifier.
++            this.updateAttributes(new EntityAttribute[]{movement});
++            return;
          }
-         final EntityAttribute newMovementAttribute = oldMovementAttribute.withModifiers(modifiers.toArray(new EntityAttribute.Modifier[0]));
-         // Compute the current value, as the client only updates it when a modifier is changed by itself
-@@ -586,6 +589,21 @@ public class ClientPlayerEntity extends PlayerEntity {
+-        final EntityAttribute newMovementAttribute = oldMovementAttribute.withModifiers(modifiers.toArray(new EntityAttribute.Modifier[0]));
+-        // Compute the current value, as the client only updates it when a modifier is changed by itself
+-        this.updateAttributes(new EntityAttribute[]{newMovementAttribute.withValue(newMovementAttribute.computeCurrentValue())});
++        final List<EntityAttribute.Modifier> modifiers = new ArrayList<>(Arrays.asList(movement.modifiers()));
++        if (sprinting) {
++            modifiers.add(SPRINT_MODIFIER);
++        } else {
++            modifiers.removeIf(ClientPlayerEntity::isSprintBoost);
++        }
++        final EntityAttribute updated = movement.withModifiers(modifiers.toArray(new EntityAttribute.Modifier[0]));
++        this.updateAttributes(new EntityAttribute[]{updated.withValue(updated.computeCurrentValue())});
+     }
+ 
+     public boolean isGliding() {
+@@ -586,6 +602,21 @@ public class ClientPlayerEntity extends PlayerEntity {
      @Override
      protected boolean translateAttribute(final EntityAttribute attribute, final PacketWrapper javaAttributes, final AtomicInteger attributeCount, final List<EntityData> javaEntityData) {
          return switch (attribute.name()) {
@@ -74,10 +110,10 @@ index 475b84de4467046f2098388fb758699491fecb77..d4de9ef20d47fff0e20ece2b0dd22760
                  final EntityAttribute hunger = attribute.name().equals("minecraft:player.hunger") ? attribute : this.attributes.get("minecraft:player.hunger");
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerMovementAttributeTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerMovementAttributeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2eb672e2e9cf685db2c40fb743a2b1485c772dc5
+index 0000000000000000000000000000000000000000..568c0bc50da34f53b1abecfdda8a19954b814259
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerMovementAttributeTest.java
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,181 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -190,6 +226,22 @@ index 0000000000000000000000000000000000000000..2eb672e2e9cf685db2c40fb743a2b148
 +        this.player.setSprinting(false);
 +        assertEquals(0, this.lastPacket().get(Types.VAR_INT, 3));
 +        assertEquals(0.1D, this.lastPacket().get(Types.DOUBLE, 0), 0.000001D);
++    }
++
++    @Test
++    void sprintEntryRespectsTheServerBoostAndReleaseOnlyRemovesTheCurrentOperand() throws Exception {
++        final String id = "d208fc00-42aa-4aad-9276-d5446530de43";
++        final String name = "Sprinting speed boost";
++        final var boost = new EntityAttribute.Modifier(id, name, 0.6F, AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL, AttributeOperands.OPERAND_CURRENT, true);
++        final var limit = new EntityAttribute.Modifier(id, name, 0.5F, AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL, AttributeOperands.OPERAND_MAX, false);
++        this.player.updateAttributes(new EntityAttribute[]{movement(0.16F, 0.1F, 0F, 1F).withModifiers(new EntityAttribute.Modifier[]{boost, limit})});
++        this.player.setSprinting(true);
++        assertSprint(this.lastPacket(), 0.16D);
++        this.player.setSprinting(false);
++        assertEquals(0.1D, this.lastPacket().get(Types.DOUBLE, 0), 0.000001D);
++        assertArrayEquals(new EntityAttribute.Modifier[]{limit}, this.player.attributes().get("minecraft:movement").modifiers());
++        this.player.setSprinting(true);
++        assertSprint(this.lastPacket(), 0.13D);
 +    }
 +
 +    @Test
