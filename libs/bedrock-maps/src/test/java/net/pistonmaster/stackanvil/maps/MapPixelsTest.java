@@ -202,6 +202,25 @@ final class MapPixelsTest {
     }
 
     @Test
+    void shadesAcrossAMissingChunkWithoutFillingTheGapOrCarryingHeightAcrossColumns() {
+        final int[] pixels = new int[128 * 128];
+        final var changed = MapPixels.paintSurfaces(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, samples) -> {
+            if (x < 0 || x > 3) return Float.NaN;
+            samples.solid(0, 0xFFFFFF);
+            if (z == -1 && x != 2) return x == 0 ? 63 : 67;
+            if (z == 16) return x == 2 ? 80 : 65;
+            return x == 3 ? Float.NaN : samples.missingChunk();
+        });
+        final int south = 80 * 128 + 64;
+        assertFalse(changed.get(south - 128));
+        assertEquals(0, pixels[south - 128]);
+        assertEquals(0xFFFFFFFF, pixels[south]);
+        assertEquals(0xFFB4B4B4, pixels[south + 1]);
+        assertEquals(0xFFDCDCDC, pixels[south + 2]);
+        assertEquals(0xFFDCDCDC, pixels[south + 3]);
+    }
+
+    @Test
     void keepsServerPixelsAndSkipsMissingTerrain() {
         final int[] pixels = new int[128 * 128];
         final BitSet sent = new BitSet();

@@ -36,7 +36,7 @@ public final class MapPixels {
     }
 
     public interface SurfaceTerrain {
-        /** Supply step squared columns and return the height, or NaN for missing terrain. */
+        /** Supply step squared columns and return the height, NaN for an unknown surface, or {@link Surfaces#missingChunk()} for an unloaded chunk. */
         float sample(int x, int z, int step, Surfaces surfaces);
     }
 
@@ -92,8 +92,15 @@ public final class MapPixels {
         private final IntToLongFunction sample = i -> this.colors[i];
         private int depth;
         private boolean incomplete;
+        private boolean missingChunk;
 
         private Surfaces() {
+        }
+
+        /** Skip this pixel without replacing the last sampled height in its column. */
+        public float missingChunk() {
+            this.missingChunk = true;
+            return Float.NaN;
         }
 
         /** Keep the elevation for shading the next row without uploading an unresolved color. */
@@ -173,9 +180,10 @@ public final class MapPixels {
                 final int worldZ = (originZ / step + z - SIDE / 2) * step;
                 samples.depth = 0;
                 samples.incomplete = false;
+                samples.missingChunk = false;
                 final float height = terrain.sample(worldX, worldZ, step, samples);
                 if (Float.isNaN(height)) {
-                    previous = Float.NaN;
+                    if (!samples.missingChunk) previous = Float.NaN;
                     continue;
                 }
 
