@@ -77,6 +77,7 @@ public final class TitleState {
                 return null;
             }
             case CLEAR -> {
+                this.staged = "";
                 this.factory = false;
                 restart = false;
             }

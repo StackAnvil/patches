@@ -30,6 +30,19 @@ import static org.junit.jupiter.api.Assertions.*;
 class TitleStateTest {
 
     @Test
+    void clearDiscardsTheSubtitleWaitingForTheNextTitleAfterExpiry() {
+        var clock = new AtomicLong();
+        var state = new TitleState(clock::get);
+        state.update(TitleState.Event.TIMES, "", 0, 30, 0);
+        state.update(TitleState.Event.TITLE, "first", 0, 0, 0);
+        clock.set(3_000_000_000L);
+        state.update(TitleState.Event.SUBTITLE, "discard", 0, 0, 0);
+        state.update(TitleState.Event.CLEAR, "", 0, 0, 0);
+        state.update(TitleState.Event.TITLE, "second", 0, 0, 0);
+        assertEquals("", state.subtitle());
+    }
+
+    @Test
     void aClearPreservesTheCurrentSubtitlePeriodButExpiryStagesTheNextSubtitle() {
         var clock = new AtomicLong();
         var state = new TitleState(clock::get);
