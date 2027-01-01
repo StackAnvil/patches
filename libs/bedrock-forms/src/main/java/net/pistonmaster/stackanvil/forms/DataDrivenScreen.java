@@ -440,7 +440,7 @@ public class DataDrivenScreen {
 
         private Reference reference(final JsonObject attribs, final String name, final String context) {
             final Reference reference = reference(this.path(attribs.get(name), context));
-            return reference == null || reference.operation().startsWith("get") ? null : reference;
+            return reference == null || reference.operation().isEmpty() || reference.operation().startsWith("get") ? null : reference;
         }
 
         private Binding binding(final JsonObject attribs, final String name, final String context) {
@@ -460,6 +460,9 @@ public class DataDrivenScreen {
             String operation = "";
             if (end > 2 && OPERATIONS.contains(parts[end - 1])) {
                 operation = parts[--end];
+            } else if (end > 2 && parts[end - 1].equals("length")) {
+                // Bedrock 1.26.70.3 OreUI reads the numeric variable including its .length suffix.
+                operation = "getNumber";
             }
             return new Reference(parts[0], parts[1], String.join(".", List.of(parts).subList(2, end)), operation);
         }

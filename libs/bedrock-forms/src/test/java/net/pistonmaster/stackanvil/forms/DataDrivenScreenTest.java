@@ -71,6 +71,28 @@ final class DataDrivenScreenTest {
     }
 
     @Test
+    void collectionLengthUpdatesTheSliderRangeButCannotBePressedOrWritten() {
+        var screens = new DataDrivenScreen(List.of(pack("""
+                [{"component":"Context","attribs":{"data":{"$path":"$.menu.box"}},"children":[
+                  {"component":"Form.Slider","attribs":{"maxValue":{"$relativePath":"$.choices.length"},
+                    "onChange":{"$relativePath":"$.choices.length"}}},
+                  {"component":"Form.Button","attribs":{"onClick":{"$relativePath":"$.choices.length"}}},
+                  {"component":"Form.Button","attribs":{"onClick":{"$relativePath":"$.choices.unknown"}}}
+                ]}]
+                """)));
+        var store = new FormDataStore();
+        for (int length : List.of(3, 1)) {
+            store.put("menu.box.choices.length", length, 0);
+            var controls = screens.resolve("menu", null, store::get, text -> text).controls();
+            var slider = assertInstanceOf(DataDrivenScreen.Slider.class, controls.getFirst());
+            assertEquals(length, slider.max());
+            assertNull(slider.binding());
+            assertNull(assertInstanceOf(DataDrivenScreen.Button.class, controls.get(1)).action());
+            assertNull(assertInstanceOf(DataDrivenScreen.Button.class, controls.get(2)).action());
+        }
+    }
+
+    @Test
     void dropdownsKeepTheSameOrderedValuesAndActionForLiteralAndBoundOptions() {
         var screens = new DataDrivenScreen(List.of(pack("""
                 [{"component":"minecraft:form_dropdown","attribs":{
