@@ -43,6 +43,7 @@ public final class TitleState {
 
     public String title() { return title; }
     public String subtitle() { return subtitle; }
+    public Timing configuredTiming() { return configuredTiming; }
 
     /** Returns null if only staged text or future timing changed. */
     public Update update(Event type, String text, int in, int hold, int out) {
