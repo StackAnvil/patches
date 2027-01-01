@@ -7,8 +7,13 @@ Mojang protocol 2259 PlaySoundPacketPayload names an ActorRuntimeID in SoundAtta
 
 Bind to the current entity before decoding, sample it again at delayed allocation and send only positions to the audio thread. Preserve the packet range check and relative sources. Retain the last position on removal to avoid transferring a voice to a reused ID. Native removal behavior still needs comparison.
 
+Keep the effective command time when replaying queued fades.
+Bedrock 1.26.70.3 samples the current fade at 0x1428184d0 and
+sets new points from the DSP clock at 0x142818650. Reusing the
+initial deadline for each fade loses elapsed time between updates.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
-index 33aadd0159e5863852a75850993b0aea0c1197bf..f53d504211a142bbfa83f1de7c9890f6a9ef0932 100644
+index 33aadd0159e5863852a75850993b0aea0c1197bf..be4a20aa9dca294df1ab53dfb43b45ebd9c84c26 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 @@ -21,8 +21,12 @@
@@ -89,7 +94,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..f53d504211a142bbfa83f1de7c9890f6
                  ViaFabricPlusBedrock.impl().logger().warn("Invalid server sound start delay");
                  return;
              }
-@@ -306,7 +322,25 @@ public final class BedrockSoundPlayback {
+@@ -306,10 +322,28 @@ public final class BedrockSoundPlayback {
          }
      }
  
@@ -114,7 +119,11 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..f53d504211a142bbfa83f1de7c9890f6
 +        private Attachment attachment;
          final PlaySound source;
          final SoundPlaybackMessage.Play play;
-         private final BedrockSoundEnvelope envelope;
+-        private final BedrockSoundEnvelope envelope;
++        final BedrockSoundEnvelope envelope;
+         private final ArrayDeque<Command> commands = new ArrayDeque<>();
+         private volatile boolean cancelled, paused, music;
+         private volatile Runnable ended;
 @@ -356,7 +390,7 @@ public final class BedrockSoundPlayback {
              this.play = play;
              this.envelope = new BedrockSoundEnvelope(play.sound().volume());
@@ -124,13 +133,15 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..f53d504211a142bbfa83f1de7c9890f6
          }
  
          // Decode immediately, but reserve a channel only once the timeline starts. The timer
-@@ -403,33 +437,29 @@ public final class BedrockSoundPlayback {
+@@ -402,34 +436,30 @@ public final class BedrockSoundPlayback {
+             final var sound = this.play.sound();
              this.stream = new BedrockPcmStream(pcm, format, sound.loopCount(),
                      sound.playbackPosition() == null ? 0 : sound.playbackPosition());
-             long last = sound.startDelay() == null ? now : this.deadline;
+-            long last = sound.startDelay() == null ? now : this.deadline;
 -            double elapsed = 0;
 -            float pitch = selection.pitch();
-+            final PlaybackClock clock = new PlaybackClock(last, selection.pitch(), this.paused);
++            final long start = sound.startDelay() == null ? now : this.deadline;
++            final PlaybackClock clock = new PlaybackClock(start, selection.pitch(), this.paused);
              while (!this.commands.isEmpty()) {
                  final Command command = this.commands.removeFirst();
 -                if (command.time - last > 0) {
@@ -155,7 +166,8 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..f53d504211a142bbfa83f1de7c9890f6
                  } else if (event instanceof SoundUpdate.Volume volume && valid(volume.volume())) {
                      this.envelope.set(volume.volume());
                  } else if (event instanceof SoundUpdate.Fade fade && valid(fade.duration()) && valid(fade.targetVolume())) {
-                     this.envelope.fade(fade.duration(), fade.targetVolume(), last);
+-                    this.envelope.fade(fade.duration(), fade.targetVolume(), last);
++                    this.envelope.fade(fade.duration(), fade.targetVolume(), clock.time());
                  }
              }
 -            if (!this.paused && now - last > 0) elapsed += (now - last) * (double) pitch / 1_000_000_000D;
@@ -204,7 +216,7 @@ index 33aadd0159e5863852a75850993b0aea0c1197bf..f53d504211a142bbfa83f1de7c9890f6
      private static final class PcmStream implements AudioStream {
          private final AudioFormat format;
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
-index 003a4801ca2f75fca1f42aac03c78759c90ff00e..5c85ab6f74e6f9a54812ea88606b5935c60b5400 100644
+index 003a4801ca2f75fca1f42aac03c78759c90ff00e..76f931d03964bad246abd3a3422791689306c10e 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
 @@ -25,8 +25,12 @@ import com.mojang.blaze3d.audio.Channel;
@@ -240,7 +252,28 @@ index 003a4801ca2f75fca1f42aac03c78759c90ff00e..5c85ab6f74e6f9a54812ea88606b5935
      @Test
      void omittedDelayStartsWhenReadyButZeroAndPositiveDelaysCatchUpAcrossLoops() {
          final var ready = scheduled(null, 0);
-@@ -254,7 +271,7 @@ final class BedrockSoundPlaybackTest {
+@@ -79,6 +96,20 @@ final class BedrockSoundPlaybackTest {
+         assertEquals(2, request.stream.read(100).remaining());
+     }
+ 
++    @Test
++    void queuedFadesStartWhenReceivedAndUseTheGainAtInterruption() {
++        final var request = scheduled(0F, 0);
++        request.enqueue(new SoundUpdate.Fade(1, 0), 250_000_000L);
++        request.enqueue(new SoundUpdate.Fade(1, 1), 750_000_000L);
++        request.prepare(PCM, FORMAT, SELECTION, 1_000_000_000L);
++        assertEquals(.625F, request.envelope.volume(1_000_000_000L));
++
++        final var waiting = scheduled(.5F, 0);
++        waiting.enqueue(new SoundUpdate.Fade(1, 0), 250_000_000L);
++        waiting.prepare(PCM, FORMAT, SELECTION, 750_000_000L);
++        assertEquals(.75F, waiting.envelope.volume(750_000_000L));
++    }
++
+     @Test
+     void queuedPitchReplacesTheResolvedPitchWithoutRepeatingTheSampleMultiplier() {
+         final var selection = new BedrockSoundEvent.Selection(
+@@ -254,7 +285,7 @@ final class BedrockSoundPlaybackTest {
              call.<Consumer<Channel>>getArgument(0).accept(channel);
              return null;
          }).when(handle).execute(any());

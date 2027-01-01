@@ -40,6 +40,9 @@ public final class PlaybackClock {
         last = now;
     }
 
+    /** Effective command time, bounded below by the scheduled start. */
+    public long time() { return last; }
+
     public void paused(boolean value) { paused = value; }
     public boolean paused() { return paused; }
     public void pitch(float value) { pitch = value; }
