@@ -5,6 +5,17 @@ Subject: [PATCH] fix(world): refresh connected door states
 
 Bedrock can update a door lower half without updating its upper half. Derive the upper open state from the lower block, send an upper-half update when the lower half changes, and apply the same connection while converting chunk palettes.
 
+Resolve upper doors again after every block in an update batch is
+stored. Otherwise an upper entry followed by an opening lower entry
+keeps the previous state because the separate neighbor update skips
+positions already in the batch. Keep ordinary neighbor refreshes
+limited to connected shapes so the door update is sent only once.
+
+Bedrock 1.26.70.3 checks upper_block_bit at 0x143ef1445 when notifying
+vertical neighbors. The PairedNotifications172 control checked both
+directions. BDS 1.26.71.1 sent both halves lower first in the door
+fixture. The reversed entry order is a local regression case.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 index 3fde660a7b6ae81492db902db73a47d7bbedca9d..023927b25b2f450cf54e6fca684b2ba628db571c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
@@ -26,7 +37,7 @@ index 3fde660a7b6ae81492db902db73a47d7bbedca9d..023927b25b2f450cf54e6fca684b2ba6
          protocol.registerClientbound(ClientboundBedrockPackets.BLOCK_ENTITY_DATA, ClientboundPackets26_4.BLOCK_ENTITY_DATA, new PacketHandlers() {
              @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index 8e030a427e24bb302fe313675a2caf32542c7689..402e97785ae5f2be8d9b681ba5bb38eb66677785 100644
+index 8e030a427e24bb302fe313675a2caf32542c7689..d9b1fb38c650e727d62634bec383b2604e87064e 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 @@ -253,6 +253,12 @@ public class ChunkTracker extends StoredObject {
@@ -42,7 +53,7 @@ index 8e030a427e24bb302fe313675a2caf32542c7689..402e97785ae5f2be8d9b681ba5bb38eb
          if (ConnectedBlockShapes.isConnected(state)) {
              final BlockState connected = ConnectedBlockShapes.shape(blockPosition, state,
                      this::getUnconnectedJavaBlockStateModel, this::isRedstoneConductor);
-@@ -261,6 +267,20 @@ public class ChunkTracker extends StoredObject {
+@@ -261,9 +267,26 @@ public class ChunkTracker extends StoredObject {
          return javaId;
      }
  
@@ -61,9 +72,17 @@ index 8e030a427e24bb302fe313675a2caf32542c7689..402e97785ae5f2be8d9b681ba5bb38eb
 +    }
 +
      public boolean isConnectedBlock(final BlockPosition position) {
-         final BlockState state = this.getUnconnectedJavaBlockStateModel(position);
-         return ConnectedBlockShapes.isConnected(state);
-@@ -788,6 +808,28 @@ public class ChunkTracker extends StoredObject {
+-        final BlockState state = this.getUnconnectedJavaBlockStateModel(position);
+-        return ConnectedBlockShapes.isConnected(state);
++        return isConnectedBlock(this.getUnconnectedJavaBlockStateModel(position));
++    }
++
++    private static boolean isConnectedBlock(final BlockState state) {
++        return ConnectedBlockShapes.isConnected(state) || isUpperDoor(state);
+     }
+ 
+     private int getUnconnectedJavaBlockState(final BlockPosition blockPosition) {
+@@ -788,6 +811,28 @@ public class ChunkTracker extends StoredObject {
          candidates.forEach(this::sendConnectedUpdate);
      }
  
@@ -92,7 +111,16 @@ index 8e030a427e24bb302fe313675a2caf32542c7689..402e97785ae5f2be8d9b681ba5bb38eb
      private void refreshNeighboringConnectedBorders(final int chunkX, final int chunkZ) {
          this.refreshConnectedBorder(chunkX - 1, chunkZ, 15, 16, 0, 16);
          this.refreshConnectedBorder(chunkX + 1, chunkZ, 0, 1, 0, 16);
-@@ -1411,15 +1453,17 @@ public class ChunkTracker extends StoredObject {
+@@ -819,7 +864,7 @@ public class ChunkTracker extends StoredObject {
+ 
+     private void sendConnectedUpdate(final BlockPosition position) {
+         if (!this.chunkLight.containsKey(ChunkPosition.chunkKey(position.x() >> 4, position.z() >> 4))
+-                || !this.isConnectedBlock(position)) {
++                || !ConnectedBlockShapes.isConnected(this.getUnconnectedJavaBlockStateModel(position))) {
+             return;
+         }
+         final PacketWrapper update = PacketWrapper.create(ClientboundPackets26_4.BLOCK_UPDATE, this.user());
+@@ -1411,15 +1456,17 @@ public class ChunkTracker extends StoredObject {
                  }
  
                  final int sectionY = this.minY + (idx << 4);
@@ -107,7 +135,7 @@ index 8e030a427e24bb302fe313675a2caf32542c7689..402e97785ae5f2be8d9b681ba5bb38eb
 -                        });
 +                ConnectedBlockShapes.forEachCandidate(remappedBlockPalette, id -> {
 +                    final BlockState state = BedrockProtocol.MAPPINGS.getJavaBlockStates().inverse().get(id);
-+                    return ConnectedBlockShapes.isConnected(state) || isUpperDoor(state);
++                    return isConnectedBlock(state);
 +                }, 0, 16, 0, 16, local -> {
 +                    final int x = local & 15;
 +                    final int y = local >> 8;
