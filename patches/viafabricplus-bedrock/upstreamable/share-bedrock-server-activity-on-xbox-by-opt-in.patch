@@ -17,6 +17,12 @@ fixed Xbox endpoint receives the account header.
 Check the wire request with a loopback receiver and simulated session
 transitions. Live visibility still needs an authorized observer.
 
+A queued update can become stale before the worker sends it. If the
+same choice returns before the next tick, keep it eligible after the
+normal throttle. In particular, a skipped withdrawal must not count
+as a completed opt-out. Failed network withdrawals still stop after
+one attempt.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index bc4dc63096d944f97549e0b9f65213b9ffa3d58d..56b7ff0b989bba60571cd3225ae6ca9dab5d079c 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -54,10 +60,10 @@ index 24560dcc54f64173194d136c1dbb80f88f39c309..77d17b32eaa71aa501576eedd7f4356f
  
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresence.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresence.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5dd16f00e68154800ec9e2264827c74ab879280f
+index 0000000000000000000000000000000000000000..d7e5ae44042cc5a7f00ddf8d0184d19405a981ad
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresence.java
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,170 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -101,6 +107,8 @@ index 0000000000000000000000000000000000000000..5dd16f00e68154800ec9e2264827c74a
 +
 +/** Serialize Xbox title updates so a slow server override cannot arrive after a clear. */
 +public final class BedrockRichPresence {
++    // A superseded worker made no request. Zero means the submission is complete.
++    static final long SUPERSEDED = -1L;
 +    private static final long RETRY_MILLIS = 60_000;
 +    private final Function<Target, CompletableFuture<Long>> publish;
 +    private volatile Target desired;
@@ -168,7 +176,9 @@ index 0000000000000000000000000000000000000000..5dd16f00e68154800ec9e2264827c74a
 +            if (!this.pending.isDone()) return;
 +            final long retry = this.pending.join();
 +            this.pending = null;
-+            if (retry > 0 && this.submitted != null && this.submitted.id != null) {
++            if (retry == SUPERSEDED) {
++                this.submitted = null;
++            } else if (retry > 0 && this.submitted != null && this.submitted.id != null) {
 +                this.nextUpdate = now + retry;
 +                this.submitted = null;
 +            } else if (this.submitted != null && this.submitted.id == null && this.submitted.equals(this.desired)) {
@@ -185,10 +195,10 @@ index 0000000000000000000000000000000000000000..5dd16f00e68154800ec9e2264827c74a
 +    private CompletableFuture<Long> send(final Target target) {
 +        return CompletableFuture.supplyAsync(() -> {
 +            try {
-+                if (!target.equals(this.desired)) return 0L;
++                if (!target.equals(this.desired)) return SUPERSEDED;
 +                final String xuid = target.account.getXboxUserProfile().getUpToDate().getId();
 +                final String authorization = target.account.getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
-+                if (!target.equals(this.desired)) return 0L;
++                if (!target.equals(this.desired)) return SUPERSEDED;
 +                final var response = BedrockFriendsService.HTTP.send(request(xuid, authorization, target.id), HttpResponse.BodyHandlers.discarding());
 +                if (response.statusCode() == 200 || response.statusCode() == 201) return 0L;
 +                if (response.statusCode() == 429 || response.statusCode() >= 500) {
@@ -284,10 +294,10 @@ index ba26dc434777ae5b12acd5829d47c259ff37e121..0e2b55e4d05505a7604ac8742a16ec8f
    "screen.viafabricplus.bedrock_realms": "Bedrock Realms",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresenceTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresenceTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..24da5de55480ce83521cf19a7334c9d2e77aa260
+index 0000000000000000000000000000000000000000..ec44727f6c30d89149b9f676d5c94e4419cfff95
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockRichPresenceTest.java
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,175 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -335,6 +345,27 @@ index 0000000000000000000000000000000000000000..24da5de55480ce83521cf19a7334c9d2
 +import static org.mockito.Mockito.*;
 +
 +final class BedrockRichPresenceTest {
++    @Test
++    void skippedWithdrawalIsRetriedWhenSharingIsDisabledAgain() {
++        final var account = mock(BedrockAuthManager.class);
++        final var sent = new ArrayList<String>();
++        final var withdrawal = new CompletableFuture<Long>();
++        final var presence = new BedrockRichPresence(target -> {
++            sent.add(target.id());
++            return sent.size() == 2 ? withdrawal : CompletableFuture.completedFuture(0L);
++        });
++        presence.update(account, true, "Map", 0);
++        presence.update(account, false, null, 5000);
++        presence.update(account, true, "Menu", 5100);
++        // The worker skipped the stale withdrawal before sending anything.
++        withdrawal.complete(BedrockRichPresence.SUPERSEDED);
++        presence.update(account, false, null, 5200);
++        assertEquals(Arrays.asList("Map", null), sent);
++        presence.update(account, false, null, 10000);
++        presence.update(account, false, null, 15000);
++        assertEquals(Arrays.asList("Map", null, null), sent);
++    }
++
 +    @Test
 +    void serverOverrideReturnsToRealmModeThenMenusAndStopsOnOptOut() {
 +        final var account = mock(BedrockAuthManager.class);
