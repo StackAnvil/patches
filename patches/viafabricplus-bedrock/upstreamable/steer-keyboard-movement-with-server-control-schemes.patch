@@ -12,6 +12,12 @@ Record keyboard steering with the input poll. Otherwise a movement correction re
 
 In BDS 1.26.71.1 captures, input lock 0x02 leaves the detached camera fixed but preserves player steering for schemes 1 through 4. Keep filtering movement keys before steering, so lock 0x04 still prevents travel and key-driven turning.
 
+On Bedrock 1.26.70.3, ProjectStrafePointerHeading at 0x140e64f80
+returns before writing either angle when the pointer ray misses.
+The plane test uses float epsilon. When the hit lies within 0.0001
+blocks of the player in XZ, the zero direction gives a forward
+heading. Java adds the protocol turn separately.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
 index d10dc97a28a92cf9873a02ad811c16f81c52257d..325fcebeedd15181ddce18981f2aba30f888a7d3 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
@@ -26,10 +32,10 @@ index d10dc97a28a92cf9873a02ad811c16f81c52257d..325fcebeedd15181ddce18981f2aba30
          sentFront = false;
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9f5cc5c67258d755488202996eae1057a735aca
+index 0000000000000000000000000000000000000000..8bd797909060d30e2d254447c716779c5bc6334a
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,155 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -136,19 +142,20 @@ index 0000000000000000000000000000000000000000..e9f5cc5c67258d755488202996eae105
 +        final var input = new Position2f(keys.x, keys.y);
 +        // Detached steering turns the actor. The camera lock still blocks manual camera rotation.
 +        if (pose != null || BedrockInputPermissions.current().allows(PlayerInputPermissions.Control.CAMERA)) {
-+            float yaw = CameraMovement.yaw(view.controlScheme(), input, player.getYRot(), cameraYaw);
++            final float yaw;
 +            if (pointer) {
 +                samplePointer();
 +                final var window = Minecraft.getInstance().getWindow();
 +                final double x = (2 * POINTER.x() - 1) * window.getGuiScaledWidth() / window.getGuiScaledHeight();
-+                yaw = pointerYaw(pose, player.getEyePosition(), x, 1 - 2 * POINTER.y(), yaw);
++                yaw = pointerYaw(pose, player.getEyePosition(), x, 1 - 2 * POINTER.y());
++            } else {
++                yaw = CameraMovement.yaw(view.controlScheme(), input, player.getYRot(), cameraYaw);
 +            }
-+            if (pointer || yaw != player.getYRot()) {
-+                final float heading = yaw;
++            if (Float.isFinite(yaw) && (pointer || yaw != player.getYRot())) {
 +                PhysicalReplayContext.applyInputRotation(() -> {
 +                    if (pointer) player.setXRot(0);
-+                    player.setYRot(heading);
-+                    player.setYHeadRot(heading);
++                    player.setYRot(yaw);
++                    player.setYHeadRot(yaw);
 +                });
 +            }
 +        }
@@ -157,7 +164,7 @@ index 0000000000000000000000000000000000000000..e9f5cc5c67258d755488202996eae105
 +    }
 +
 +    // Unproject the pointer onto the horizontal plane through the player's eye before movement.
-+    static float pointerYaw(final CameraPose pose, final Vec3 eye, final double x, final double y, final float fallback) {
++    static float pointerYaw(final CameraPose pose, final Vec3 eye, final double x, final double y) {
 +        final var angles = pose.orientation().angles();
 +        final float pitch = -angles.x() / CameraPose.DEGREES;
 +        final float yaw = 180F - angles.y() / CameraPose.DEGREES;
@@ -165,13 +172,22 @@ index 0000000000000000000000000000000000000000..e9f5cc5c67258d755488202996eae105
 +        final var ray = Vec3.directionFromRotation(pitch, yaw)
 +                .add(Vec3.directionFromRotation(0, yaw + 90).scale(x * scale))
 +                .add(Vec3.directionFromRotation(pitch - 90, yaw).scale(y * scale));
-+        if (Math.abs(ray.y) < 1E-6) return fallback;
 +        final var origin = pose.position();
-+        final double distance = (eye.y - origin.y()) / ray.y;
-+        if (distance < 0 || !Double.isFinite(distance)) return fallback;
++        final double height = eye.y - origin.y();
++        final double epsilon = Math.ulp(1F);
++        final double distance;
++        if (Math.abs(ray.y) < epsilon * ray.length()) {
++            if (Math.abs(height) >= epsilon) return Float.NaN;
++            distance = 0;
++        } else {
++            distance = height / ray.y;
++            // A miss must also leave pitch untouched.
++            if (distance < 0 || !Double.isFinite(distance)) return Float.NaN;
++        }
 +        final double dx = origin.x() + distance * ray.x - eye.x;
 +        final double dz = origin.z() + distance * ray.z - eye.z;
-+        if (dx * dx + dz * dz < 1E-10) return fallback;
++        // Bedrock passes a zero direction to atan2 below its normalization threshold.
++        if (dx * dx + dz * dz < 1E-8) return 0F;
 +        return (float) Math.toDegrees(Math.atan2(-dx, dz));
 +    }
 +}
@@ -293,10 +309,10 @@ index b16dc2ae81fbc53e362e94f3ec3a3fd695337a85..f9601b79c2fa58d6af8cace7f054f8c0
          private final Map<Entity, PhysicalCollisionCache> collisions = new IdentityHashMap<>();
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControlsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControlsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c513534087a30ee86c761deff5015dca6b7c03f
+index 0000000000000000000000000000000000000000..f32327f5ad62b5c4fa2c759ad59732931216a2a4
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControlsTest.java
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,71 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -326,6 +342,7 @@ index 0000000000000000000000000000000000000000..4c513534087a30ee86c761deff5015dc
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
 +
 +final class BedrockCameraControlsTest {
 +    @Test
@@ -348,9 +365,23 @@ index 0000000000000000000000000000000000000000..4c513534087a30ee86c761deff5015dc
 +    void strafeAimsAtThePointerAndKeepsHeadingWhenTheRayMisses() {
 +        final var view = CameraPose.fromDegrees(new CameraPose.Vector(0, 5, 0), 45, 0, 90, CameraPositionState.Mode.FREE.ordinal());
 +        final var player = new Vec3(5, 0, 5);
-+        assertEquals(90F, BedrockCameraControls.pointerYaw(view, player, 0, 0, 12), .01F);
-+        assertEquals(45F, BedrockCameraControls.pointerYaw(view, player, 0, 1D / 3D, 12), .01F);
-+        assertEquals(12F, BedrockCameraControls.pointerYaw(view, player, 0, 1.1, 12));
++        assertEquals(90F, BedrockCameraControls.pointerYaw(view, player, 0, 0), .01F);
++        assertEquals(45F, BedrockCameraControls.pointerYaw(view, player, 0, 1D / 3D), .01F);
++        assertTrue(Float.isNaN(BedrockCameraControls.pointerYaw(view, player, 0, 1.1)));
++    }
++
++    @Test
++    void horizontalPointerOnlySteersWhenTheCameraIsOnThePlayerPlane() {
++        final var view = CameraPose.fromDegrees(new CameraPose.Vector(0, 5, 0), 0, 0, 90, CameraPositionState.Mode.FREE.ordinal());
++        assertTrue(Float.isNaN(BedrockCameraControls.pointerYaw(view, new Vec3(5, 4, 0), 0, 0)));
++        assertEquals(90F, BedrockCameraControls.pointerYaw(view, new Vec3(5, 5, 0), 0, 0), .01F);
++    }
++
++    @Test
++    void pointerAtThePlayerResolvesToForwardInsteadOfAnUnstableSideTurn() {
++        final var view = CameraPose.fromDegrees(new CameraPose.Vector(0, 5, 0), 45, 0, 90, CameraPositionState.Mode.FREE.ordinal());
++        assertEquals(0F, BedrockCameraControls.pointerYaw(view, new Vec3(.00005, 0, 5), 0, 0), .01F);
++        assertEquals(90F, BedrockCameraControls.pointerYaw(view, new Vec3(.01, 0, 5), 0, 0), .1F);
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java
