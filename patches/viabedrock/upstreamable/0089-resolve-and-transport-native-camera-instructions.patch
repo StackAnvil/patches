@@ -43,11 +43,19 @@ Bedrock 1.26.70.3 registers named cameras from packet 198 at
 identifies the selected camera by name. A numeric instruction
 index can refer to an unrelated camera after a table replacement.
 
-Rebind Java tracking and aim context only to a resolved preset
+Rebind free and follow tracking only to a resolved preset
 with the same name and base. A reorder otherwise moved the test
 camera from X 90 to X 150 without a new instruction. Keep the
-last position state if the binding disappears. Live replacement
-timing on Bedrock remains unverified.
+last position state if the binding disappears.
+
+On Bedrock 1.26.70.3, a private NetherNet fixture replaced packet
+198 with recorded tables before and after the first selection.
+Changing a named front camera to inherit the rear view still
+showed the avatar's face. Removing its slot prevented selection
+but left an active view intact. Repeated selections across these
+updates sent one named packet 321. Retain the registered perspective
+and its aim identity separately from the current instruction slots.
+Bound the per-connection cache to the protocol table limit.
 
 Separate incoming camera state and timed effects from the view hooks.
 
@@ -414,10 +422,10 @@ index 0000000000000000000000000000000000000000..0aad1fbb53a08388bee53ebe6a276e33
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/CameraPositionController.java b/src/main/java/net/raphimc/viabedrock/protocol/model/CameraPositionController.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b58b500d46858ce791e950673cb3faa5853d5c5
+index 0000000000000000000000000000000000000000..f3922dccd5998432acee5abb81ffd7db59018f35
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/CameraPositionController.java
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,321 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -456,6 +464,8 @@ index 0000000000000000000000000000000000000000..4b58b500d46858ce791e950673cb3faa
 +/** Preset instances retain instruction overrides independently of the active camera. */
 +public final class CameraPositionController {
 +
++    private final Map<String, Perspective> perspectives = new HashMap<>();
++    private Perspective activePerspective;
 +    private final Map<Long, Overrides> overrides = new HashMap<>();
 +    private final Map<Long, Long> positionSequences = new HashMap<>();
 +    private final Map<Long, Long> rotationSequences = new HashMap<>();
@@ -516,11 +526,16 @@ index 0000000000000000000000000000000000000000..4b58b500d46858ce791e950673cb3faa
 +                this.attachment, playerOriginOffset, presets);
 +    }
 +
-+    public long epoch() {
-+        return this.epoch;
++    public long aimAssistEpoch() {
++        return this.activePerspective == null ? this.epoch : this.activePerspective.epoch();
 +    }
 +
 +    public CameraAimAssistView.Context aimAssistContext() {
++        if (this.activePerspective != null) {
++            final var camera = this.activePerspective.camera();
++            return new CameraAimAssistView.Context(this.activePerspective.epoch(), this.state.sequence(),
++                    this.activePerspective.index(), camera.base(), camera.preset());
++        }
 +        final var resolved = this.registry.get(this.activePreset);
 +        return resolved == null ? null : new CameraAimAssistView.Context(this.epoch, this.state.sequence(), this.activePreset, resolved.base(), resolved.preset());
 +    }
@@ -551,6 +566,16 @@ index 0000000000000000000000000000000000000000..4b58b500d46858ce791e950673cb3faa
 +        this.attachment = null;
 +        this.attachmentSequence++;
 +        this.epoch++;
++        // The current table controls selection. A registered perspective keeps its original parent and aim identity.
++        for (int i = 0; i < registry.presets().size() && this.perspectives.size() < CameraPreset.MAX_PRESETS; i++) {
++            final var camera = registry.get(i);
++            if (camera != null) {
++                switch (camera.base()) {
++                    case FIRST_PERSON, THIRD_PERSON, THIRD_PERSON_FRONT ->
++                        this.perspectives.putIfAbsent(camera.preset().name(), new Perspective(this.epoch, i, camera));
++                }
++            }
++        }
 +        this.trackingSequence++;
 +    }
 +
@@ -559,11 +584,13 @@ index 0000000000000000000000000000000000000000..4b58b500d46858ce791e950673cb3faa
 +        final var action = instruction.action();
 +        if (action == CameraInstruction.Action.SET) {
 +            final CameraInstruction.SetCamera set = instruction.set();
-+            final CameraPresetRegistry.Resolved resolved = registry.get(set.preset());
-+            if (resolved == null) {
++            final var entry = registry.get(set.preset());
++            if (entry == null) {
 +                throw new IllegalArgumentException(
 +                        "Unresolved camera preset index " + set.preset());
 +            }
++            final Perspective perspective = this.perspectives.get(entry.preset().name());
++            final var resolved = perspective == null ? entry : perspective.camera();
 +            final Mode mode =
 +                switch (resolved.base()) {
 +                    case FIRST_PERSON -> Mode.FIRST_PERSON;
@@ -647,7 +674,8 @@ index 0000000000000000000000000000000000000000..4b58b500d46858ce791e950673cb3faa
 +                this.rotationSequences.merge(set.preset(), 1L, Long::sum);
 +            }
 +            this.state = next;
-+            this.activePreset = set.preset();
++            this.activePerspective = perspective;
++            this.activePreset = perspective == null ? set.preset() : -1;
 +            this.trackingSequence++;
 +            return true;
 +        }
@@ -677,6 +705,7 @@ index 0000000000000000000000000000000000000000..4b58b500d46858ce791e950673cb3faa
 +            this.attachmentSequence++;
 +            this.target = null;
 +            this.targetSequence++;
++            this.activePerspective = null;
 +            this.activePreset = -1;
 +            this.trackingSequence++;
 +            this.state =
@@ -707,6 +736,9 @@ index 0000000000000000000000000000000000000000..4b58b500d46858ce791e950673cb3faa
 +
 +    private static CameraInstruction.Vec2 followRotation(final CameraPreset p) {
 +        return p.startingRotation() != null ? p.startingRotation() : new CameraInstruction.Vec2(45, 45);
++    }
++
++    private record Perspective(long epoch, long index, CameraPresetRegistry.Resolved camera) {
 +    }
 +
 +    private record Overrides(CameraPose.Vector position, CameraInstruction.Vec2 rotation, CameraInstruction.Vec2 viewOffset, CameraInstruction.Vec3 entityOffset) {
@@ -948,7 +980,7 @@ index 55738520c8eb86f52e131c9c2f4ecde028fb512f..253dbfb51bbc9f75c9f2ae9711580e33
          protocol.registerServerboundTransition(ServerboundConfigurationPackets1_21_9.KEEP_ALIVE, null, PacketWrapper::cancel);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eee3573d11f5a9345a93c62a54e883b43eeb16dc
+index 0000000000000000000000000000000000000000..1df353872189e94cb951720f94ecf71e4cd1aaee
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
 @@ -0,0 +1,397 @@
@@ -1056,12 +1088,12 @@ index 0000000000000000000000000000000000000000..eee3573d11f5a9345a93c62a54e883b4
 +        if (!this.canSend(CameraAimAssistMessage.CHANNEL) || !this.aimAssistBridge.accepts(control.viewSequence(), camera)) {
 +            return;
 +        }
-+        this.sendAimRequest(this.aimActivation.update(this.position.epoch(), camera, this.aimAssist.definitions(), control.allowed(), control.frontView()));
++        this.sendAimRequest(this.aimActivation.update(this.position.aimAssistEpoch(), camera, this.aimAssist.definitions(), control.allowed(), control.frontView()));
 +    }
 +
 +    public void refreshAimAssist() {
 +        if (this.canSend(CameraAimAssistMessage.CHANNEL)) {
-+            this.sendAimRequest(this.aimActivation.refresh(this.position.epoch(), this.position.aimAssistContext(), this.aimAssist.definitions()));
++            this.sendAimRequest(this.aimActivation.refresh(this.position.aimAssistEpoch(), this.position.aimAssistContext(), this.aimAssist.definitions()));
 +        }
 +    }
 +
@@ -2300,10 +2332,10 @@ index 0000000000000000000000000000000000000000..bbc80b0e725ffba6068a52026e6103db
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/CameraPositionControllerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/CameraPositionControllerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3588360b55596e7a6291f9e51464e3ea87d52e88
+index 0000000000000000000000000000000000000000..f612e3aeb7929af859e414bd4bacdc2f9d51929e
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/model/CameraPositionControllerTest.java
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,434 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -2347,6 +2379,34 @@ index 0000000000000000000000000000000000000000..3588360b55596e7a6291f9e51464e3ea
 +import java.util.List;
 +
 +class CameraPositionControllerTest {
++
++    @Test
++    void replacementChangesSelectableSlotsButKeepsRegisteredPerspectives() {
++        final var rear = preset("minecraft:third_person", "", 0);
++        final var front = preset("minecraft:third_person_front", "", 0);
++        final var original = preset("example:front", front.name(), 0);
++        final var controller = new CameraPositionController();
++        controller.resetPresets(new CameraPresetRegistry(List.of(front, rear, original)));
++        final var changed = new CameraPresetRegistry(List.of(rear, preset(original.name(), rear.name(), 0)));
++        controller.resetPresets(changed);
++        controller.apply(set(1, null, null, null), changed);
++        assertEquals(CameraPositionState.Mode.THIRD_PERSON_FRONT, controller.state().mode());
++        final var selected = controller.aimAssistContext();
++
++        final var stock = new CameraPresetRegistry(List.of(rear));
++        controller.resetPresets(stock);
++        assertThrows(IllegalArgumentException.class, () -> controller.apply(set(1, null, null, null), stock));
++        assertEquals(selected, controller.aimAssistContext());
++        controller.apply(set(0, null, null, null), stock);
++        assertEquals(CameraPositionState.Mode.THIRD_PERSON, controller.state().mode());
++        assertEquals(rear.name(), controller.aimAssistContext().preset().name());
++
++        controller.resetPresets(changed);
++        controller.apply(set(1, null, null, null), changed);
++        assertEquals(CameraPositionState.Mode.THIRD_PERSON_FRONT, controller.state().mode());
++        assertEquals(selected.epoch(), controller.aimAssistEpoch());
++        assertEquals(selected.presetIndex(), controller.aimAssistContext().presetIndex());
++    }
 +
 +    @Test
 +    void reorderingCameraPresetsCannotRedirectTrackingToAnUnrelatedCamera() {
