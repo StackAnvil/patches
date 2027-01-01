@@ -54,8 +54,19 @@ diamond stays visible. Detached birch saplings at Y 123 above spruce
 at Y 67 instead show the shaded canopy. Preserve the latter height for
 the next pixel. All sixteen wool carpets share registration 0x148595e80.
 
+Resolve each bed's color from its block entity instead of caching
+the dye by runtime ID. In Bedrock 1.26.70.3 the map color handler
+at 0x147d4e9e0 checks the actor, selects white for head_piece_bit
+or indexes the 16 foot colors by dye. Missing actors and invalid
+foot dyes return transparent. Client terrain sampling then reads
+the next surface.
+
+A supplied REA comparison exercised the original selection after
+the actor lookup for all 16 colors and invalid indices. The 2259
+capture pairs two red bed actors with bright and level map pixels.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
-index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bcc869e83d 100644
+index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..15891810df3088d59dfc6e7690293d5f230bb63b 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
 @@ -19,14 +19,19 @@ package net.raphimc.viabedrock.protocol.storage;
@@ -78,13 +89,19 @@ index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bc
  import net.raphimc.viabedrock.protocol.data.enums.Dimension;
  import net.raphimc.viabedrock.protocol.model.Position3f;
  import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
-@@ -38,14 +43,23 @@ final class MapTerrain {
+@@ -38,14 +43,29 @@ final class MapTerrain {
      private static final int SIDE = 128;
      private static final int UNKNOWN = -1;
      private static final int TRANSPARENT = -2;
 +    private static final int WATER = -3;
 +    private static final int GRASS = -4;
 +    private static final int FOLIAGE = -5;
++    private static final int BED_HEAD = -6;
++    private static final int BED_FOOT = -7;
++    private static final int[] BED_COLORS = {
++        0xFEFFF9, 0x337FD8, 0xD84CB2, 0xD89966, 0x33E5E5, 0x19CC7F, 0xA57FF2, 0x4C4C4C,
++        0x999999, 0x997F4C, 0xCD5A99, 0xB24C33, 0x334C66, 0x337F66, 0x333399, 0x191919
++    };
 +    private final UserConnection user;
 +    private final Int2IntOpenHashMap waterColors = new Int2IntOpenHashMap();
 +    private final Int2IntOpenHashMap grassColors = new Int2IntOpenHashMap();
@@ -104,7 +121,7 @@ index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bc
          this.air = chunks.bedrockAirId();
      }
  
-@@ -65,21 +79,21 @@ final class MapTerrain {
+@@ -65,21 +85,21 @@ final class MapTerrain {
          }
          final Position3f player = entities.getClientPlayer().position();
          final BlockPosition origin = map.origin();
@@ -131,7 +148,7 @@ index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bc
                  if (surface < 0) {
                      return Float.NaN;
                  }
-@@ -90,7 +104,10 @@ final class MapTerrain {
+@@ -90,7 +110,10 @@ final class MapTerrain {
          return height;
      }
  
@@ -143,7 +160,7 @@ index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bc
          for (int section = sections.length - 1; section >= 0; section--) {
              final BedrockChunkSection blocks = sections[section];
              if (blocks == null || blocks.hasPendingBlockUpdates()) {
-@@ -104,7 +121,7 @@ final class MapTerrain {
+@@ -104,30 +127,200 @@ final class MapTerrain {
                  continue;
              }
              for (int y = 15; y >= 0; y--) {
@@ -152,13 +169,18 @@ index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bc
                  if (id == this.air) {
                      continue;
                  }
-@@ -115,19 +132,177 @@ final class MapTerrain {
+-                final int color = this.colors.computeIfAbsent(id, this::color);
++                final int surface = section * 16 + y;
++                final int base = this.colors.computeIfAbsent(id, this::color);
++                final int color = base == BED_HEAD || base == BED_FOOT ? this.bedColor(x, surface, z, base == BED_HEAD) : base;
+                 if (color == TRANSPARENT) {
+                     continue;
+                 }
                  if (color == UNKNOWN) {
                      return -1;
                  }
 -                samples[index] = color;
 -                return section * 16 + y;
-+                final int surface = section * 16 + y;
 +                // Bedrock starts two blocks above the column height contributor. Keep
 +                // only the nearest cover and any cover immediately above it.
 +                if (this.cover.contains(id)) {
@@ -308,6 +330,16 @@ index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bc
 +        return name;
 +    }
 +
++    private int bedColor(final int x, final int surface, final int z, final boolean head) {
++        // Only the bed half belongs to the palette. Adjacent beds can share a state but have different dyes.
++        final var bed = this.chunks.getBlockEntity(new BlockPosition(x, this.chunks.getMinY() + surface, z));
++        if (bed == null || bed.tag() == null || !"Bed".equals(bed.tag().getString("id"))) {
++            return TRANSPARENT;
++        }
++        final int dye = head ? 0 : bed.tag().getByte("color", (byte) -1);
++        return dye >= 0 && dye < BED_COLORS.length ? BED_COLORS[dye] : TRANSPARENT;
++    }
++
      private int color(final int id) {
          final BlockState state = this.states.blockState(id);
          if (state == null || !"minecraft".equals(state.namespace())) {
@@ -315,6 +347,7 @@ index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bc
          }
 -        return MapPixels.color(state.identifier());
 +        return switch (state.identifier()) {
++            case "bed" -> "1".equals(state.properties().get("head_piece_bit")) ? BED_HEAD : BED_FOOT;
 +            case "water", "flowing_water" -> WATER;
 +            case "acacia_sapling", "allium", "azalea", "azure_bluet", "beetroot", "big_dripleaf", "birch_sapling",
 +                    "brown_mushroom", "bush", "carrots", "closed_eyeblossom", "crimson_fungus", "crimson_roots",
@@ -334,10 +367,10 @@ index 30656945e618f9c8bc63ea5eaec72acf7f85ee1a..30b183352ae3f4e09190eb434ba8e4bc
  
  }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-index 8c75c62004e48b6702383484b760efecfdf76d0d..c17cca010a204b410507a7f895918bbfb8c2eef9 100644
+index 8c75c62004e48b6702383484b760efecfdf76d0d..ee27439c68bd20e0b436de98610984081dfd422d 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-@@ -17,16 +17,20 @@
+@@ -17,16 +17,21 @@
   */
  package net.raphimc.viabedrock.protocol.storage;
  
@@ -348,6 +381,7 @@ index 8c75c62004e48b6702383484b760efecfdf76d0d..c17cca010a204b410507a7f895918bbf
  import com.viaversion.viaversion.api.minecraft.chunks.PaletteType;
  import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import net.raphimc.viabedrock.MappingOverrides;
++import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
  import net.raphimc.viabedrock.api.chunk.BedrockChunk;
  import net.raphimc.viabedrock.api.chunk.datapalette.BedrockDataPalette;
  import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
@@ -358,7 +392,7 @@ index 8c75c62004e48b6702383484b760efecfdf76d0d..c17cca010a204b410507a7f895918bbf
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.data.enums.Dimension;
-@@ -44,6 +48,211 @@ import static org.mockito.Mockito.*;
+@@ -44,6 +49,245 @@ import static org.mockito.Mockito.*;
  
  final class MapTerrainTest {
  
@@ -565,6 +599,40 @@ index 8c75c62004e48b6702383484b760efecfdf76d0d..c17cca010a204b410507a7f895918bbf
 +        MapTerrain.paint(user, map, pixels, new BitSet());
 +        assertEquals(0, pixels[8256]);
 +        assertEquals(0xFF345234, pixels[8384]);
++    }
++
++    @Test
++    void bedsUseTheDyeAtEachPositionAndWhiteAtTheHead() {
++        final var chunks = mock(ChunkTracker.class);
++        final var user = playerAtOrigin(chunks);
++        final var states = user.get(BlockStateRewriter.class);
++        when(states.blockState(3)).thenReturn(new BlockState("bed", Map.of("head_piece_bit", "0")));
++        when(states.blockState(4)).thenReturn(new BlockState("bed", Map.of("head_piece_bit", "1")));
++        final var section = new BedrockChunkSectionImpl(true);
++        final var blocks = new BedrockDataPalette();
++        blocks.addId(0);
++        when(chunks.getMinY()).thenReturn(-64);
++        for (int x = 0; x < 5; x++) {
++            blocks.setIdAt(x, 4, 0, 1);
++            blocks.setIdAt(x, 5, 0, x == 2 ? 4 : 3);
++            if (x != 3) {
++                final BlockPosition position = new BlockPosition(x, -59, 0);
++                final var tag = new CompoundTag();
++                tag.putString("id", "Bed");
++                tag.putByte("color", (byte) (x == 0 ? 14 : x == 4 ? 16 : 11));
++                when(chunks.getBlockEntity(position)).thenReturn(new BedrockBlockEntity(position, tag));
++            }
++        }
++        section.addPalette(PaletteType.BLOCKS, blocks);
++        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{section}));
++        final var map = new MapTracker.MapData((byte) 0, false, new BlockPosition(0, 0, 0), (byte) 0, List.of());
++        final int[] pixels = new int[128 * 128];
++        MapTerrain.paint(user, map, pixels, new BitSet());
++        assertEquals(0xFF2C2C84, pixels[8256]);
++        assertEquals(0xFF99412C, pixels[8257]);
++        assertEquals(0xFFDBDCD6, pixels[8258]);
++        assertEquals(0xFF606060, pixels[8259]);
++        assertEquals(0xFF606060, pixels[8260]);
 +    }
 +
      @Test
