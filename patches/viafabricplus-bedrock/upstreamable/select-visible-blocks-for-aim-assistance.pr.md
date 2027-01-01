@@ -24,7 +24,12 @@ A separate preset gave the stone tag zero priority and stone itself
 priority 60. Both clients selected stone and ignored andesite.
 The first input after a target disappears can still differ.
 
-Custom tags, actor families, multipart actors, flowing and
-waterlogged blocks, debug cycling and control scheme differences still
-need checks. Translated block shapes can differ from native selection
-boxes.
+With Show Debug Render enabled, a private Java replay kept the target
+marker and attack on the same three of seven attempts. The Java selector
+matched Bedrock 1.26.70.3 in 256 controlled cases with up to four actors.
+The replay used an edited packet flag. Live debug rendering still needs
+a comparison.
+
+Custom tags, actor families, multipart actors, flowing and waterlogged
+blocks, and control schemes need further checks. Translated block shapes
+can differ from native selection boxes.
