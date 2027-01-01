@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:27:59 +0100
+Subject: [PATCH] fix(audio): select damage sounds from actor properties
+
+Resolve hurt and death against the live actor that owns the sound.
+Require a matching identifier before reading minecraft:sound_variant
+so an unrelated or missing actor falls back to the event mapping.
+Keep the separate baby event path.
+
+Bedrock 1.26.70.3 sounds.json uses query.property for wolves in
+vanilla_1.21.70, cows in vanilla_1.26.10, and pigs, chickens and cats
+in vanilla_1.26.20. The latter also defines the adult horse variant.
+vanilla_1.26.70 overrides individual events, including default pig
+hurt and default chicken and cow death. BDS 1.26.71.1 on protocol
+2259 with Java 26.4.1 reproduced the generic samples. All 24 requests
+in the corrected run matched the authored names, volumes and pitches
+or pitch ranges across 12 actor and property combinations.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index cf361103779687a28b9015231df0023e6f9920a9..f07ed6b27dbe96231c498163b2565b1277778e0f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -388,7 +388,10 @@ public final class WorldEffectPackets {
+                 }
+                 default -> {
+                     // Swim data is a volume, not a block.
+-                    configuredSound = tryFindSound(wrapper.user(), soundEvent, "swim".equals(soundEvent) ? -1 : data, entityIdentifier, isBabyMob);
++                    final SoundEvents.Sound variant = !isBabyMob && ("hurt".equals(soundEvent) || "death".equals(soundEvent))
++                            ? actorDamageSound(wrapper.user().get(EntityTracker.class).getEntityByUid(actorUniqueId), Key.namespaced(entityIdentifier), soundEvent)
++                            : null;
++                    configuredSound = variant != null ? variant : tryFindSound(wrapper.user(), soundEvent, "swim".equals(soundEvent) ? -1 : data, entityIdentifier, isBabyMob);
+                     if (configuredSound == null) {
+                         if (LEVEL_SOUND_DEBUG_LOG) {
+                             ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing level sound event mapping for " + soundEvent + " with entity identifier '" + entityIdentifier + "' and data " + data);
+@@ -1353,6 +1356,48 @@ public final class WorldEffectPackets {
+         wrapper.scheduleSend(BedrockProtocol.class);
+     }
+ 
++    static SoundEvents.Sound actorDamageSound(final Entity actor, final String entity, final String event) {
++        if (actor == null || !entity.equals(actor.type())) {
++            return null;
++        }
++        final Object property = actor.entityProperties().get("minecraft:sound_variant");
++        final String variant = property instanceof String name ? name : "";
++        final boolean death = "death".equals(event);
++        return switch (entity) {
++            case "minecraft:pig" -> switch (variant) {
++                case "mini", "big" -> damageSound("mob." + variant + "_pig." + event, 1F, 1F);
++                case "default" -> death ? damageSound("mob.pig.death", 0.5F, 0.9F) : damageSound("mob.pig.hurt", 1F, 1F);
++                default -> null;
++            };
++            case "minecraft:chicken" -> switch (variant) {
++                case "picky" -> damageSound("mob.picky_chicken." + event, 1F, 1F);
++                case "default" -> death ? damageSound("mob.chicken.death", 0.5F, 0.9F) : damageSound("mob.chicken.hurt", 1F, 1F);
++                default -> null;
++            };
++            case "minecraft:cat" -> switch (variant) {
++                case "royal" -> damageSound("mob.royal_cat." + event, 1F, 1F);
++                case "default" -> damageSound("mob.cat.hit", death ? 0.5F : 0.45F, death ? 0.9F : 1F);
++                default -> null;
++            };
++            case "minecraft:cow" -> switch (variant) {
++                case "moody" -> damageSound("mob.moody_cow." + event, 1F, 1F);
++                case "default" -> death ? damageSound("mob.cow.death", 0.5F, 0.9F) : damageSound("mob.cow.hurt", 1F, 1F);
++                default -> null;
++            };
++            case "minecraft:wolf" -> switch (variant) {
++                case "big", "cute", "grumpy", "mad", "puglin", "sad" ->
++                    new SoundEvents.Sound("mob.wolf." + variant + "." + event, 1F, 1F, 0.8F, 1.2F);
++                default -> null;
++            };
++            case "minecraft:horse" -> death ? damageSound("mob.horse.death", 0.5F, 0.9F) : damageSound("mob.horse.hit", 0.45F, 1F);
++            default -> null;
++        };
++    }
++
++    private static SoundEvents.Sound damageSound(final String name, final float volume, final float pitch) {
++        return new SoundEvents.Sound(name, volume, volume, pitch, pitch);
++    }
++
+     private static SoundEvents.Sound tryFindSound(final UserConnection user, final String soundEvent, final int data, final String entityIdentifier, final boolean isBabyMob) {
+         final var events = BedrockProtocol.MAPPINGS.getBedrockLevelSoundEvents();
+         final Map<String, SoundEvents.Sound> soundEvents = events.get(soundEvent);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorDamageSoundTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorDamageSoundTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3586572e27f3e3f081e714dbd37d12eb71c83792
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorDamageSoundTest.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import org.junit.jupiter.api.Test;
++
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++class ActorDamageSoundTest {
++
++    @Test
++    void damageUsesTheCurrentVariantOnlyForTheMatchingActor() {
++        final Entity pig = mock(Entity.class);
++        when(pig.type()).thenReturn("minecraft:pig");
++        when(pig.entityProperties()).thenReturn(Map.of("minecraft:sound_variant", "big"));
++        assertEquals("mob.big_pig.hurt", WorldEffectPackets.actorDamageSound(pig, "minecraft:pig", "hurt").name());
++        assertNull(WorldEffectPackets.actorDamageSound(pig, "minecraft:wolf", "hurt"));
++
++        when(pig.entityProperties()).thenReturn(Map.of("minecraft:sound_variant", "default"));
++        final var death = WorldEffectPackets.actorDamageSound(pig, "minecraft:pig", "death");
++        assertEquals("mob.pig.death", death.name());
++        assertEquals(0.5F, death.volume().max());
++        assertEquals(0.9F, death.pitch().min());
++
++        when(pig.entityProperties()).thenReturn(Map.of("minecraft:sound_variant", "unregistered"));
++        assertNull(WorldEffectPackets.actorDamageSound(pig, "minecraft:pig", "hurt"));
++        assertNull(WorldEffectPackets.actorDamageSound(null, "minecraft:pig", "hurt"));
++    }
++
++}
