@@ -31,8 +31,16 @@ Use the same signed section offset for requests, replies, block
 lookups and cache invalidation. The exclusive ceiling is the
 floor plus the height, including when both are positive.
 
+Bedrock 1.26.70.3 checks the client request limit in the
+LevelChunk handler at 0x143ef8285. Protocol 2259 carries a
+separate count for inline sections. Count successful merges
+instead of trusting that every advertised section arrived.
+Otherwise a truncated section remains pending and Java never
+receives the column. Respect the request limit and keep any
+sections already loaded.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index ac85fa5cd0edb6880e1826b5f0317f9d1aea309f..c868dffabcfa2c79cfa69fb54f34db03102945ac 100644
+index ac85fa5cd0edb6880e1826b5f0317f9d1aea309f..72d3c676bc0bf4b43e221541cb05fc1154d8aa2f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 @@ -33,7 +33,6 @@ import com.viaversion.viaversion.util.Key;
@@ -65,19 +73,38 @@ index ac85fa5cd0edb6880e1826b5f0317f9d1aea309f..c868dffabcfa2c79cfa69fb54f34db03
              if (chunk == null) {
                  return;
              }
-@@ -248,8 +245,9 @@ public final class WorldPackets {
+@@ -248,9 +245,7 @@ public final class WorldPackets {
              final int fRequestSectionCount = requestSectionCount;
              final Consumer<byte[]> dataConsumer = combinedData -> {
                  try {
 -                    if (fRequestSectionCount > 0) {
 -                        chunkTracker.requestSubChunks(chunkX, chunkZ, startY, MathUtil.clamp(startY + fRequestSectionCount, startY + 1, endY));
-+                    if (fRequestSectionCount > sectionCount) {
-+                        chunkTracker.requestSubChunks(chunkX, chunkZ, startY + sectionCount,
-+                            Math.min(startY + fRequestSectionCount, endY));
-                     }
+-                    }
++                    int completedSections = 0;
                      final ByteBuf dataBuf = Unpooled.wrappedBuffer(combinedData);
  
-@@ -311,7 +309,11 @@ public final class WorldPackets {
+                     final BedrockChunkSection[] sections = chunk.getSections();
+@@ -259,6 +254,7 @@ public final class WorldPackets {
+                         for (int i = 0; i < sectionCount; i++) {
+                             sections[i].mergeWith(chunkTracker.handleBlockPalette(BedrockTypes.CHUNK_SECTION.read(dataBuf))); // chunk section
+                             sections[i].applyPendingBlockUpdates(chunkTracker.bedrockAirId());
++                            completedSections++;
+                         }
+                         if (gameSession.getBedrockVanillaVersion().isLowerThan("1.18.0")) {
+                             final byte[] biomeData = new byte[256];
+@@ -294,6 +290,11 @@ public final class WorldPackets {
+                         ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Error reading chunk data", e);
+                     }
+ 
++                    // A truncated inline section must still be requested within the server's limit.
++                    if (fRequestSectionCount > completedSections) {
++                        chunkTracker.requestSubChunks(chunkX, chunkZ, startY + completedSections,
++                            Math.min(startY + fRequestSectionCount, endY));
++                    }
+                     // Requested subchunks may still be missing; the tracker queues the Java chunk
+                     // only after all required Bedrock sections have arrived.
+                     chunkTracker.sendChunkInNextTick(chunkX, chunkZ);
+@@ -311,7 +312,11 @@ public final class WorldPackets {
                  if (blobs.length != expectedLength) {
                      throw new IllegalStateException("Invalid blob count: " + blobs.length + " (expected " + expectedLength + ")");
                  }
@@ -90,7 +117,7 @@ index ac85fa5cd0edb6880e1826b5f0317f9d1aea309f..c868dffabcfa2c79cfa69fb54f34db03
                      final byte[] combinedData = new byte[data.length + blob.length];
                      System.arraycopy(blob, 0, combinedData, 0, blob.length);
                      System.arraycopy(data, 0, combinedData, blob.length, data.length);
-@@ -383,7 +385,7 @@ public final class WorldPackets {
+@@ -383,7 +388,7 @@ public final class WorldPackets {
                              }
                          } else {
                              ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received sub chunk with result " + result);
@@ -99,7 +126,7 @@ index ac85fa5cd0edb6880e1826b5f0317f9d1aea309f..c868dffabcfa2c79cfa69fb54f34db03
                          }
                      } catch (final Throwable e) {
                          throw new RuntimeException("Error handling sub chunk data", e);
-@@ -397,7 +399,14 @@ public final class WorldPackets {
+@@ -397,7 +402,14 @@ public final class WorldPackets {
                      }
  
                      final long hash = wrapper.read(BedrockTypes.LONG_LE); // blob id
@@ -115,7 +142,7 @@ index ac85fa5cd0edb6880e1826b5f0317f9d1aea309f..c868dffabcfa2c79cfa69fb54f34db03
                          if (data.length == 0) {
                              dataConsumer.accept(blob);
                          } else if (blob.length == 0) {
-@@ -702,6 +711,10 @@ public final class WorldPackets {
+@@ -702,6 +714,10 @@ public final class WorldPackets {
          return (section.x() & 0x3FFFFFL) << 42 | (section.z() & 0x3FFFFFL) << 20 | (section.y() & 0xFFFFFL);
      }
  
@@ -244,10 +271,10 @@ index dd925b64aac43fbdfd45489dc04ef465f4a8aca6..eb9938c2939bd2565524e34f3173984e
      public int getWorldHeight() {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DelayedChunkBlobTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DelayedChunkBlobTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..12b235deea2743e1c91e9e0b29390111a677ee9f
+index 0000000000000000000000000000000000000000..c0836cb5ec8cee7d11e3e379ea2eb00b65fb1216
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DelayedChunkBlobTest.java
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,158 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -274,6 +301,8 @@ index 0000000000000000000000000000000000000000..12b235deea2743e1c91e9e0b29390111
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.chunk.BedrockChunk;
++import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
++import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.Dimension;
@@ -333,6 +362,32 @@ index 0000000000000000000000000000000000000000..12b235deea2743e1c91e9e0b29390111
 +        }
 +        this.blob.complete(new byte[]{9, 0, 4});
 +        verify(this.tracker, times(change == Change.NONE ? 1 : 0)).mergeSubChunk(eq(3), eq(4), eq(-2), any(), anyList());
++    }
++
++    @Test
++    void incompleteInlineSectionIsRequestedAgainWithoutRepeatingCompletedSections() throws Exception {
++        final var sections = new BedrockChunkSection[]{new BedrockChunkSectionImpl(), new BedrockChunkSectionImpl(), new BedrockChunkSectionImpl()};
++        final var chunk = new BedrockChunk(3, -2, sections);
++        when(this.tracker.getMinY()).thenReturn(-64);
++        when(this.tracker.getMaxY()).thenReturn(320);
++        when(this.tracker.isInLoadDistance(3, -2)).thenReturn(true);
++        when(this.tracker.createChunk(3, -2, 3)).thenReturn(chunk);
++        when(this.tracker.handleBlockPalette(any())).thenAnswer(call -> call.getArgument(0));
++        final ByteBuf packet = Unpooled.buffer();
++        BedrockTypes.VAR_INT.writePrimitive(packet, 3);
++        BedrockTypes.VAR_INT.writePrimitive(packet, -2);
++        BedrockTypes.VAR_INT.writePrimitive(packet, Dimension.OVERWORLD.ordinal());
++        BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(packet, 2);
++        packet.writeBoolean(true);
++        BedrockTypes.VAR_INT.writePrimitive(packet, 3);
++        packet.writeBoolean(false);
++        BedrockTypes.LONG_ARRAY.write(packet, new Long[0]);
++        BedrockTypes.BYTE_ARRAY.write(packet, new byte[]{9, 0, -4, 9});
++        packet.writeBoolean(false);
++
++        this.receive(ClientboundBedrockPackets.LEVEL_CHUNK, packet);
++        assertFalse(sections[0].hasPendingBlockUpdates());
++        verify(this.tracker).requestSubChunks(3, -2, -3, -1);
 +    }
 +
 +    @Test
