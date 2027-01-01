@@ -22,7 +22,7 @@ import java.util.function.Function;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.Map;
 
 /** Structure blocks that wait for a saved template query, keyed by structure name. */
@@ -30,14 +30,16 @@ public final class TemplateQueries<P, C> {
 
     private static final int MAX_PENDING_PER_NAME = 16;
     private static final int MAX_PENDING_NAMES = 16;
-    private final Map<String, Deque<Request<P, C>>> pending = new LinkedHashMap<>();
+    private final Map<String, Deque<Request<P, C>>> pending = new HashMap<>();
 
     public boolean add(final String name, final P position, final C chunk) {
         if (chunk == null) {
             return false;
         }
         if (!this.pending.containsKey(name) && this.pending.size() >= MAX_PENDING_NAMES) {
-            this.pending.remove(this.pending.keySet().iterator().next());
+            // Replies carry only the name. Evicting a request could redirect its reply
+            // to a later preview that reuses the same name.
+            return false;
         }
         final Deque<Request<P, C>> requests = this.pending.computeIfAbsent(name, key -> new ArrayDeque<>());
         if (requests.size() >= MAX_PENDING_PER_NAME) {

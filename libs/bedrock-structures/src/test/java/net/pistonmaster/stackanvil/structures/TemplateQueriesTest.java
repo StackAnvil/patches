@@ -32,4 +32,20 @@ final class TemplateQueriesTest {
         assertNull(queries.complete("house", pos -> second));
         assertEquals(2, queries.complete("house", pos -> second));
     }
+
+    @Test
+    void fullQueuePreservesReplyOrderForRepeatedNames() {
+        var queries = new TemplateQueries<Integer, Object>();
+        Object chunk = new Object();
+        assertTrue(queries.add("house", 1, chunk));
+        for (int i = 0; i < 16; i++) {
+            queries.add("other" + i, i, chunk);
+        }
+
+        assertTrue(queries.add("house", 2, chunk));
+        assertEquals(1, queries.complete("house", pos -> chunk));
+        assertEquals(2, queries.complete("house", pos -> chunk));
+        assertTrue(queries.add("castle", 3, chunk));
+        assertEquals(3, queries.complete("castle", pos -> chunk));
+    }
 }
