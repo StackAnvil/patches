@@ -1,11 +1,16 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 07:35:42 +0100
-Subject: [PATCH] feat(books): move saved pages in the Bedrock book editor
+Subject: [PATCH] feat(books): move pages in the Bedrock book editor
 
 Bedrock 1.26.70.3 book_screen page_buttons_panel exposes swap_page_left and swap_page_right. Add adjacent moves to the main hand editor only on connections advertising the ViaBedrock book moves channel.
 
-Java 26.4.1 BookEditScreen and BookSignScreen both send a text-only ServerboundEditBookPacket. Attach the explicit moves to that save so photos and filtered text follow the page. An undo or an ordinary caption edit keeps the original packet. New pages have no server index until saved.
+Java 26.4.1 BookEditScreen and BookSignScreen both send a text-only ServerboundEditBookPacket. Attach the explicit moves to that save so photos and filtered text follow the page. An undo or an ordinary caption edit keeps the original packet. Include new pages in the working count for adjacent moves.
+
+The Java 26.4.1 save path trims empty trailing strings. Keep the
+destination of an explicit move when it goes beyond the original
+page count, even if the moved page only contains a photo. Send
+these moves only through the updated ViaBedrock v2 channel.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 50684bfe0aa8e7aa6779f412be68e25d055ab121..405419dc3fb36e903c3f6b7a2c4fcd871431f0d3 100644
@@ -63,7 +68,7 @@ index 0000000000000000000000000000000000000000..0c9971ebd973ae6ea485d6339bec01b0
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/inventory/MixinBedrockBookEditScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/inventory/MixinBedrockBookEditScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9eebce24d301bc59d836c73d61242238e2985d5d
+index 0000000000000000000000000000000000000000..28515f49350ba4b2bee92da5d84292c3fbca5046
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/inventory/MixinBedrockBookEditScreen.java
 @@ -0,0 +1,106 @@
@@ -158,8 +163,8 @@ index 0000000000000000000000000000000000000000..9eebce24d301bc59d836c73d61242238
 +    @Inject(method = "updateButtonVisibility", at = @At("TAIL"))
 +    private void updateMoveButtons(final CallbackInfo ci) {
 +        if (this.viaFabricPlusBedrock$moveLeft == null) return;
-+        this.viaFabricPlusBedrock$moveLeft.setVisible(this.viaFabricPlusBedrock$moves.canSwap(this.currentPage - 1));
-+        this.viaFabricPlusBedrock$moveRight.setVisible(this.viaFabricPlusBedrock$moves.canSwap(this.currentPage));
++        this.viaFabricPlusBedrock$moveLeft.setVisible(this.viaFabricPlusBedrock$moves.canSwap(this.currentPage - 1, this.pages.size()));
++        this.viaFabricPlusBedrock$moveRight.setVisible(this.viaFabricPlusBedrock$moves.canSwap(this.currentPage, this.pages.size()));
 +    }
 +
 +    @ModifyArg(method = "saveChanges", at = @At(value = "INVOKE",
@@ -291,10 +296,10 @@ index 0000000000000000000000000000000000000000..f6182d4bf2dff6f4da6e2128f72ba4ae
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BookPageMoves.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BookPageMoves.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7750f736c55c746ff20d58541c7fc7eef7513626
+index 0000000000000000000000000000000000000000..d437d7685778819bb2e92e78feda7795ae6d193b
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BookPageMoves.java
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,71 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -337,13 +342,13 @@ index 0000000000000000000000000000000000000000..7750f736c55c746ff20d58541c7fc7ee
 +        this.originalCount = originalCount;
 +    }
 +
-+    public boolean canSwap(final int left) {
-+        return left >= 0 && left < this.originalCount - 1
++    public boolean canSwap(final int left, final int pageCount) {
++        return left >= 0 && left < pageCount - 1
 +                && (this.moves.size() < MAX_MOVES || this.moves.getLast() == left);
 +    }
 +
 +    public void swap(final List<String> pages, final int left) {
-+        if (!this.canSwap(left) || left + 1 >= pages.size()) throw new IllegalArgumentException("Invalid book page move");
++        if (!this.canSwap(left, pages.size())) throw new IllegalArgumentException("Invalid book page move");
 +        Collections.swap(pages, left, left + 1);
 +        if (!this.moves.isEmpty() && this.moves.getLast() == left) {
 +            this.moves.removeLast();
@@ -354,6 +359,15 @@ index 0000000000000000000000000000000000000000..7750f736c55c746ff20d58541c7fc7ee
 +
 +    public Packet<?> withMoves(final Packet<?> packet) {
 +        if (this.moves.isEmpty() || !(packet instanceof ServerboundEditBookPacket save)) return packet;
++        // Java removes trailing blank pages before saving. Keep every page targeted by
++        // a move, including a captionless photo moved onto a newly appended page.
++        final int required = Collections.max(this.moves) + 2;
++        if (required > this.originalCount && required > save.pages().size()) {
++            final List<String> pages = new ArrayList<>(save.pages());
++            while (pages.size() < required) pages.add("");
++            return new ServerboundCustomPayloadPacket(new BookMovesPayload(this.originalCount, this.moves,
++                    new ServerboundEditBookPacket(save.slot(), pages, save.title())));
++        }
 +        return new ServerboundCustomPayloadPacket(new BookMovesPayload(this.originalCount, this.moves, save));
 +    }
 +}
@@ -383,10 +397,10 @@ index 57200cce3c31fb21e724334cb155878f678effa3..d674fb82dd81695edae68e5421ddc99e
      "features.block.MixinBedrockMovingPistonBlock",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BookPageMovesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BookPageMovesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b88695299d60db9914fbeb3f39a24cd298c51f20
+index 0000000000000000000000000000000000000000..036501c1cd3b5fb924dd2b17f1a5fde425dfe64c
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BookPageMovesTest.java
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,85 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -447,6 +461,18 @@ index 0000000000000000000000000000000000000000..b88695299d60db9914fbeb3f39a24cd2
 +    }
 +
 +    @Test
++    void savingRetainsACaptionlessPhotoMovedOntoANewPage() {
++        final var pages = new ArrayList<>(List.of("one", ""));
++        final var moves = new BookPageMoves(pages.size());
++        pages.add("new");
++        moves.swap(pages, 1);
++        final var save = new ServerboundEditBookPacket(2, List.of("one", "new"), Optional.empty());
++        final var packet = assertInstanceOf(ServerboundCustomPayloadPacket.class, moves.withMoves(save));
++        final var payload = assertInstanceOf(BookMovesPayload.class, packet.payload());
++        assertEquals(List.of("one", "new", ""), payload.save().pages());
++    }
++
++    @Test
 +    void reversingAMoveReturnsToTheOrdinarySaveAndKeepsCaptionChanges() {
 +        final var pages = new ArrayList<>(List.of("one", "two"));
 +        final var moves = new BookPageMoves(pages.size());
@@ -454,7 +480,7 @@ index 0000000000000000000000000000000000000000..b88695299d60db9914fbeb3f39a24cd2
 +        pages.set(1, "revised");
 +        moves.swap(pages, 0);
 +        pages.add("new");
-+        assertFalse(moves.canSwap(1));
++        assertFalse(moves.canSwap(2, pages.size()));
 +        assertEquals(List.of("revised", "two", "new"), pages);
 +        final var save = new ServerboundEditBookPacket(2, pages, Optional.empty());
 +        assertSame(save, moves.withMoves(save));
