@@ -8,12 +8,42 @@ Bedrock 1.26.70.3 rendered all three sand landings continuously at 60 fps. In th
 
 After frustum culling, remember the mesh seen while the block was falling. Keep rendering against that mesh until the renderer replaces it. Use weak references so the renderer cannot retain dead actors or their former section buffers.
 
+Bedrock 1.26.70.3 starts a type 66 actor waiting at 0x1451cdeba.
+QueueBlockSyncBySection queues CREATE and DESTROY by section, and
+ApplyReadyActorBlockMessages looks up the actor when the revision
+is ready. SectionGate172 checked both stamp sources, revision release,
+missing actors and the strict 150 ms fallback in FilterActorsForRendering.
+
+Use a change of the Java 26.4.1 section mesh as the completion signal.
+Keep the existing landing check for updates without actor messages.
+Bound unresolved messages and forget them on actor or world removal.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 0216ed72619fccfff425df5e94276177fc95c36c..c14018676614f30a49de53a7cea8dd9af7ceb8a3 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -51,6 +51,7 @@ import com.viaversion.viafabricplus.bedrock.render.NativeActorPayload;
+ import com.viaversion.viafabricplus.bedrock.render.NativeActorBoundsPayload;
+ import com.viaversion.viafabricplus.bedrock.render.ArrowShakePayload;
+ import com.viaversion.viafabricplus.bedrock.render.BlockSeatPayload;
++import com.viaversion.viafabricplus.bedrock.render.BlockActorSyncPayload;
+ import com.viaversion.viafabricplus.bedrock.render.SpawnBodyYawPayload;
+ import com.viaversion.viafabricplus.bedrock.render.NativeActorIdentityPayload;
+ import com.viaversion.viafabricplus.bedrock.render.NativeActorQueryPayload;
+@@ -259,6 +260,7 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         // An open inventory can still be drawing its player portrait when the network thread disconnects.
+         ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> client.execute(BedrockActorState::clear));
+         ArrowShakePayload.register();
++        BlockActorSyncPayload.register();
+         SpawnBodyYawPayload.register();
+         BlockSeatPayload.register();
+         PayloadTypeRegistry.clientboundPlay().register(NativeActorBoundsPayload.TYPE, NativeActorBoundsPayload.CODEC);
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinFallingBlockRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinFallingBlockRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed241219b3013311476a1da7aa3cb24eb3d3e911
+index 0000000000000000000000000000000000000000..63a855994f3e0e8637f1b7eab1fcc882aaaab049
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinFallingBlockRenderer.java
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,77 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -38,6 +68,7 @@ index 0000000000000000000000000000000000000000..ed241219b3013311476a1da7aa3cb24e
 +package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
 +
 +import com.viaversion.viafabricplus.ViaFabricPlus;
++import com.viaversion.viafabricplus.bedrock.render.BlockActorSyncPayload;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.renderer.chunk.SectionMesh;
 +import net.minecraft.client.renderer.culling.Frustum;
@@ -65,6 +96,10 @@ index 0000000000000000000000000000000000000000..ed241219b3013311476a1da7aa3cb24e
 +    private void keepFallingBlockUntilSectionRebuild(final FallingBlockEntity entity, final Frustum frustum, final double x, final double y,
 +                                                     final double z, final float partialTick, final CallbackInfoReturnable<Boolean> cir) {
 +        if (!BedrockProtocolVersion.BEDROCK_LATEST.equals(ViaFabricPlus.api().targetVersion())) return;
++        if (!BlockActorSyncPayload.visible(entity)) {
++            cir.setReturnValue(false);
++            return;
++        }
 +        final var view = Minecraft.getInstance().levelRenderer.viewArea();
 +        if (view == null) return;
 +        final var pos = entity.blockPosition();
@@ -86,6 +121,174 @@ index 0000000000000000000000000000000000000000..ed241219b3013311476a1da7aa3cb24e
 +    }
 +
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
+index aaa36e702be8cdaba0a278f1b197697ce2af3ec2..72bc40ed481ec3bc7f21eed234ea2d6d7a211171 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
+@@ -208,6 +208,7 @@ public final class BedrockActorState {
+     public static void clear() {
+         generation++;
+         ACTORS.clear();
++        BlockActorSyncPayload.clear();
+         KINETIC_HITS.clear();
+         uniqueIdsAvailable = false;
+     }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockActorSyncPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockActorSyncPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..16f7d4a1144b6023a3afbd3c2e2f3495c04c7648
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockActorSyncPayload.java
+@@ -0,0 +1,150 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import java.lang.ref.WeakReference;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.UUID;
++import java.util.WeakHashMap;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
++import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.chunk.SectionMesh;
++import net.minecraft.core.BlockPos;
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.minecraft.world.entity.item.FallingBlockEntity;
++
++public record BlockActorSyncPayload(BlockPos position, long actorId, byte mode) implements CustomPacketPayload {
++    private static final Type<BlockActorSyncPayload> TYPE = new Type<>(Identifier.parse("viabedrock:block_actor_sync"));
++    static final StreamCodec<RegistryFriendlyByteBuf, BlockActorSyncPayload> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> buffer.writeBlockPos(payload.position).writeLong(payload.actorId).writeByte(payload.mode),
++            buffer -> new BlockActorSyncPayload(buffer.readBlockPos(), buffer.readLong(), buffer.readByte()));
++    private static final Map<FallingBlockEntity, Visibility> ACTORS = new WeakHashMap<>();
++    private static final LinkedHashMap<SectionActor, Pending> PENDING = new LinkedHashMap<>();
++
++    public static void register() {
++        PayloadTypeRegistry.clientboundPlay().register(TYPE, CODEC);
++        ClientPlayConnectionEvents.INIT.register((listener, client) ->
++                ClientPlayNetworking.registerReceiver(TYPE, (payload, context) -> {
++                    if (client.getConnection() != listener || client.level == null || !BedrockInputPermissions.isBedrockConnection()) return;
++                    if (payload.actorId == -1 || payload.mode != 1 && payload.mode != 2) return;
++                    // CREATE can precede AddActor. Bind to the actual entity when the section is ready.
++                    final var mesh = meshAt(client, payload.position);
++                    if (mesh == null) return;
++                    final var key = new SectionActor(payload.actorId, payload.position.getX() >> 4,
++                            payload.position.getY() >> 4, payload.position.getZ() >> 4);
++                    // Coalesce only updates waiting on the same section. Bound the backlog for unloaded actors.
++                    PENDING.remove(key);
++                    if (PENDING.size() >= 4096) PENDING.pollFirstEntry();
++                    PENDING.put(key, new Pending(payload, new WeakReference<>(mesh), BedrockActorState.uuidByUniqueId(payload.actorId)));
++                }));
++        ClientEntityEvents.ENTITY_LOAD.register((entity, level) -> {
++            if (entity instanceof FallingBlockEntity block && BedrockInputPermissions.isBedrockConnection()) {
++                ACTORS.put(block, new Visibility(System.nanoTime()));
++            }
++        });
++        ClientEntityEvents.ENTITY_UNLOAD.register((entity, level) -> {
++            if (entity instanceof FallingBlockEntity block) {
++                ACTORS.remove(block);
++                final UUID uuid = block.getUUID();
++                PENDING.values().removeIf(pending -> uuid.equals(pending.expected)
++                        || uuid.equals(BedrockActorState.uuidByUniqueId(pending.message.actorId)));
++            }
++        });
++        ClientTickEvents.END_CLIENT_TICK.register(client -> {
++            if (!PENDING.isEmpty()) PENDING.values().removeIf(pending -> pending.apply(client));
++        });
++    }
++
++    static void clear() {
++        PENDING.clear();
++        ACTORS.clear();
++    }
++
++    private static SectionMesh meshAt(final Minecraft client, final BlockPos position) {
++        final var view = client.levelRenderer.viewArea();
++        final var section = view == null ? null : view.getRenderSectionAt(position);
++        return section == null ? null : section.getSectionMesh();
++    }
++
++    public static boolean visible(final FallingBlockEntity block) {
++        final Visibility state = ACTORS.get(block);
++        if (state == null) return true;
++        if (!PENDING.isEmpty()) {
++            final var snapshot = BedrockActorState.state(block.getUUID());
++            if (snapshot != null && snapshot.uniqueId() != null) {
++                final long actor = snapshot.uniqueId();
++                PENDING.values().removeIf(pending -> pending.message.actorId == actor && pending.apply(Minecraft.getInstance()));
++            }
++        }
++        return state.visible(System.nanoTime());
++    }
++
++    private record SectionActor(long actor, int x, int y, int z) {
++    }
++
++    private record Pending(BlockActorSyncPayload message, WeakReference<SectionMesh> before, UUID expected) {
++        boolean apply(final Minecraft client) {
++            if (client.level == null) return true;
++            final var mesh = meshAt(client, message.position);
++            if (mesh == null) return true;
++            if (mesh == before.get()) return false;
++            final UUID id = BedrockActorState.uuidByUniqueId(message.actorId);
++            if (id != null && (expected == null || expected.equals(id)) && client.level.getEntity(id) instanceof FallingBlockEntity block) {
++                final var visibility = ACTORS.get(block);
++                if (visibility != null) visibility.accept(message.mode);
++            }
++            return true;
++        }
++    }
++
++    static final class Visibility {
++        private final long added;
++        private byte mode;
++
++        Visibility(final long added) {
++            this.added = added;
++        }
++
++        void accept(final byte mode) {
++            if (mode == 1 || mode == 2) this.mode = mode;
++        }
++
++        boolean visible(final long now) {
++            if (this.mode == 0 && now - this.added > 150_000_000L) this.mode = 1;
++            return this.mode == 1;
++        }
++    }
++
++    @Override
++    public Type<BlockActorSyncPayload> type() {
++        return TYPE;
++    }
++}
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
 index c81d2c042ad4baf0b496d6afb61bcab6e1329d19..fa05ba2d3b909242a1f541f9fe793dd94c6acad8 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
@@ -98,3 +301,76 @@ index c81d2c042ad4baf0b496d6afb61bcab6e1329d19..fa05ba2d3b909242a1f541f9fe793dd9
      "features.render.MixinLivingEntityBodyRotation",
      "features.render.MixinLivingEntityRevival",
      "features.render.MixinWolfWetness",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockActorSyncPayloadTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockActorSyncPayloadTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..18730f75c8f46ce270e4d34fd0b69ba2973bebef
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockActorSyncPayloadTest.java
+@@ -0,0 +1,67 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import io.netty.buffer.Unpooled;
++import net.minecraft.SharedConstants;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.RegistryAccess;
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.server.Bootstrap;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BlockActorSyncPayloadTest {
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void fallingBlockAppearsOnlyAfterTheTimeoutUnlessTheSectionFinishesFirst() {
++        final var waiting = new BlockActorSyncPayload.Visibility(7);
++        assertFalse(waiting.visible(150_000_007L));
++        assertTrue(waiting.visible(150_000_008L));
++        final var ready = new BlockActorSyncPayload.Visibility(7);
++        ready.accept((byte) 1);
++        assertTrue(ready.visible(8));
++        ready.accept((byte) 2);
++        ready.accept((byte) 0);
++        assertFalse(ready.visible(250_000_000L));
++    }
++
++    @Test
++    void landingMessagePreservesNegativeActorAndSectionCoordinates() {
++        final var buffer = new RegistryFriendlyByteBuf(Unpooled.buffer(), RegistryAccess.EMPTY);
++        try {
++            buffer.writeBlockPos(new BlockPos(-17, -31, 32)).writeLong(-4294967286L).writeByte(2);
++            final var message = BlockActorSyncPayload.CODEC.decode(buffer);
++            assertEquals(new BlockActorSyncPayload(new BlockPos(-17, -31, 32), -4294967286L, (byte) 2), message);
++            assertFalse(buffer.isReadable());
++        } finally {
++            buffer.release();
++        }
++    }
++}

@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 13:27:19 +0100
+Subject: [PATCH] feat(world): forward block actor synchronization messages
+
+Preserve the unique actor ID and CREATE or DESTROY mode before
+sending the changed Java section. The actor can arrive after a
+CREATE update, so the renderer resolves the ID on section rebuild.
+Only send the payload to clients that register the channel.
+
+Bedrock 1.26.70.3 queues primary listener notifications by section
+at 0x1477c4990. SyncInsert172 covered negative IDs and positions.
+Protocol 2259 uses an unsigned long for the single update mode and
+an unsigned int for the batch. Check the original width before
+narrowing. In the BDS 1.26.71.1 sand trial all three CREATE updates
+preceded AddActor and all three DESTROY updates preceded removal.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 0e688d788e8641ee1f827aea80d0b6c6dc869e68..f205a93a5f3c734eefd5ace83718dd87ad952892 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -60,6 +60,7 @@ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorBlockSyncMessage_MessageId;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.CommandBlockMode;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SpawnPositionType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SubChunkPacketPayload_HeightMapDataType;
+@@ -90,19 +91,47 @@ import java.util.logging.Level;
+ 
+ public final class WorldPackets {
+ 
++    private static final String BLOCK_ACTOR_SYNC = "viabedrock:block_actor_sync";
++
++    private static boolean shouldSyncActor(final ChunkTracker tracker, final BlockPosition position, final int blockState,
++                                           final int layer, final int flags, final long actor, final long message) {
++        // Only a primary change that notifies client listeners carries the sync message.
++        return actor != -1 && layer == 0 && (flags & 6) == 2
++                && (message == ActorBlockSyncMessage_MessageId.CREATE.getValue() || message == ActorBlockSyncMessage_MessageId.DESTROY.getValue())
++                && ((flags & 16) != 0 || tracker.getBlockState(position) != blockState);
++    }
++
++    private static void sendActorSync(final PacketWrapper wrapper, final BlockPosition position, final long actor, final int message) {
++        final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
++        if (channels == null || !channels.hasChannel(BLOCK_ACTOR_SYNC)) {
++            return;
++        }
++
++        // Capture the section mesh before publishing the replacement block. The actor can spawn later.
++        final PacketWrapper payload = wrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD);
++        payload.write(Types.STRING, BLOCK_ACTOR_SYNC);
++        payload.write(Types.BLOCK_POSITION1_14, position);
++        payload.write(Types.LONG, actor);
++        payload.write(Types.BYTE, (byte) message);
++        payload.send(BedrockProtocol.class);
++    }
++
+     private static void updateBlock(final PacketWrapper wrapper, final boolean synced) {
+         final BlockPosition position;
+         final int blockState;
+         final int layer;
++        final int flags;
++        long actor = -1;
++        long message = 0;
+         try {
+             position = wrapper.read(BedrockTypes.BLOCK_POSITION);
+             blockState = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
+-            wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // flags
++            flags = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
+             layer = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
+             if (synced) {
+                 // Both fields belong to the update. A truncated event must not acknowledge a prediction.
+-                wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // unique actor id
+-                wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // actor sync message
++                actor = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                message = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
+             }
+             if (layer < 0 || layer > 1 || wrapper.read(Types.REMAINING_BYTES).length != 0) {
+                 wrapper.cancel();
+@@ -115,6 +144,7 @@ public final class WorldPackets {
+ 
+         wrapper.write(Types.BLOCK_POSITION1_14, position);
+         final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
++        final boolean sync = shouldSyncActor(chunkTracker, position, blockState, layer, flags, actor, message);
+         final boolean removedJukebox = layer == 0 && isJukebox(chunkTracker.getJavaBlockState(position));
+         final IntObjectPair<BlockEntity> remappedBlock = chunkTracker.handleBlockChange(position, layer, blockState);
+         if (remappedBlock == null) {
+@@ -122,6 +152,9 @@ public final class WorldPackets {
+             return;
+         }
+ 
++        if (sync) {
++            sendActorSync(wrapper, position, actor, (int) message);
++        }
+         wrapper.write(Types.VAR_INT, remappedBlock.keyInt()); // block state
+         if (removedJukebox && !isJukebox(remappedBlock.keyInt())) {
+             WorldEffectPackets.stopJukeboxSong(wrapper.user(), position);
+@@ -516,11 +549,16 @@ public final class WorldPackets {
+             final Map<BlockPosition, IntObjectPair<BlockEntity>> updates = new LinkedHashMap<>();
+             for (int layer = blockUpdatesArray.length - 1; layer >= 0; layer--) {
+                 for (BlockChangeEntry entry : blockUpdatesArray[layer]) {
++                    final boolean sync = shouldSyncActor(chunkTracker, entry.position(), entry.blockState(), layer,
++                            entry.flags(), entry.messageEntityUniqueId(), entry.messageType());
+                     final boolean removedJukebox = layer == 0 && isJukebox(chunkTracker.getJavaBlockState(entry.position()));
+                     final IntObjectPair<BlockEntity> remappedBlock = chunkTracker.handleBlockChange(entry.position(), layer, entry.blockState());
+                     if (remappedBlock == null) {
+                         continue;
+                     }
++                    if (sync) {
++                        sendActorSync(wrapper, entry.position(), entry.messageEntityUniqueId(), entry.messageType());
++                    }
+                     if (removedJukebox && !isJukebox(remappedBlock.keyInt())) {
+                         WorldEffectPackets.stopJukeboxSong(wrapper.user(), entry.position());
+                     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SingleBlockUpdateTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SingleBlockUpdateTest.java
+index f962cc97ac83d0b54da907e70cf64da269530776..e9fe2ba0f51ed2698e9703d2a256ec64d0c48b48 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/SingleBlockUpdateTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SingleBlockUpdateTest.java
+@@ -30,6 +30,7 @@ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.MappingOverrides;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+@@ -39,7 +40,10 @@ import java.util.List;
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
++import static org.mockito.Mockito.doReturn;
+ import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.spy;
++import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.verifyNoInteractions;
+ import static org.mockito.Mockito.when;
+@@ -52,6 +56,10 @@ class SingleBlockUpdateTest {
+         when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
+         final var tracker = mock(ChunkTracker.class);
+         when(user.get(ChunkTracker.class)).thenReturn(tracker);
++        final var payload = mock(PacketWrapperImpl.class);
++        final var channels = mock(ChannelStorage.class);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        when(channels.hasChannel("viabedrock:block_actor_sync")).thenReturn(true);
+         final var position = new BlockPosition(-3, 64, 11);
+         final var protocol = new BedrockProtocol() {
+             PacketWrapperImpl update(final ClientboundBedrockPackets type, final int... tail) throws Exception {
+@@ -63,7 +71,8 @@ class SingleBlockUpdateTest {
+                     for (int value : tail) {
+                         input.writeByte(value);
+                     }
+-                    final var packet = new PacketWrapperImpl(type, input, user);
++                    final var packet = spy(new PacketWrapperImpl(type, input, user));
++                    doReturn(payload).when(packet).create(ClientboundPackets26_4.CUSTOM_PAYLOAD);
+                     final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
+                     mapping.applyType(packet);
+                     mapping.handler().handle(packet);
+@@ -81,14 +90,21 @@ class SingleBlockUpdateTest {
+             assertTrue(protocol.update(synced, 0, 7, 2, 0).isCancelled());
+             assertTrue(protocol.update(ClientboundBedrockPackets.UPDATE_BLOCK, 1, 0).isCancelled());
+             assertTrue(protocol.update(synced, 2, 7, 1).isCancelled());
+-            verifyNoInteractions(tracker);
++            verifyNoInteractions(tracker, payload);
+ 
+             when(tracker.handleBlockChange(position, 0, 123)).thenReturn(new IntObjectImmutablePair<>(456, null));
++            // A full-width unknown mode must not wrap to CREATE.
++            protocol.update(synced, 0, 7, 0x81, 0x80, 0x80, 0x80, 0x10);
++            verifyNoInteractions(payload);
+             final var packet = protocol.update(synced, 0, 0x81, 1, 2);
+             assertEquals(ClientboundPackets26_4.BLOCK_UPDATE, packet.getPacketType());
+             assertEquals(position, packet.get(Types.BLOCK_POSITION1_14, 0));
+             assertEquals(456, packet.get(Types.VAR_INT, 0));
+-            verify(tracker).observeBlockUpdates(List.of(position));
++            verify(payload).write(Types.BLOCK_POSITION1_14, position);
++            verify(payload).write(Types.LONG, 129L);
++            verify(payload).write(Types.BYTE, (byte) 2);
++            verify(payload).send(BedrockProtocol.class);
++            verify(tracker, times(2)).observeBlockUpdates(List.of(position));
+ 
+             when(tracker.handleBlockChange(position, 1, 123)).thenReturn(new IntObjectImmutablePair<>(457, null));
+             final var water = protocol.update(ClientboundBedrockPackets.UPDATE_BLOCK, 1);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
+index d7fa3db1a8e396c81e55405ea852285b055051f5..895f95cb7e6edb7b31311d3c0a606638956d64b6 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SubChunkBlockUpdatesTest.java
+@@ -39,6 +39,7 @@ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.model.BlockChangeEntry;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+@@ -139,6 +140,53 @@ class SubChunkBlockUpdatesTest {
+         }
+     }
+ 
++    @Test
++    void publishesActorChangesInOrderBeforeTheFinalSectionEvenWhenTheActorHasNotSpawned() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(ChunkTracker.class);
++        final var channels = mock(ChannelStorage.class);
++        final var input = mock(PacketWrapper.class);
++        final var section = mock(PacketWrapper.class);
++        final var create = mock(PacketWrapper.class);
++        final var destroy = mock(PacketWrapper.class);
++        when(input.user()).thenReturn(user);
++        when(input.read(Types.REMAINING_BYTES)).thenReturn(new byte[0]);
++        when(user.get(ChunkTracker.class)).thenReturn(tracker);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        when(channels.hasChannel("viabedrock:block_actor_sync")).thenReturn(true);
++        when(input.create(ClientboundPackets26_4.SECTION_BLOCKS_UPDATE)).thenReturn(section);
++        when(input.create(ClientboundPackets26_4.CUSTOM_PAYLOAD)).thenReturn(create, destroy);
++        final var pos = new BlockPosition(-17, -31, 32);
++        final long actor = -4294967286L;
++        final BlockChangeEntry[] primary = {
++            new BlockChangeEntry(pos, 5, 3, actor, 1),
++            new BlockChangeEntry(pos, 6, 3, actor, 2),
++            new BlockChangeEntry(pos, 7, 3, -1, 1),
++            new BlockChangeEntry(pos, 8, 7, actor, 1),
++            new BlockChangeEntry(pos, 9, 3, actor, 3)
++        };
++        when(input.read(BedrockTypes.BLOCK_CHANGE_ENTRY_ARRAY)).thenReturn(primary, new BlockChangeEntry[]{new BlockChangeEntry(pos, 7, 3, actor, 1)});
++        for (final BlockChangeEntry entry : primary) {
++            when(tracker.handleBlockChange(pos, 0, entry.blockState())).thenReturn(new IntObjectImmutablePair<>(12, null));
++        }
++        when(tracker.handleBlockChange(pos, 1, 7)).thenReturn(new IntObjectImmutablePair<>(13, null));
++        try (var mappings = new MappingOverrides()) {
++            mappings.set("javaBlockStates", HashBiMap.create());
++            handler().handle(input);
++        }
++        final var order = inOrder(create, destroy, section);
++        order.verify(create).write(Types.STRING, "viabedrock:block_actor_sync");
++        order.verify(create).write(Types.BLOCK_POSITION1_14, pos);
++        order.verify(create).write(Types.LONG, actor);
++        order.verify(create).write(Types.BYTE, (byte) 1);
++        order.verify(create).send(BedrockProtocol.class);
++        order.verify(destroy).write(Types.LONG, actor);
++        order.verify(destroy).write(Types.BYTE, (byte) 2);
++        order.verify(destroy).send(BedrockProtocol.class);
++        order.verify(section).send(BedrockProtocol.class);
++        verify(destroy).send(BedrockProtocol.class);
++    }
++
+     @Test
+     void publishesOneFinalSectionChangeAfterTemporaryBlockEntity() throws Exception {
+         final var user = mock(UserConnection.class);
