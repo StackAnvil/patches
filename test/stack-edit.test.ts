@@ -39,7 +39,7 @@ async function commit(dir: string, file: string, content: string, title: string)
  * Builds a project whose two upstreamable patches both change note.txt. With
  * `conflicting`, the second patch expects the base text, so a sync stops on it.
  */
-async function stackFixture(conflicting = false) {
+async function stackFixture(conflicting = false, id = "fixture", repository = "unused/fixture") {
   const fixture = await mkdtemp(join(tmpdir(), "stackanvil-edit-"));
   fixtures.push(fixture);
   const upstream = join(fixture, "upstream");
@@ -51,7 +51,7 @@ async function stackFixture(conflicting = false) {
   await commit(upstream, "note.txt", "base\n", "chore(test): create base");
   const baseSha = await git(["rev-parse", "HEAD"], upstream);
 
-  const patches = join(project, "patches", "fixture");
+  const patches = join(project, "patches", id);
   for (const group of ["setup", "upstreamable", "deferred"]) {
     await mkdir(join(patches, group), { recursive: true });
   }
@@ -66,9 +66,9 @@ async function stackFixture(conflicting = false) {
   await writeFile(
     join(project, "targets.json"),
     JSON.stringify({
-      fixture: {
+      [id]: {
         dependsOn: [],
-        upstream: "unused/fixture",
+        upstream: repository,
         fork: "unused/fixture",
         prAssignees: [],
         baseBranch: "main",
@@ -100,15 +100,40 @@ async function stackFixture(conflicting = false) {
       deferred: [],
     }),
   );
-  const checkout = join(project, ".worktrees", "fixture");
+  const checkout = join(project, ".worktrees", id);
   await mkdir(join(project, ".worktrees"));
   await git(["clone", upstream, checkout], fixture);
   await git(["config", "user.name", "Patch Test"], checkout);
   await git(["config", "user.email", "test@example.invalid"], checkout);
   const stack = (args: string[], shouldFail = false) =>
     run("bun", [join(project, "src", "cli.ts"), "stack", ...args], project, shouldFail);
-  return { baseSha, checkout, patches, project, stack };
+  return { baseSha, checkout, patches, project, stack, upstream };
 }
+
+test("sync migrates an existing standalone add-on checkout to ViaBedrock", async () => {
+  const id = "viafabricplus-bedrock";
+  const { checkout, stack, upstream } = await stackFixture(
+    false,
+    id,
+    "ViaVersionAddons/ViaBedrock",
+  );
+  const merged = "https://github.com/ViaVersionAddons/ViaBedrock.git";
+  await git(
+    [
+      "remote",
+      "set-url",
+      "origin",
+      "https://github.com/ViaVersionAddons/viafabricplus-bedrock.git",
+    ],
+    checkout,
+  );
+  // Only the merged repository resolves to the local fixture. No network access is needed.
+  await git(["config", `url.${upstream}.insteadOf`, merged], checkout);
+  await git(["config", "protocol.https.allow", "never"], checkout);
+  await stack(["sync", id]);
+  expect(await git(["config", "remote.origin.url"], checkout)).toBe(merged);
+  expect(await readFile(join(checkout, "note.txt"), "utf8")).toBe("two\n");
+});
 
 test("rebuild resumes after a replay conflict was committed by hand", async () => {
   const { baseSha, checkout, patches, project, stack } = await stackFixture();

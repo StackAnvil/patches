@@ -1,6 +1,6 @@
 # StackAnvil Bedrock Addon for ViaFabricPlus
 
-Connect to Bedrock Edition servers from a Minecraft Java Edition client with Fabric. This experimental StackAnvil build extends [ViaFabricPlus Bedrock](https://github.com/ViaVersionAddons/viafabricplus-bedrock) with patches that are under upstream review. It is not an official ViaVersion release.
+Connect to Bedrock Edition servers from a Minecraft Java Edition client with Fabric. This experimental StackAnvil build extends [ViaFabricPlus Bedrock](https://github.com/ViaVersionAddons/ViaBedrock/tree/main/viafabricplus) with patches that are under upstream review. It is not an official ViaVersion release.
 
 Visit the [StackAnvil website](https://stackanvil.pistonmaster.net/) for the project overview, build guides, and release information.
 
@@ -34,6 +34,6 @@ Some Bedrock behavior remains experimental. Test this build before you rely on i
 
 ## Source and credits
 
-See the [StackAnvil source and patch series](https://github.com/StackAnvil/patches) for the changes in this build. This fork builds on the work of [Florian Reuth and ViaFabricPlus Bedrock contributors](https://github.com/ViaVersionAddons/viafabricplus-bedrock), [ViaBedrock contributors](https://github.com/ViaVersionAddons/ViaBedrock), [ViaFabricPlus contributors](https://github.com/ViaVersion/ViaFabricPlus), and [CubeConverter contributors](https://github.com/AlexProgrammerDE/CubeConverter).
+See the [StackAnvil source and patch series](https://github.com/StackAnvil/patches) for the changes in this build. This fork builds on the work of [Florian Reuth and ViaFabricPlus Bedrock contributors](https://github.com/ViaVersionAddons/ViaBedrock/tree/main/viafabricplus), [ViaBedrock contributors](https://github.com/ViaVersionAddons/ViaBedrock), [ViaFabricPlus contributors](https://github.com/ViaVersion/ViaFabricPlus), and [CubeConverter contributors](https://github.com/AlexProgrammerDE/CubeConverter).
 
 ViaFabricPlus Bedrock is licensed under GPLv3. The project page text was drafted with AI assistance. The icon was hand-drawn in GIMP by the StackAnvil maintainer.

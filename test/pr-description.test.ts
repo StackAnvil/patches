@@ -72,7 +72,7 @@ test("a PR needs both the patch description and extra body", () => {
 
 test("standalone PRs use a patch-specific branch and body", () => {
   const file = "0006-encode-26-3-game-modes-correctly.patch";
-  expect(prHead(file)).toBe("stackanvil/0006-encode-26-3-game-modes-correctly");
+  expect(prHead("viabedrock", file)).toBe("stackanvil/0006-encode-26-3-game-modes-correctly");
   const body = renderPrBody(
     "viabedrock",
     "Correct respawn fields",
@@ -82,7 +82,7 @@ test("standalone PRs use a patch-specific branch and body", () => {
   );
   expect(body).toContain(`/viabedrock/upstreamable/${file}`);
   expect(body).toContain("applied alone to the pinned upstream base");
-  expect(() => prHead("../outside.patch")).toThrow(/Invalid patch filename/);
+  expect(() => prHead("viabedrock", "../outside.patch")).toThrow(/Invalid patch filename/);
 });
 
 test("PR participants do not receive duplicate review requests", () => {
@@ -108,4 +108,12 @@ test("a complete text-only PR keeps its summary without media or a second introd
     summary + "\n",
   );
   expect(() => renderPrBody("viabedrock", "Internal rationale", marker)).toThrow(/non-empty/);
+});
+
+test("add-on PRs cannot overwrite core branches on the shared ViaBedrock fork", () => {
+  expect(prHead("viabedrock")).toBe("stackanvil/north-star");
+  expect(prHead("viafabricplus-bedrock")).toBe("stackanvil/viafabricplus/north-star");
+  expect(prHead("viafabricplus-bedrock", "feature.patch")).not.toBe(
+    prHead("viabedrock", "feature.patch"),
+  );
 });

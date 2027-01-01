@@ -59,10 +59,10 @@ export function missingPrParticipants(desired: string[], pr: PrParticipants) {
   };
 }
 
-export function prHead(patchFile?: string): string {
-  return patchFile
-    ? `stackanvil/${prMode(patchFile).slice("pr-".length)}`
-    : "stackanvil/north-star";
+export function prHead(id: string, patchFile?: string): string {
+  const prefix = id === "viafabricplus-bedrock" ? "stackanvil/viafabricplus" : "stackanvil";
+  const name = patchFile ? prMode(patchFile).slice("pr-".length) : "north-star";
+  return `${prefix}/${name}`;
 }
 
 function selectedPatch(series: UpstreamablePatch[], patchFile?: string): UpstreamablePatch {
@@ -103,9 +103,11 @@ export const updatePrParticipants = Effect.fn("updatePrParticipants")(function* 
   patchFile?: string,
 ) {
   const target = yield* Effect.promise(() => getTarget(id));
-  const url = prUrl ?? (yield* openPrForHead(target, prHead(patchFile)))?.url;
+  const url = prUrl ?? (yield* openPrForHead(target, prHead(id, patchFile)))?.url;
   if (!url)
-    return yield* StackError.make({ message: `No open PR for ${id} from ${prHead(patchFile)}` });
+    return yield* StackError.make({
+      message: `No open PR for ${id} from ${prHead(id, patchFile)}`,
+    });
   const desired = [...new Set(target.prAssignees)];
   if (desired.length === 0) return { url, desired, added: [], requested: [] };
 
@@ -258,7 +260,7 @@ export const syncPr = Effect.fn("syncPr")(function* (
     return yield* StackError.make({ message: `Expected exactly one PR commit, found ${count}` });
   yield* assertPrProductionChanges(dir, target.baseSha, false, id);
   const remote = `https://github.com/${target.fork}.git`;
-  const head = prHead(patchFile);
+  const head = prHead(id, patchFile);
   const remoteHead = yield* git(["ls-remote", remote, `refs/heads/${head}`], dir);
   const expected = remoteHead.split("\t")[0] ?? "";
   yield* git(

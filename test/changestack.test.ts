@@ -27,8 +27,8 @@ test("source history skips patch metadata, resumes across pin changes and stops 
     await git(source, "commit", "-qm", subject);
     return git(source, "rev-parse", "HEAD");
   };
-  const pin = (baseSha: string) =>
-    writeFile(join(source, "targets.json"), JSON.stringify({ viaproxy: { baseSha } }));
+  const pin = (baseSha: string, upstream?: string) =>
+    writeFile(join(source, "targets.json"), JSON.stringify({ viaproxy: { baseSha, upstream } }));
   const patch = (group: string, text: string) =>
     writeFile(
       join(patches, group, "feature.patch"),
@@ -46,7 +46,20 @@ new file mode 100644
     await git(output, "read-tree", "--empty");
     const empty = await git(output, "write-tree");
     const first = await git(output, "commit-tree", empty, "-m", "initial");
-    const second = await git(output, "commit-tree", empty, "-p", first, "-m", "update");
+    // The next pin exists only in the repository named by the new snapshot.
+    const merged = join(source, ".stackanvil/merged.git");
+    await git(source, "init", "-q", "--bare", merged);
+    await git(merged, "read-tree", "--empty");
+    const second = await git(
+      merged,
+      "commit-tree",
+      await git(merged, "write-tree"),
+      "-m",
+      "update",
+    );
+    await git(merged, "update-ref", "refs/heads/main", second);
+    await git(output, "config", `url.${merged}.insteadOf`, "https://github.com/fixture/merged.git");
+    await git(output, "config", "protocol.https.allow", "never");
     await pin(first);
     await mkdir(join(patches, "custom"), { recursive: true });
     await patch("custom", "old");
@@ -73,7 +86,7 @@ new file mode 100644
       }),
     );
     await commit("refactor: migrate the series");
-    await pin(second);
+    await pin(second, "fixture/merged");
     await commit("build: advance upstream");
     await patch("downstream", "new");
     await commit("fix: update example");

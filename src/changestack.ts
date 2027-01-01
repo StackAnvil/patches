@@ -16,7 +16,10 @@ const projects = {
 };
 type Project = keyof typeof projects;
 const noticePath = ".github/changestack-notice.md";
-const targets = Schema.Record(Schema.String, Schema.Struct({ baseSha: Schema.String }));
+const targets = Schema.Record(
+  Schema.String,
+  Schema.Struct({ baseSha: Schema.String, upstream: Schema.optionalKey(Schema.String) }),
+);
 const series = Schema.Record(
   Schema.String,
   Schema.Array(Schema.Union([Schema.String, Schema.Struct({ file: Schema.String })])),
@@ -201,7 +204,13 @@ export const replay = Effect.fn("replay")(function* (
     }
     const files = materialize(source, cache, ids, seen);
     if (base !== pin && !(yield* git("cat-file", "-e", `${pin}^{commit}`).pipe(Effect.isSuccess))) {
-      yield* git("fetch", "-q", "--no-tags", `https://github.com/${projects[project]}.git`, pin);
+      yield* git(
+        "fetch",
+        "-q",
+        "--no-tags",
+        `https://github.com/${target.upstream ?? projects[project]}.git`,
+        pin,
+      );
     }
     const apply = (flags: string[]) =>
       Effect.gen(function* () {

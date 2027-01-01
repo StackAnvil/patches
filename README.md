@@ -27,11 +27,11 @@ Each project has up to four ordered groups in `patches/<project>/series.json`:
 
 The full build applies every group in that order. Our upstream PR branch starts at clean upstream and applies only the first upstreamable patch.
 
-| Project               | Upstream                                                                                            | Patch series                                               |
-| --------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| ViaBedrock            | [ViaVersionAddons/ViaBedrock](https://github.com/ViaVersionAddons/ViaBedrock)                       | [`series.json`](patches/viabedrock/series.json)            |
-| viafabricplus-bedrock | [ViaVersionAddons/viafabricplus-bedrock](https://github.com/ViaVersionAddons/viafabricplus-bedrock) | [`series.json`](patches/viafabricplus-bedrock/series.json) |
-| ViaProxy              | [ViaVersion/ViaProxy](https://github.com/ViaVersion/ViaProxy)                                       | [`series.json`](patches/viaproxy/series.json)              |
+| Project               | Upstream                                                                                             | Patch series                                               |
+| --------------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| ViaBedrock            | [ViaVersionAddons/ViaBedrock](https://github.com/ViaVersionAddons/ViaBedrock)                        | [`series.json`](patches/viabedrock/series.json)            |
+| viafabricplus-bedrock | [ViaBedrock / viafabricplus](https://github.com/ViaVersionAddons/ViaBedrock/tree/main/viafabricplus) | [`series.json`](patches/viafabricplus-bedrock/series.json) |
+| ViaProxy              | [ViaVersion/ViaProxy](https://github.com/ViaVersion/ViaProxy)                                        | [`series.json`](patches/viaproxy/series.json)              |
 
 ## Try a stack
 

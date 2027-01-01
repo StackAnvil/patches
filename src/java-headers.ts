@@ -13,7 +13,7 @@ class JavaHeaderError extends Schema.TaggedError<
 const examples = new Map([
   [
     "viafabricplus-bedrock",
-    "src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinInventoryScreen.java",
+    "viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinInventoryScreen.java",
   ],
   ["viabedrock", "src/main/java/net/raphimc/viabedrock/ViaBedrock.java"],
   ["viaproxy", "src/main/java/net/raphimc/viaproxy/ViaProxy.java"],
@@ -23,7 +23,7 @@ const examples = new Map([
 const imported = new Set([
   "src/main/java/net/raphimc/viabedrock/api/util/BedrockSineTable.java",
   "src/main/java/net/raphimc/viabedrock/api/model/entity/ArmadilloEntity.java",
-  "src/main/java/com/viaversion/viafabricplus/bedrock/protocoltranslator/network/BedrockRakNetStatusProtocol.java",
+  "viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/protocoltranslator/network/BedrockRakNetStatusProtocol.java",
 ]);
 
 /** Checks new Java files in the exact tree being published, including staged conflict resolutions. */

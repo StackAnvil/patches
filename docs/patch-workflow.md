@@ -1,6 +1,8 @@
 # Patch workflow and Paper research
 
-StackAnvil keeps one ordered patch series per upstream project. The source checkout under `.worktrees/<project>` is a disposable Git repository; the `.patch` files and `series.json` in this repository are the saved work. This design comes from Paper's patch workflow, adapted for normal upstream Git repositories and a single upstream PR at a time.
+StackAnvil keeps one ordered patch series per build target. The source checkout under `.worktrees/<project>` is a disposable Git repository; the `.patch` files and `series.json` in this repository are the saved work. This design comes from Paper's patch workflow, adapted for normal upstream Git repositories and a single upstream PR at a time.
+
+ViaBedrock and the Bedrock add-on share one upstream repository. Pin both targets to the same commit in `targets.json`. Edit the add-on under `.worktrees/viafabricplus-bedrock/viafabricplus/`. Its build embeds the core JAR from the same StackAnvil build.
 
 The first `stack sync` of a project in any worktree creates a bare mirror of its upstream under the repository's common Git directory, `.git/stackanvil/mirrors/`. Later checkouts in every worktree borrow its objects through Git alternates, so a new worktree does not clone the upstream from GitHub again. Do not delete a mirror while checkouts use it.
 
@@ -73,7 +75,7 @@ Exports omit the Git version footer and diffstats to reduce noise in GitHub comm
 Author details, commit messages, binary changes, and full blob hashes remain in the saved patches.
 Changes to blob hashes and hunk positions still appear when earlier patches change the affected source files.
 
-Paper's per-file source and resource patches solve the problem of editing decompiled Minecraft code. Our three patch targets are existing Git repositories, so they do not need that layer. We also apply patches one at a time instead of building a large `git am` argument list. This keeps conflict recovery tied to one explicit `series.json` entry and avoids the older Windows command-length issue. We do not add Paper-specific source markers to upstream code.
+Paper's per-file source and resource patches solve the problem of editing decompiled Minecraft code. Our patch targets use existing Git repositories, so they do not need that layer. We also apply patches one at a time instead of building a large `git am` argument list. This keeps conflict recovery tied to one explicit `series.json` entry and avoids the older Windows command-length issue. We do not add Paper-specific source markers to upstream code.
 
 ## Daily commands
 

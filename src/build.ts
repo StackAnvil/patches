@@ -479,9 +479,12 @@ const runGradle = Effect.fn("runGradle")(function* (
   }
   const versionArgs = [`-PstackanvilSuffix=.${buildId}`];
   if (id !== "cubeconverter") {
-    const property = id === "viafabricplus-bedrock" ? "project_version" : "maven_version";
+    const property = "maven_version";
     const properties = yield* Effect.promise(() =>
-      readFile(join(dir, "gradle.properties"), "utf8"),
+      readFile(
+        join(artifactProjectDirectory(dir, target.artifactProject), "gradle.properties"),
+        "utf8",
+      ),
     );
     const base = properties
       .split(/\r?\n/u)
@@ -519,6 +522,9 @@ const runGradle = Effect.fn("runGradle")(function* (
   return yield* command(gradle.program, gradle.args, dir, environment);
 });
 
+const cleanTask = (target: BuildTarget) =>
+  target.artifactProject && !("sha256" in target) ? `${target.artifactProject}:clean` : "clean";
+
 const pomTask = (target: BuildTarget) =>
   `${target.artifactProject ?? ""}:generatePomFileFor${target.publication}Publication`;
 
@@ -538,7 +544,7 @@ const buildOne = Effect.fn("buildOne")(function* (
     buildId,
     dir,
     localRepo,
-    ["clean", target.buildTask, pomTask(target)],
+    [cleanTask(target), target.buildTask, pomTask(target)],
     libDataChannelVersion,
   );
   const { artifact, pom, coordinate } = yield* Effect.promise(() => readBuildArtifact(dir, target));
@@ -725,7 +731,9 @@ export async function prepareJavaChecks(
   const check = async (id: string, dir: string) => {
     const input = required(inputs.get(id), id);
     const publish = [...inputs.values()].some(({ target }) => target.dependsOn.includes(id));
-    const tasks = publish ? ["check", "assemble", pomTask(input.target)] : ["check"];
+    const tasks = publish
+      ? ["check", "assemble", pomTask(input.target)]
+      : [input.target.artifactProject ? `${input.target.artifactProject}:check` : "check"];
     print(`Checking ${id} with Gradle`);
     await Effect.runPromise(
       runGradle(id, input, built, buildId, dir, repo, tasks, libDataChannelVersion),
@@ -789,7 +797,7 @@ export const buildPr = Effect.fn("buildPr")(function* (id: string, patchFile?: s
   const environment = yield* Effect.promise(() => buildEnvironment(target.java));
   const dir = yield* sync(id, "pr", patchFile);
   const gradle = gradleCommand(
-    ["--no-daemon", "--stacktrace", ...builtinAssets, "clean", target.buildTask],
+    ["--no-daemon", "--stacktrace", ...builtinAssets, cleanTask(target), target.buildTask],
     dir,
     environment,
   );
