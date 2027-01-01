@@ -8,11 +8,11 @@ Play the native ambient, heartbeat, gallop, lava-step and ordinary step sounds f
 
 Client-timed actor sounds follow the native per-actor systems: step distance, climbing, scaffolding, water, flying, horse gallop, camel sand, lava and the amethyst chime. The translation keeps the sound requests in the actor tick and sends them through the level sound event translation. Local player steps stay on Java.
 
-The standing block query asks for the tallest collision shape that crosses a flat box 0.2 below the actor's feet and uses the floored minimum corner of that shape. The shape table is generated from the Java 26.3 block-state registry and loaded beside the heightmap data. Custom blocks still use the transported native collision boxes. Equal tops keep the first shape in x, then z order, which is the documented approximation for the native block-source order.
+The standing block query asks for the tallest collision shape that crosses a flat box 0.2 below the actor's feet and uses the floored minimum corner of that shape. The shape table is generated from the Java 26.4.1 block-state registry and loaded beside the heightmap data. Custom blocks still use the transported native collision boxes. For equal tops, Bedrock 1.26.70.3 compares the squared distance between the query center and each shape center. Exact ties keep the first shape. The Java scan visits X then Z.
 
 ## Validation and remaining limits
 
-`ActorStepSoundsTest` covers the tallest shape, equal tops, the floored minimum corner, plane crossing and the position fallback. `CollisionShapeDataTest` checks the generated table's state and box indices and representative stone, slab, snow and fence states.
+`ActorStepSoundsTest` covers the tallest shape, distance and order at equal heights, the floored minimum corner, plane crossing and the position fallback. `CollisionShapeDataTest` checks the generated table's state and box indices and representative stone, slab, snow and fence states.
 
 A local Bedrock 1.26.71.1 server moved three cows along separate paths at height 80. Replaying the same movement on Java 26.4.1 gave 67 step packets per cow. Amethyst and budding amethyst each added 25 chimes. Stone added none. Before the fix, the same replay produced no cow steps or chimes. The lab recorded packets with audio muted.
 
