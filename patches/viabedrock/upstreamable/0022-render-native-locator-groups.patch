@@ -58,6 +58,13 @@ Five other panels exposed their scaled widths and heights minus
 one physical pixel. Keep the parent origin separate from the bar's
 vertical offset, and clip without changing texture or charge width.
 
+A Classic HUD fixture on 1.26.70.3 rendered three copies of the
+locator. Turning toward a simulated player moved the same marker
+across the three bars and each parent masked its own background
+and marker. Collect all visible controls with inherited opacity.
+Advance marker motion once per frame before projecting onto each
+bar so duplicates cannot accelerate the marker.
+
 diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 7b2ece18cc51cb2e48547d55361417b5345c5d0d..3138c504a816c0149bd08ce9f33e65bbc23db930 100644
 --- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -84,10 +91,10 @@ index 7b2ece18cc51cb2e48547d55361417b5345c5d0d..3138c504a816c0149bd08ce9f33e65bb
              (payload, _) -> BedrockCameraFade.accept(payload.state()));
 diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockLocatorBar.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockLocatorBar.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..918c75d9dc15a3edfb4b49df0704e7965e5f396d
+index 0000000000000000000000000000000000000000..b884297666bef2e35e90e8ddc263069643bea2c5
 --- /dev/null
 +++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockLocatorBar.java
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,273 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -119,6 +126,7 @@ index 0000000000000000000000000000000000000000..918c75d9dc15a3edfb4b49df0704e796
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiScissor;
 +import java.util.ArrayList;
 +import java.util.Comparator;
++import java.util.List;
 +import net.minecraft.client.DeltaTracker;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -189,12 +197,12 @@ index 0000000000000000000000000000000000000000..918c75d9dc15a3edfb4b49df0704e796
 +                locator, client.gameMode.getPlayerMode().isCreative());
 +        boolean drawn = false;
 +        for (final var control : geometry.riding()) {
-+            final var clip = control.scissor(client.getWindow().getGuiScale());
++            final var clip = control.bar().scissor(client.getWindow().getGuiScale());
 +            if (clip != null) {
 +                NativeUiScissor.enablePixels(graphics, clip);
 +            }
 +            try {
-+                drawn |= NativeUiRidingBar.draw(graphics, control.bounds(), control.alpha(), control.dash(), control.replaced(), texture -> {
++                drawn |= NativeUiRidingBar.draw(graphics, control.bar().bounds(), control.bar().alpha(), control.dash(), control.replaced(), texture -> {
 +                    final var image = IMAGES.image(texture.path());
 +                    return image == null ? null : image.id();
 +                });
@@ -209,10 +217,24 @@ index 0000000000000000000000000000000000000000..918c75d9dc15a3edfb4b49df0704e796
 +
 +    public static void background(final GuiGraphicsExtractor graphics) {
 +        final var geometry = geometry(graphics);
-+        final var bounds = geometry.bounds();
-+        if (bounds.width() > 0 && bounds.height() > 0 && geometry.alpha() > 0) {
-+            IMAGES.background(graphics, bounds.x(), bounds.y(), bounds.width(), bounds.height(), geometry.alpha(),
-+                    geometry.borders());
++        for (final var bar : geometry.locators()) {
++            final var bounds = bar.bounds();
++            clipped(graphics, bar, () -> IMAGES.background(graphics, bounds.x(), bounds.y(), bounds.width(), bounds.height(),
++                    bar.alpha(), geometry.borders()));
++        }
++    }
++
++    private static void clipped(final GuiGraphicsExtractor graphics, final LocatorBarGeometry.Bar bar, final Runnable draw) {
++        final var clip = bar.scissor(Minecraft.getInstance().getWindow().getGuiScale());
++        if (clip == null) {
++            draw.run();
++            return;
++        }
++        NativeUiScissor.enablePixels(graphics, clip);
++        try {
++            draw.run();
++        } finally {
++            graphics.disableScissor();
 +        }
 +    }
 +
@@ -239,10 +261,7 @@ index 0000000000000000000000000000000000000000..918c75d9dc15a3edfb4b49df0704e796
 +        previousFrame = now;
 +        final float arrowOffset = (now - ANIMATION_START) / 1_000_000_000F % 0.7F > 0.45F ? 1.5F : 0.5F;
 +        final var geometry = geometry(graphics);
-+        final var bounds = geometry.bounds();
-+        final float alpha = geometry.alpha();
-+        final float barHeight = bounds.height();
-+        if (bounds.width() <= 0 || barHeight <= 0 || alpha <= 0) {
++        if (geometry.locators().isEmpty()) {
 +            return;
 +        }
 +        final var icons = new ArrayList<Icon>();
@@ -255,6 +274,18 @@ index 0000000000000000000000000000000000000000..918c75d9dc15a3edfb4b49df0704e796
 +            }
 +        }
 +        icons.sort(Comparator.comparingDouble(Icon::distanceSquared).reversed());
++        // Advance motion once, then project the same positions into each authored bar.
++        for (final var bar : geometry.locators()) {
++            clipped(graphics, bar, () -> drawIcons(graphics, bar, icons, observer, arrowOffset));
++        }
++    }
++
++    private static void drawIcons(final GuiGraphicsExtractor graphics, final LocatorBarGeometry.Bar bar, final List<Icon> icons,
++                                  final Vec3 observer, final float arrowOffset) {
++        final var bounds = bar.bounds();
++        final float alpha = bar.alpha();
++        final float barHeight = bounds.height();
++        final var camera = Minecraft.getInstance().gameRenderer.mainCamera();
 +        for (final Icon icon : icons) {
 +            final LocatorBarWaypoint waypoint = icon.waypoint();
 +            if (!LocatorBarProjection.drawableTexture(waypoint.texture())
@@ -339,10 +370,10 @@ index 0000000000000000000000000000000000000000..918c75d9dc15a3edfb4b49df0704e796
 +}
 diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/hud/LocatorBarGeometry.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/hud/LocatorBarGeometry.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bb8910243cc0a3ced8e022cfa12828b15c4f28f8
+index 0000000000000000000000000000000000000000..a472326e4f1214138c5a72b1bd104f350c2f1522
 --- /dev/null
 +++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/hud/LocatorBarGeometry.java
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,252 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -415,8 +446,10 @@ index 0000000000000000000000000000000000000000..bb8910243cc0a3ced8e022cfa12828b1
 +        // The classic locator keeps its center when spectator mode narrows the bar.
 +        // Riding controls use their own origin.
 +        final var locatorBounds = new NativeUiLayout.Rect(fallback.x() + LOCATOR_OFFSET_X, fallback.y(), width, fallback.height());
-+        final var defaults = new Geometry(locatorBounds, 1F, borders, List.of(
-+                new Riding(fallback, null, 1F, false, inputs.locator()), new Riding(fallback, null, 1F, true, inputs.locator())));
++        final var defaultBar = new Bar(locatorBounds, null, 1F);
++        final var ride = new Bar(fallback, null, 1F);
++        final var defaults = new Geometry(List.of(defaultBar), borders, List.of(
++                new Riding(ride, false, inputs.locator()), new Riding(ride, true, inputs.locator())));
 +        if (inputs.program() == null || !inputs.program().customizes("ui/hud_screen.json")) {
 +            return defaults;
 +        }
@@ -444,15 +477,9 @@ index 0000000000000000000000000000000000000000..bb8910243cc0a3ced8e022cfa12828b1
 +            final var box = new NativeUiLayout(_ -> new NativeUiLayout.Size(0, 0))
 +                    .layout(scene.root(), inputs.width(), inputs.height(), Map.of());
 +            final var riding = new ArrayList<Riding>();
-+            collectRiding(box, 1F, riding);
-+            final var locator = locator(box);
-+            if (locator == null) {
-+                return new Geometry(new NativeUiLayout.Rect(0, 0, 0, 0), 0F, borders, List.copyOf(riding));
-+            }
-+            final var rect = locator.bounds();
-+            final float alpha = Math.clamp(locator.node().number("alpha", 1F), 0F, 1F);
-+            // Align the authored subtree with the existing Java HUD origin.
-+            return new Geometry(new NativeUiLayout.Rect(rect.x() + LOCATOR_OFFSET_X, rect.y() + 1, rect.width(), rect.height()), alpha, borders, List.copyOf(riding));
++            final var locators = new ArrayList<Bar>();
++            collectControls(box, 1F, riding, locators);
++            return new Geometry(List.copyOf(locators), borders, List.copyOf(riding));
 +        } catch (final RuntimeException _) {
 +            return defaults;
 +        }
@@ -543,19 +570,6 @@ index 0000000000000000000000000000000000000000..bb8910243cc0a3ced8e022cfa12828b1
 +        }
 +    }
 +
-+    private static NativeUiLayout.Box locator(final NativeUiLayout.Box box) {
-+        if (box.node().string("renderer", "").equals("locator_bar")) {
-+            return box;
-+        }
-+        for (final var child : box.children()) {
-+            final var found = locator(child);
-+            if (found != null) {
-+                return found;
-+            }
-+        }
-+        return null;
-+    }
-+
 +    private static JsonArray pair(final int first, final int second) {
 +        final var values = new JsonArray(2);
 +        values.add(first);
@@ -563,7 +577,7 @@ index 0000000000000000000000000000000000000000..bb8910243cc0a3ced8e022cfa12828b1
 +        return values;
 +    }
 +
-+    private static void collectRiding(final NativeUiLayout.Box box, final float inherited, final List<Riding> bars) {
++    private static void collectControls(final NativeUiLayout.Box box, final float inherited, final List<Riding> bars, final List<Bar> locators) {
 +        final var node = box.node();
 +        if (!node.flag("visible", true) || node.flag("ignored", false)) {
 +            return;
@@ -573,20 +587,25 @@ index 0000000000000000000000000000000000000000..bb8910243cc0a3ced8e022cfa12828b1
 +            return;
 +        }
 +        final String renderer = node.string("renderer", "");
-+        if (renderer.equals("horse_jump_renderer") || renderer.equals("dash_renderer")) {
-+            final var rect = box.bounds();
-+            bars.add(new Riding(new NativeUiLayout.Rect(rect.x(), rect.y() + 1, rect.width(), rect.height()), box.clip(), alpha,
-+                    renderer.equals("dash_renderer"), node.flag("replaced_while_inactive", false)));
++        final var rect = box.bounds();
++        if (renderer.equals("locator_bar") && rect.width() > 0 && rect.height() > 0) {
++            final var bounds = new NativeUiLayout.Rect(rect.x() + LOCATOR_OFFSET_X, rect.y() + 1, rect.width(), rect.height());
++            locators.add(new Bar(bounds, box.clip(), alpha));
++        } else if (renderer.equals("horse_jump_renderer") || renderer.equals("dash_renderer")) {
++            final var bounds = new NativeUiLayout.Rect(rect.x(), rect.y() + 1, rect.width(), rect.height());
++            bars.add(new Riding(new Bar(bounds, box.clip(), alpha), renderer.equals("dash_renderer"), node.flag("replaced_while_inactive", false)));
 +        }
 +        for (final var child : box.children()) {
-+            collectRiding(child, alpha, bars);
++            collectControls(child, alpha, bars, locators);
 +        }
 +    }
 +
-+    record Riding(NativeUiLayout.Rect bounds, NativeUiLayout.Rect clip, float alpha, boolean dash, boolean replaced) {
++    record Riding(Bar bar, boolean dash, boolean replaced) {
++    }
++
++    record Bar(NativeUiLayout.Rect bounds, NativeUiLayout.Rect clip, float alpha) {
 +        NativeUiScissor scissor(final int scale) {
-+            if (this.clip == null || this.clip.contains(this.bounds.x(), this.bounds.y())
-+                    && this.clip.contains(this.bounds.x() + this.bounds.width(), this.bounds.y() + this.bounds.height())) {
++            if (this.clip == null) {
 +                return null;
 +            }
 +            // Clip in the parent frame. Only the bar itself has the one-unit vertical offset.
@@ -596,7 +615,7 @@ index 0000000000000000000000000000000000000000..bb8910243cc0a3ced8e022cfa12828b1
 +        }
 +    }
 +
-+    record Geometry(NativeUiLayout.Rect bounds, float alpha, Borders borders, List<Riding> riding) {
++    record Geometry(List<Bar> locators, Borders borders, List<Riding> riding) {
 +    }
 +
 +    record Borders(float left, float top, float right, float bottom, float baseWidth, float baseHeight) {
@@ -1462,10 +1481,10 @@ index 00932c41d1c0078bc1ab878549fe666893e3e3db..10f575ac68b5d965aea735f03875e5c6
      "features.entities.MixinClientEntityTracking",
 diff --git a/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/hud/LocatorBarGeometryTest.java b/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/hud/LocatorBarGeometryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8be6b2fe6b5a5c306a2f43d02ccf57e8b66eeaa3
+index 0000000000000000000000000000000000000000..2688dd0f96de64b31e1c58137fae0b62e5038fb7
 --- /dev/null
 +++ b/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/hud/LocatorBarGeometryTest.java
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,150 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -1500,6 +1519,30 @@ index 0000000000000000000000000000000000000000..8be6b2fe6b5a5c306a2f43d02ccf57e8
 +final class LocatorBarGeometryTest {
 +
 +    @Test
++    void siblingLocatorsKeepIndependentOpacityAndClipping() {
++        final var pack = new InMemoryContent();
++        pack.putString("manifest.json", """
++                {"format_version":2,"header":{"name":"test","uuid":"00000000-0000-0000-0000-000000000001",
++                "version":[1,0,0]}}
++                """);
++        pack.putString("ui/hud_screen.json", """
++                {"namespace":"hud","exp_progress_bar_and_hotbar":{"type":"panel","size":[200,30],"controls":[
++                {"first":{"type":"custom","renderer":"locator_bar","size":[120,5]}},
++                {"mask":{"type":"panel","alpha":0.5,"clips_children":true,"size":[64,5],"controls":[
++                {"second":{"type":"custom","renderer":"locator_bar","size":[160,5],"alpha":0.8}}]}},
++                {"hidden":{"type":"custom","renderer":"locator_bar","size":[100,5],"visible":false}}]}}
++                """);
++        final var program = new JsonUiProgram(List.of(new ResourcePack(pack)), _ -> true, key -> key);
++        final var bars = new LocatorBarGeometry().geometry(program, false, 320, 180).locators();
++        assertEquals(2, bars.size());
++        assertEquals(120, bars.getFirst().bounds().width());
++        assertEquals(1F, bars.getFirst().alpha());
++        assertEquals(160, bars.getLast().bounds().width());
++        assertEquals(.4F, bars.getLast().alpha(), .0001F);
++        assertEquals(127, bars.getLast().scissor(2).pixels().width());
++    }
++
++    @Test
 +    void nestedDashClipPreservesTheFullChargeRange() {
 +        final var pack = new InMemoryContent();
 +        pack.putString("manifest.json", """
@@ -1515,7 +1558,7 @@ index 0000000000000000000000000000000000000000..8be6b2fe6b5a5c306a2f43d02ccf57e8
 +                "anchor_from":"top_left","anchor_to":"top_left","offset":[-38,0]}}]}}]}}
 +                """);
 +        final var program = new JsonUiProgram(List.of(new ResourcePack(pack)), _ -> true, key -> key);
-+        final var bar = new LocatorBarGeometry().geometry(program, false, 320, 180).riding().getFirst();
++        final var bar = new LocatorBarGeometry().geometry(program, false, 320, 180).riding().getFirst().bar();
 +        assertEquals(160, bar.bounds().width());
 +        final var clip = bar.scissor(2).pixels();
 +        assertEquals(76, clip.left() - bar.bounds().x() * 2);
@@ -1543,27 +1586,27 @@ index 0000000000000000000000000000000000000000..8be6b2fe6b5a5c306a2f43d02ccf57e8
 +        final var program = new JsonUiProgram(List.of(new ResourcePack(pack)), _ -> true, key -> key);
 +        final var geometry = new LocatorBarGeometry();
 +        final var visible = geometry.geometry(program, true, 320, 180);
-+        assertEquals(new NativeUiLayout.Rect(70.5F, 141, 150, 6), visible.bounds());
-+        assertEquals(0.35F, visible.alpha(), 0.0001F);
++        assertEquals(new NativeUiLayout.Rect(70.5F, 141, 150, 6), visible.locators().getFirst().bounds());
++        assertEquals(0.35F, visible.locators().getFirst().alpha(), 0.0001F);
 +        assertEquals(new LocatorBarGeometry.Borders(3, 2, 4, 1, 160, 12), visible.borders());
-+        assertEquals(0, geometry.geometry(program, false, 320, 180).bounds().width());
++        assertEquals(0, geometry.geometry(program, false, 320, 180).locators().size());
 +        assertTrue(visible.riding().isEmpty());
 +        final var riding = geometry.geometry(program, false, 320, 180, false, false).riding().getFirst();
-+        assertEquals(123, riding.bounds().width());
-+        assertEquals(.4F, riding.alpha(), .0001F);
++        assertEquals(123, riding.bar().bounds().width());
++        assertEquals(.4F, riding.bar().alpha(), .0001F);
 +        assertTrue(riding.replaced());
 +        assertTrue(geometry.geometry(program, false, 320, 180, false, true).riding().isEmpty());
 +        final var fallback = geometry.geometry(null, false, 320, 180);
-+        assertEquals(new NativeUiLayout.Rect(69.5F, 150, 182, 5), fallback.bounds());
-+        assertEquals(1F, fallback.alpha(), 0F);
++        assertEquals(new NativeUiLayout.Rect(69.5F, 150, 182, 5), fallback.locators().getFirst().bounds());
++        assertEquals(1F, fallback.locators().getFirst().alpha(), 0F);
 +        assertEquals(new LocatorBarGeometry.Borders(5, 1, 5, 1, 0, 0), fallback.borders());
 +    }
 +
 +    @Test
 +    void spectatorNarrowsTheDefaultLocatorWithoutMovingItsCenter() {
 +        final var geometry = new LocatorBarGeometry();
-+        final var survival = geometry.geometry(null, false, 640, 360).bounds();
-+        final var spectator = geometry.geometry(null, true, 640, 360).bounds();
++        final var survival = geometry.geometry(null, false, 640, 360).locators().getFirst().bounds();
++        final var spectator = geometry.geometry(null, true, 640, 360).locators().getFirst().bounds();
 +        assertEquals(2F, survival.width() - spectator.width());
 +        assertEquals(survival.x() + survival.width() / 2, spectator.x() + spectator.width() / 2);
 +    }
