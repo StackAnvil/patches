@@ -1,6 +1,6 @@
 ## Suggested verification
 
-Rotate the camera separately from the player's body. Compare the interaction rotation with the rendered view.
+Turn the camera independently of the player’s body while interacting with a target. Compare the reported interaction rotation with the rendered view.
 
 ## Local regression coverage
 

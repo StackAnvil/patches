@@ -1,6 +1,6 @@
 ## Suggested verification
 
-Bind a compass to a lodestone and change dimensions. Check the target position and dimension after returning.
+Hold a lodestone compass without a target, then bind it. Compare the needle motion across the transition. Change dimensions and check the target after returning.
 
 ## Local regression coverage
 
