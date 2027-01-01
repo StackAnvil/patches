@@ -19,6 +19,12 @@ replay with the Bedrock 1.26.70.3 script_ui form, a 5001-byte edit
 remained visible despite being rejected by the UTF-8 store limit.
 Return the accepted form so the frontend drops the rejected draft.
 
+Bedrock 1.26.70.3 OreUI sends dropdown changes through the choices
+bound to the current form. A Java edit can race an option list update.
+Accept only values still present in the shown dropdown. Acknowledge
+rejected setters without sending a protocol 2259 data store update
+so the frontend can discard its draft and retain the server value.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c37131ba703fb55dd188094a6b5cc79b62526e38
@@ -442,7 +448,7 @@ index 543823ae8914cd9944212eed8c6dfe58d5701d04..b403824ba8d5f57935ec06c44ab58c36
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f4f9a7c4ebbc375c4a225c58bab09deb848652e6
+index 0000000000000000000000000000000000000000..e7f9948a86345ed3d2253078d5e34c6b66e258dc
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java
 @@ -0,0 +1,465 @@
@@ -662,11 +668,11 @@ index 0000000000000000000000000000000000000000..f4f9a7c4ebbc375c4a225c58bab09deb
 +        switch (payload.getString(DataDrivenScreenMessage.OPERATION, "")) {
 +            case DataDrivenScreenMessage.SET -> {
 +                final Object value = value(payload.get("value"));
-+                if (value == null || !accepts(form.controls(), binding, value)) {
-+                    return;
++                if (value != null && accepts(form.controls(), binding, value)) {
++                    set(user, binding, value);
 +                }
-+                set(user, binding, value);
-+                // Even when the store rejects an oversized edit, the frontend needs its acknowledgement to drop the draft.
++                // A server refresh can remove a choice while the edit is in flight. Acknowledge even a
++                // rejected edit so the frontend drops its draft and shows the authoritative value.
 +                present(user, true);
 +                return;
 +            }
@@ -710,7 +716,7 @@ index 0000000000000000000000000000000000000000..f4f9a7c4ebbc375c4a225c58bab09deb
 +                case DataDrivenScreenUi.Toggle toggle -> !toggle.disabled() && binding.equals(toggle.binding()) && value instanceof Boolean;
 +                case DataDrivenScreenUi.Slider slider -> !slider.disabled() && binding.equals(slider.binding()) && value instanceof Double;
 +                case DataDrivenScreenUi.Dropdown dropdown -> !dropdown.disabled() && binding.equals(dropdown.binding())
-+                        && value instanceof Double;
++                        && value instanceof Double number && dropdown.options().stream().anyMatch(option -> option.value() == number);
 +                case DataDrivenScreenUi.TextField field -> !field.disabled() && binding.equals(field.binding())
 +                        && value instanceof String text && text.length() <= 5000;
 +                default -> false;
@@ -1295,10 +1301,10 @@ index 0000000000000000000000000000000000000000..079281fb3e5f6ba80b44e2a66b512391
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e5349eaff1514da81e3540e71190dd3121413a9d
+index 0000000000000000000000000000000000000000..9bf1f47b9990e1fd4d85fb0384385182c68030c2
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,373 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1425,6 +1431,32 @@ index 0000000000000000000000000000000000000000..e5349eaff1514da81e3540e71190dd31
 +    }
 +
 +    @Test
++    void removedDropdownChoiceRestoresTheShownValueAndDoesNotConsumeAnUpdateCount() {
++        final Fixture fixture = new Fixture();
++        DataStoreFixture.populate(fixture.storage, "minecraft.custom_form_data_7.layout.length", 3);
++        DataStoreFixture.populate(fixture.storage, "minecraft.custom_form_data_7.layout[2]",
++                Map.of("visible", true, "dropdown_visible", true, "label", "Direction", "value", 12D,
++                        "items", List.of(Map.of("label", "North", "value", 12D), Map.of("label", "South", "value", -3D),
++                                Map.of("label", "West", "value", 8D))));
++        fixture.user.get(ChannelStorage.class).addChannels(List.of(DataDrivenScreenMessage.CHANNEL));
++        fixture.show("minecraft:custom_form", 4, 7L);
++        final var binding = new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7", "layout[2].value");
++        DataStoreFixture.populate(fixture.storage, "minecraft.custom_form_data_7.layout[2].items.length", 2);
++        fixture.capture(() -> DataDrivenUiPackets.present(fixture.user, false));
++        assertEquals(2, fixture.messages.size());
++
++        fixture.respond(edit(1, DataDrivenScreenMessage.SET, binding, 8D));
++        assertTrue(fixture.serverbound.isEmpty());
++        final DataDrivenScreenMessage correction = fixture.messages.getLast();
++        assertEquals(1L, correction.acknowledged());
++        assertEquals(12D, correction.form().controls().stream().filter(DataDrivenScreenUi.Dropdown.class::isInstance)
++                .map(DataDrivenScreenUi.Dropdown.class::cast).findFirst().orElseThrow().value());
++
++        fixture.respond(edit(2, DataDrivenScreenMessage.SET, binding, -3D));
++        assertEquals(List.of("332:" + update("layout[2].value", "00" + HexFormat.of().formatHex(doubleLe(-3)), 1)), fixture.serverbound);
++    }
++
++    @Test
 +    void oversizedTextEditRestoresTheLastAcceptedValueWithoutWaitingForReload() {
 +        final Fixture fixture = new Fixture();
 +        DataStoreFixture.populate(fixture.storage, "minecraft.custom_form_data_7.layout.length", 3);
@@ -1469,7 +1501,7 @@ index 0000000000000000000000000000000000000000..e5349eaff1514da81e3540e71190dd31
 +                "343:04000000" + name("clientcanceled")), fixture.serverbound);
 +        assertNull(fixture.storage.screen());
 +        // The frontend receives the screen, each edit's result with its acknowledgement, then the close.
-+        assertEquals(List.of(0L, 1L, 2L, 4L), fixture.messages.stream().map(DataDrivenScreenMessage::acknowledged).toList());
++        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), fixture.messages.stream().map(DataDrivenScreenMessage::acknowledged).toList());
 +        assertEquals(6D, fixture.messages.get(2).form().controls().stream().filter(DataDrivenScreenUi.Slider.class::isInstance)
 +                .map(DataDrivenScreenUi.Slider.class::cast).findFirst().orElseThrow().value());
 +        assertNull(fixture.messages.getLast().form());
