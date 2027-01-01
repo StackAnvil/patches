@@ -7,8 +7,17 @@ Bedrock 1.26.70.3 PlayClientLevelSoundEvent at 0x145d76330 selects hurt.baby, de
 
 Keep the dedicated chicken samples. The vanilla_1.26.20 sounds.json baby variant supplies volume 1 and pitch 0.5, yielding pitch 1 after the increase. Preserve the separate flag check for ambient.baby.
 
+Resolve stock baby variants before applying the pitch increase.
+Bedrock 1.26.70.3 vanilla_1.26.20/sounds.json selects pig, wolf, cat,
+horse and chicken events with query.is_baby. The wolf hurt and step
+entries inherit pitch 1 while wolf death defines pitch 0.5. The
+vanilla_1.26.0 nautilus table separates land and water at volume 3.
+A Java 26.4.1 run with BDS 1.26.71.1 requested adult hurt or death
+samples for all five non-chicken babies. Keep explicit event fallback
+for callers without a baby flag.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-index 8015457032d83a86059e73bf475d154ad267b02b..d6516f206e9b8cf7ee1cc83aa0d69e887662448f 100644
+index 8015457032d83a86059e73bf475d154ad267b02b..54bd543fa0c2deb1be3190d2104f8e3e6c829f8e 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 @@ -679,16 +679,14 @@ public final class WorldEffectPackets {
@@ -31,7 +40,7 @@ index 8015457032d83a86059e73bf475d154ad267b02b..d6516f206e9b8cf7ee1cc83aa0d69e88
          }
          if (configuredSound == null && data != -1) { // block specific sound
              final BlockState blockState = user.get(BlockStateRewriter.class).blockState(data);
-@@ -737,6 +735,36 @@ public final class WorldEffectPackets {
+@@ -737,6 +735,58 @@ public final class WorldEffectPackets {
          wrapper.write(Types.LONG, seed);
      }
  
@@ -50,19 +59,41 @@ index 8015457032d83a86059e73bf475d154ad267b02b..d6516f206e9b8cf7ee1cc83aa0d69e88
 +        if (sound == null || (!baby && fallback == null)) {
 +            return sound;
 +        }
-+        if ("minecraft:chicken".equals(entity)) {
-+            final String chickenEvent = fallback != null ? fallback : event;
-+            switch (chickenEvent) {
-+                case "ambient", "death", "hurt", "step" -> {
-+                    // The baby variant supplies volume 1 and pitch 0.5 before the native pitch increase.
-+                    return new SoundEvents.Sound("mob.baby_chicken." + chickenEvent, 1F, 1F, 1F, 1F);
-+                }
++        if (baby || "minecraft:chicken".equals(entity)) {
++            final SoundEvents.Sound variant = babySound(entity, fallback != null ? fallback : event);
++            if (variant != null) {
++                sound = variant;
 +            }
 +        }
-+        if (!baby && "ambient.baby".equals(event)) {
++        if (!baby && "ambient.baby".equals(event) && !"minecraft:chicken".equals(entity)) {
 +            return sound;
 +        }
 +        return new SoundEvents.Sound(sound.name(), sound.volume().min(), sound.volume().max(), sound.pitch().min() + 0.5F, sound.pitch().max() + 0.5F);
++    }
++
++    // Stock query.is_baby variants use their own ranges before the level event raises pitch.
++    private static SoundEvents.Sound babySound(final String entity, final String event) {
++        final boolean common = "ambient".equals(event) || "hurt".equals(event) || "death".equals(event);
++        final boolean step = "step".equals(event);
++        final boolean supported = switch (entity) {
++            case "minecraft:cat", "minecraft:horse" -> common;
++            case "minecraft:pig", "minecraft:chicken", "minecraft:wolf" -> common || step;
++            case "minecraft:nautilus" -> common || "ambient.in.water".equals(event) || "hurt.in.water".equals(event) || "death.in.water".equals(event);
++            default -> false;
++        };
++        if (!supported) {
++            return null;
++        }
++        final boolean wolf = "minecraft:wolf".equals(entity);
++        final boolean nautilus = "minecraft:nautilus".equals(entity);
++        final String sample = wolf && "ambient".equals(event) ? "bark" : event;
++        final float volume = switch (entity) {
++            case "minecraft:nautilus" -> 3F;
++            case "minecraft:pig" -> step ? 0.3F : "ambient".equals(event) ? 0.5F : 1F;
++            default -> 1F;
++        };
++        final float pitch = nautilus || wolf && (step || "hurt".equals(event)) ? 1F : 0.5F;
++        return new SoundEvents.Sound("mob.baby_" + Key.stripMinecraftNamespace(entity) + "." + sample, volume, volume, pitch, pitch);
 +    }
 +
      private WorldEffectPackets() {
@@ -70,10 +101,10 @@ index 8015457032d83a86059e73bf475d154ad267b02b..d6516f206e9b8cf7ee1cc83aa0d69e88
  
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BabySoundEventsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BabySoundEventsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a8b75e340968848b4e20dcc81cd687ac5f6caad
+index 0000000000000000000000000000000000000000..f2ee05af9d7114807952c4de31b33e2f0156f9cb
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BabySoundEventsTest.java
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,81 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -102,6 +133,27 @@ index 0000000000000000000000000000000000000000..8a8b75e340968848b4e20dcc81cd687a
 +import static org.junit.jupiter.api.Assertions.assertNull;
 +
 +class BabySoundEventsTest {
++
++    @Test
++    void babyActorsSelectTheirOwnDamageSoundsBeforeThePitchIncrease() {
++        final var adult = new SoundEvents.Sound("mob.wolf.hurt", 1F, 1F, 0.8F, 1.2F);
++        final var events = Map.of(
++                "hurt", Map.of("minecraft:wolf", adult),
++                "death", Map.of("minecraft:wolf", new SoundEvents.Sound("mob.wolf.death", 1F, 1F, 1F, 1F)),
++                "hurt.in.water", Map.of("minecraft:nautilus", new SoundEvents.Sound("mob.nautilus.hurt.in.water", 1F, 1F, 1F, 1F))
++        );
++
++        final var hurt = WorldEffectPackets.entitySound(events, "hurt", "minecraft:wolf", true);
++        assertEquals("mob.baby_wolf.hurt", hurt.name());
++        assertEquals(1.5F, hurt.pitch().min());
++        final var death = WorldEffectPackets.entitySound(events, "death.baby", "minecraft:wolf", true);
++        assertEquals("mob.baby_wolf.death", death.name());
++        assertEquals(1F, death.pitch().max());
++        final var water = WorldEffectPackets.entitySound(events, "hurt.in.water", "minecraft:nautilus", true);
++        assertEquals("mob.baby_nautilus.hurt.in.water", water.name());
++        assertEquals(3F, water.volume().min());
++        assertEquals(adult, WorldEffectPackets.entitySound(events, "hurt", "minecraft:wolf", false));
++    }
 +
 +    @Test
 +    void explicitBabyEventsPreferTheirOwnSampleAndRaisePitchOnlyOnce() {
