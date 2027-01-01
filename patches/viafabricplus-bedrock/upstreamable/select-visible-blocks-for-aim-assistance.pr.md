@@ -26,7 +26,9 @@ The first input after a target disappears can still differ.
 
 With Show Debug Render enabled, a private Java replay kept the target
 marker and attack on the same three of seven attempts. The Java selector
-matched Bedrock 1.26.70.3 in 256 controlled cases with up to four actors.
+matched Bedrock 1.26.70.3 in 256 cases with up to four actors and
+480 cases with up to 64 actors, including tied scores. The larger cases
+used supplied actor positions and scratch storage for the native sort.
 The replay used an edited packet flag. Live debug rendering still needs
 a comparison.
 

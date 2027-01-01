@@ -83,6 +83,15 @@ AimDebugRanking316 and the Java selector agreed on the winner in
 modes. Keep the two scan halves active in either mode. This covers
 target selection only. Debug visualization is separate.
 
+For groups larger than sixteen, debug sorting can reorder tied
+scores. Bedrock 1.26.70.3 partitions around the median of the
+first, middle and last scores at 0x1416c61c0. With seventeen tied
+actors, REA AimDebugCrowd316 selected the last actor in debug and
+the first otherwise. Follow the partitions containing the minimum
+and retain the first minimum in the final slice. If the sort depth
+limit is reached, preserve the best score without emulating heap
+tie order.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockActorAim.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockActorAim.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..00fc540781d6f64be9a71e421f3bcbfe24e835fb
@@ -268,10 +277,10 @@ index 0000000000000000000000000000000000000000..10841c9ef0ec4ccf610982d935b25138
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelection.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelection.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5bf5fb562829ba9d602336484bead3c6bd10de9
+index 0000000000000000000000000000000000000000..eef3137bb6c9d8484ff1eaf18ea6025055d2c331
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelection.java
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,349 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -316,6 +325,7 @@ index 0000000000000000000000000000000000000000..b5bf5fb562829ba9d602336484bead3c
 +import net.pistonmaster.stackanvil.camera.CameraAimAssistFrustum;
 +import net.pistonmaster.stackanvil.camera.CameraAimAssistTargeting;
 +import net.pistonmaster.stackanvil.camera.CameraAimAssistTargeting.Candidate;
++import net.pistonmaster.stackanvil.camera.CameraAimAssistTargeting.Selection;
 +import net.pistonmaster.stackanvil.camera.CameraPose.Vector;
 +import net.pistonmaster.stackanvil.camera.CameraRaycast.Box;
 +import net.raphimc.viabedrock.api.model.CameraAimAssistClientState;
@@ -325,6 +335,8 @@ index 0000000000000000000000000000000000000000..b5bf5fb562829ba9d602336484bead3c
 +import net.raphimc.viabedrock.protocol.model.CameraAimAssistRegistry.Settings;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +
++import java.util.ArrayList;
++import java.util.Collections;
 +import java.util.List;
 +import java.util.Objects;
 +
@@ -435,7 +447,7 @@ index 0000000000000000000000000000000000000000..b5bf5fb562829ba9d602336484bead3c
 +        }
 +        // A mode change only reorders hits. The next frustum may still be missing its lower half.
 +        this.settings = next;
-+        if (this.completed != null) this.target = this.completed.reselect(next.distanceMode());
++        if (this.completed != null) this.target = this.completed.reselect(next.distanceMode(), next.debug());
 +    }
 +
 +    void clear() {
@@ -483,31 +495,68 @@ index 0000000000000000000000000000000000000000..b5bf5fb562829ba9d602336484bead3c
 +        if (visible == null) return;
 +        final var actors = BedrockActorAim.candidates(player, level, view, this.exclusionPreset, this.frustum, this.world);
 +        this.completed = new Completed(connection.viaFabricPlus$getUserConnection(), this.frustum, visible, actors);
-+        this.target = this.completed.select(this.settings.distanceMode());
++        this.target = this.completed.select(this.settings.distanceMode(), this.settings.debug());
 +    }
 +
 +    record Completed(UserConnection user, CameraAimAssistFrustum frustum, List<Candidate<CameraAimAssistBlocks.Target>> blocks,
 +                     List<Candidate<BedrockActorAim.Actor>> actors) {
-+        Target reselect(final boolean distanceMode) {
++        Target reselect(final boolean distanceMode, final boolean debug) {
 +            final var live = actors.stream().filter(candidate -> Target.bound(candidate.identity())).toList();
-+            return new Completed(user, frustum, blocks, live).select(distanceMode);
++            return new Completed(user, frustum, blocks, live).select(distanceMode, debug);
 +        }
 +
-+        Target select(final boolean distanceMode) {
++        Target select(final boolean distanceMode, final boolean debug) {
 +            final int mode = distanceMode ? 1 : 0;
-+            final var block = CameraAimAssistTargeting.select(frustum.origin(), frustum.direction(), mode, blocks);
-+            final var actor = CameraAimAssistTargeting.select(frustum.origin(), frustum.direction(), mode, actors);
-+            if (actor != null && (block == null || actor.score() < block.score())) {
-+                final var pos = actor.position();
-+                return new Target(user, new Position3f(pos.x(), pos.y(), pos.z()), actor.identity(), null, null);
++            final var selected = debug && blocks.size() + actors.size() > 16 ? debugWinner(mode) : minimum(mode);
++            if (selected == null) return null;
++            final Vector point = selected.position();
++            if (selected.identity() instanceof BedrockActorAim.Actor actor) {
++                return new Target(user, new Position3f(point.x(), point.y(), point.z()), actor, null, null);
 +            }
-+            if (block == null) return null;
-+            final Vector point = block.position();
-+            final var cell = block.identity().hit().cell();
-+            final var face = block.identity().points().stream().filter(p -> p.position().equals(point)).findFirst().orElseThrow().face();
++            final var block = (CameraAimAssistBlocks.Target) selected.identity();
++            final var cell = block.hit().cell();
++            final var face = block.points().stream().filter(p -> p.position().equals(point)).findFirst().orElseThrow().face();
 +            final var hit = new BlockHitResult(new Vec3(point.x(), point.y(), point.z()), Direction.values()[face],
 +                    new BlockPos(cell.x(), cell.y(), cell.z()), false);
-+            return new Target(user, new Position3f(point.x(), point.y(), point.z()), null, hit, block.identity().hit());
++            return new Target(user, new Position3f(point.x(), point.y(), point.z()), null, hit, block.hit());
++        }
++
++        private Selection<?> minimum(final int mode) {
++            final var block = CameraAimAssistTargeting.select(frustum.origin(), frustum.direction(), mode, blocks);
++            final var actor = CameraAimAssistTargeting.select(frustum.origin(), frustum.direction(), mode, actors);
++            return actor != null && (block == null || actor.score() < block.score()) ? actor : block;
++        }
++
++        private Selection<?> debugWinner(final int mode) {
++            final List<Selection<?>> scores = new ArrayList<>(blocks.size() + actors.size());
++            for (final var group : List.of(blocks, actors)) {
++                for (final var candidate : group) {
++                    final var best = CameraAimAssistTargeting.select(frustum.origin(), frustum.direction(), mode, List.of(candidate));
++                    if (best != null) scores.add(best);
++                }
++            }
++            // Native debug sorting swaps equal scores. Only the left partition can supply the first hit.
++            int end = scores.size();
++            int depth = 2 * (31 - Integer.numberOfLeadingZeros(end));
++            while (end > 16 && depth-- > 0) {
++                final float first = scores.getFirst().score();
++                final float last = scores.get(end - 1).score();
++                final float pivot = Math.clamp(scores.get(end / 2).score(), Math.min(first, last), Math.max(first, last));
++                int left = 0;
++                int right = end - 1;
++                while (true) {
++                    while (scores.get(left).score() < pivot) left++;
++                    while (scores.get(right).score() > pivot) right--;
++                    if (left >= right) break;
++                    Collections.swap(scores, left++, right--);
++                }
++                end = left;
++            }
++            Selection<?> winner = null;
++            for (int i = 0; i < end; i++) {
++                if (winner == null || scores.get(i).score() < winner.score()) winner = scores.get(i);
++            }
++            return winner;
 +        }
 +    }
 +
@@ -2652,10 +2701,10 @@ index 0000000000000000000000000000000000000000..12534a159d496714656c3dbdf5566d05
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelectionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelectionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9b8437728eb9c66639703ccc1c723d7e06fc6b20
+index 0000000000000000000000000000000000000000..faadb0ceed52b70548b1754710995384a82009ba
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockAimSelectionTest.java
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,272 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2712,6 +2761,7 @@ index 0000000000000000000000000000000000000000..9b8437728eb9c66639703ccc1c723d7e
 +import net.pistonmaster.stackanvil.camera.CameraRaycast.Box;
 +import org.junit.jupiter.api.Test;
 +
++import java.util.ArrayList;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.UUID;
@@ -2723,6 +2773,21 @@ index 0000000000000000000000000000000000000000..9b8437728eb9c66639703ccc1c723d7e
 +import static org.mockito.Mockito.*;
 +
 +class BedrockAimSelectionTest {
++    @Test
++    void debugSortingChangesWhichEquidistantActorReceivesTheHitAboveSixteenCandidates() {
++        final var frustum = CameraAimAssistFrustum.create(new Vector(0, 0, 0), new Vector(0, 0, 1), 60, 40, 6);
++        final var actors = new ArrayList<Candidate<BedrockActorAim.Actor>>();
++        for (int i = 0; i < 17; i++) {
++            final var actor = new BedrockActorAim.Actor(i, UUID.randomUUID(), UUID.randomUUID());
++            actors.add(new Candidate<>(actor, List.of(new Vector(i % 2 == 0 ? -1 : 1, 0, 3)), 1F));
++        }
++        final var small = new BedrockAimSelection.Completed(null, frustum, List.of(), actors.subList(0, 16));
++        final var crowd = new BedrockAimSelection.Completed(null, frustum, List.of(), actors);
++        assertEquals(actors.getFirst().identity(), small.select(false, true).actor());
++        assertEquals(actors.getFirst().identity(), crowd.select(false, false).actor());
++        assertEquals(actors.getLast().identity(), crowd.select(false, true).actor());
++    }
++
 +    @Test
 +    void debugRenderingStillSelectsTheCenteredActorAfterBothScanHalves() throws Exception {
 +        SharedConstants.tryDetectVersion();
@@ -2809,18 +2874,18 @@ index 0000000000000000000000000000000000000000..9b8437728eb9c66639703ccc1c723d7e
 +        final var floor = new Floor();
 +        assertNull(aim.capture(1, frustum, false, floor));
 +        final var angle = new BedrockAimSelection.Completed(null, frustum, aim.capture(2, frustum, false, floor), List.of());
-+        assertEquals(new Vec3(.5, 110, 4.5), angle.select(false).block().getLocation());
-+        assertTrue(angle.select(false).remainsSelectable(floor));
++        assertEquals(new Vec3(.5, 110, 4.5), angle.select(false, false).block().getLocation());
++        assertTrue(angle.select(false, false).remainsSelectable(floor));
 +        aim.capture(3, frustum, false, floor);
 +        final var distance = new BedrockAimSelection.Completed(null, frustum, aim.capture(4, frustum, false, floor), List.of());
-+        assertEquals(new Vec3(.5, 110, 2.5), distance.select(true).block().getLocation());
++        assertEquals(new Vec3(.5, 110, 2.5), distance.select(true, false).block().getLocation());
 +        floor.excluded = true;
-+        assertFalse(distance.select(true).remainsSelectable(floor));
++        assertFalse(distance.select(true, false).remainsSelectable(floor));
 +        floor.excluded = false;
 +        floor.removed = true;
-+        assertFalse(distance.select(true).remainsSelectable(floor));
++        assertFalse(distance.select(true, false).remainsSelectable(floor));
 +        aim.capture(5, frustum, false, floor);
-+        assertNull(new BedrockAimSelection.Completed(null, frustum, aim.capture(6, frustum, false, floor), List.of()).select(true));
++        assertNull(new BedrockAimSelection.Completed(null, frustum, aim.capture(6, frustum, false, floor), List.of()).select(true, false));
 +    }
 +
 +    @Test
@@ -2834,7 +2899,7 @@ index 0000000000000000000000000000000000000000..9b8437728eb9c66639703ccc1c723d7e
 +        final var floor = new Floor();
 +        aim.capture(1, frustum, false, floor);
 +        final var hits = new BedrockAimSelection.Completed(null, frustum, aim.capture(2, frustum, false, floor), candidates);
-+        final var actor = hits.select(false);
++        final var actor = hits.select(false, false);
 +        assertEquals(cow, actor.actor());
 +        assertEquals(110.65F, actor.point().y(), .00001F);
 +
@@ -2842,11 +2907,11 @@ index 0000000000000000000000000000000000000000..9b8437728eb9c66639703ccc1c723d7e
 +        try (var camera = mockStatic(BedrockCameraAimAssist.class)) {
 +            camera.when(() -> BedrockCameraAimAssist.binding(cow.uuid())).thenReturn(
 +                    new Binding(1, cow.uuid(), cow.lifetime(), 8, 0, 0, 1, false));
-+            assertEquals(cow, hits.reselect(false).actor());
++            assertEquals(cow, hits.reselect(false, false).actor());
 +            camera.when(() -> BedrockCameraAimAssist.binding(cow.uuid())).thenReturn(null);
-+            assertEquals(new BlockPos(0, 109, 4), hits.reselect(false).block().getBlockPos());
++            assertEquals(new BlockPos(0, 109, 4), hits.reselect(false, false).block().getBlockPos());
 +        }
-+        final var block = hits.select(true);
++        final var block = hits.select(true, false);
 +        assertEquals(new BlockPos(0, 109, 2), block.block().getBlockPos());
 +        assertEquals(Direction.UP, block.block().getDirection());
 +    }
@@ -2889,11 +2954,11 @@ index 0000000000000000000000000000000000000000..9b8437728eb9c66639703ccc1c723d7e
 +                new Vector(0, -.1391731F, .9902681F), 60, 40, 6);
 +        final var aim = new BedrockAimSelection();
 +        aim.capture(1, frustum, true, world);
-+        final var hit = new BedrockAimSelection.Completed(null, frustum, aim.capture(2, frustum, true, world), List.of()).select(false);
++        final var hit = new BedrockAimSelection.Completed(null, frustum, aim.capture(2, frustum, true, world), List.of()).select(false, false);
 +        assertEquals(water, hit.block().getBlockPos());
 +        assertEquals(110F, hit.point().y());
 +        aim.capture(3, frustum, false, world);
-+        assertNull(new BedrockAimSelection.Completed(null, frustum, aim.capture(4, frustum, false, world), List.of()).select(false));
++        assertNull(new BedrockAimSelection.Completed(null, frustum, aim.capture(4, frustum, false, world), List.of()).select(false, false));
 +    }
 +
 +    private static final class Floor implements CameraAimAssistBlocks.World {
