@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 08:27:50 +0100
+Subject: [PATCH] feat(particles): accept world particle bursts with motion and
+ scale
+
+Advertise the optional burst channel alongside native playback.
+Reuse the individual server effect and its standard fallback for
+each copy. Keep the existing renderer limits and world checks.
+
+Bedrock 1.26.70.3 adds the supplied initial velocity at 0x143859fa6
+and multiplies the interpolated billboard size at 0x14385d0c6.
+Apply these inputs to manual server particles, leaving ordinary
+emitter requests and resource-authored speeds intact.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 405419dc3fb36e903c3f6b7a2c4fcd871431f0d3..7acc224e27990f7b1487ccfb95faa6cd0c7652db 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -72,6 +72,7 @@ import com.viaversion.viafabricplus.bedrock.render.CustomEntityRenderStore;
+ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+ import com.viaversion.viafabricplus.bedrock.appearance.SoundPlaybackPayload;
+ import com.viaversion.viafabricplus.bedrock.appearance.NativeParticlePlaybackPayload;
++import com.viaversion.viafabricplus.bedrock.appearance.NativeParticleBurstPayload;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockSquidInk;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockServerParticles;
+ import com.viaversion.viafabricplus.bedrock.appearance.NativeBlockIdentifiersPayload;
+@@ -307,9 +308,14 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         BedrockSquidInk.register();
+         OptionalPayload.register(NativeParticlePlaybackPayload.TYPE, NativeParticlePlaybackPayload.CODEC,
+                 NativeParticlePlaybackPayload.class, FeelFeature.NATIVE_PARTICLES::enabled);
++        OptionalPayload.register(NativeParticleBurstPayload.TYPE, NativeParticleBurstPayload.CODEC,
++                NativeParticleBurstPayload.class, FeelFeature.NATIVE_PARTICLES::enabled);
+         FeelFeature.NATIVE_PARTICLES.onInit((listener, client) ->
+             ClientPlayNetworking.registerReceiver(NativeParticlePlaybackPayload.TYPE,
+                 (payload, context) -> BedrockServerParticles.accept(payload.message())));
++        FeelFeature.NATIVE_PARTICLES.onInit((listener, client) ->
++            ClientPlayNetworking.registerReceiver(NativeParticleBurstPayload.TYPE,
++                (payload, context) -> BedrockServerParticles.accept(payload.message())));
+         PayloadTypeRegistry.serverboundPlay().register(RawInputPayload.TYPE, RawInputPayload.CODEC);
+         BedrockItemUse.register();
+         BedrockActorUse.register();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEffect.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEffect.java
+index 654defbd8d9f99f3dbfd55192c01e31c306ee612..449bac36b2d73f519e0ab180d41ff389dc77b6bb 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEffect.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEffect.java
+@@ -194,6 +194,8 @@ final class BedrockParticleEffect {
+         private final Vector3f currentOrigin = new Vector3f(), previousOrigin = new Vector3f(), inheritedVelocity = new Vector3f();
+         private BedrockParticleAttachment.Matrix renderMatrix;
+         private boolean serverParticle;
++        private Vector3f serverVelocity;
++        private float serverScale = 1F;
+         private boolean firstUpdate = true, hadAttachment, absolute, attached, contextValid = true;
+         private float remainder, cachedRate, distance, clockAge, clockDelta;
+         private int maximum, emitted;
+@@ -220,6 +222,14 @@ final class BedrockParticleEffect {
+             this.environment.evaluate(creation, 0);
+         }
+ 
++        void requestServerParticle(final Vector3f velocity, final float scale) {
++            this.requestServerParticle();
++            if (this.serverParticle) {
++                this.serverVelocity = velocity;
++                this.serverScale = scale;
++            }
++        }
++
+         void requestServerParticle() {
+             this.serverParticle = rates.size() == 1 && rates.getFirst().kind == ParticleComponents.RateKind.MANUAL;
+         }
+@@ -254,7 +264,9 @@ final class BedrockParticleEffect {
+             this.clockDelta = seconds;
+             final int requested = frame.emitting() ? this.automaticRequests(seconds) : 0;
+             EmitterBatch.emit(requested, this.maximum, this.particles.size(), available, () -> {
+-                final Particle particle = new Particle(this.environment, this.random, attachment, this.inheritedVelocity, new Vector3f(), new Vector3f());
++                final Particle particle = new Particle(this.environment, this.random, attachment, this.inheritedVelocity,
++                        new Vector3f(), this.serverVelocity == null ? new Vector3f() : this.serverVelocity);
++                particle.scale = this.serverScale;
+                 this.addParticle(particle);
+                 this.event(particleEvents.creation(), particle);
+                 this.emitted++;
+@@ -446,6 +458,7 @@ final class BedrockParticleEffect {
+         private float delta, rotation, rotationRate, previousRotation;
+         private final Vector3f previousPosition = new Vector3f(), previousFacing = new Vector3f();
+         private boolean hadDynamics;
++        private float scale = 1F;
+         private View appearance, previousAppearance;
+         private MolangColor color, previousColor;
+ 
+@@ -569,8 +582,8 @@ final class BedrockParticleEffect {
+                     ? BedrockParticleInterpolation.position(this.previousPosition, this.position, frame.motionAlpha())
+                     : new Vector3f(this.position);
+             return new Visual(matrix.position(position),
+-                    BedrockParticleInterpolation.blend(this.previousAppearance.width, view.width, alpha),
+-                    BedrockParticleInterpolation.blend(this.previousAppearance.height, view.height, alpha),
++                    BedrockParticleInterpolation.blend(this.previousAppearance.width, view.width, alpha) * this.scale,
++                    BedrockParticleInterpolation.blend(this.previousAppearance.height, view.height, alpha) * this.scale,
+                     this.hadDynamics ? BedrockParticleInterpolation.blend(this.previousRotation, this.rotation, frame.motionAlpha()) : this.rotation,
+                     view.u0, view.v0, view.u1, view.v1, packed, billboard.mode,
+                     BedrockParticleFacing.direction(matrix, this.hadDynamics
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
+index 98ceeee235ca6b346078f8790d179a887d9ee1bb..469563a7039570b39cff611ab68fae34ce078795 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
+@@ -56,6 +56,7 @@ import java.awt.image.BufferedImage;
+ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import net.raphimc.viabedrock.api.model.NativeParticlePlaybackMessage;
++import net.raphimc.viabedrock.api.model.NativeParticleBurstMessage;
+ import net.raphimc.viabedrock.api.util.Fnv1;
+ import java.util.ArrayList;
+ import java.util.HashMap;
+@@ -95,15 +96,16 @@ public final class BedrockParticlePlayback {
+     }
+ 
+     static CompletableFuture<Boolean> playServer(final BedrockResourceLibrary resources, final NativeParticlePlaybackMessage message,
++                                                 final NativeParticleBurstMessage burst,
+                                                  final BedrockMolang environment, final Vec3 origin,
+                                                  final Supplier<BedrockParticleAttachment> attachment) {
+-        return play(resources, message.effect().identifier(), environment, null, origin, attachment, message);
++        return play(resources, message.effect().identifier(), environment, null, origin, attachment, new ServerRequest(message, burst));
+     }
+ 
+     private static CompletableFuture<Boolean> play(final BedrockResourceLibrary resources, final String event,
+                                                    final BedrockMolang environment, final BedrockMolang.Program initialization,
+                                                    final Vec3 origin, final Supplier<BedrockParticleAttachment> attachment,
+-                                                   final NativeParticlePlaybackMessage serverRequest) {
++                                                   final ServerRequest serverRequest) {
+         if (!FeelFeature.NATIVE_PARTICLES.enabled()) return CompletableFuture.completedFuture(false);
+         final Minecraft minecraft = Minecraft.getInstance();
+         if (minecraft.level == null || EMITTERS.size() >= 512) return CompletableFuture.completedFuture(false);
+@@ -148,7 +150,7 @@ public final class BedrockParticlePlayback {
+     private static boolean start(final Key key, final Loaded loaded, final BedrockMolang environment,
+                               final BedrockMolang.Program initialization, final BedrockParticleAttachment.Matrix transform,
+                               final Supplier<BedrockParticleAttachment> attachment, final int depth,
+-                              final BedrockParticleEvents.Request manual, final Playing parent, final NativeParticlePlaybackMessage serverRequest) {
++                              final BedrockParticleEvents.Request manual, final Playing parent, final ServerRequest serverRequest) {
+         final Minecraft minecraft = Minecraft.getInstance();
+         if (minecraft.level == null || depth > 16) return false;
+         Playing created = null;
+@@ -156,7 +158,7 @@ public final class BedrockParticlePlayback {
+             final var sampledAttachment = attachment == null ? null : attachment.get();
+             if (!valid(transform.origin()) || attachment != null && sampledAttachment == null) return false;
+             if ("atlas.terrain".equals(loaded.effect.texture) && "minecraft:block_destruct".equals(key.event)) {
+-                final var state = serverRequest == null ? null : BedrockServerParticles.terrainState(serverRequest, minecraft.level.registryAccess());
++                final var state = serverRequest == null ? null : BedrockServerParticles.terrainState(serverRequest.message(), minecraft.level.registryAccess());
+                 final var surface = BedrockParticleSurface.support(minecraft.level, transform.origin(), state);
+                 if (surface == BedrockParticleSurface.EMPTY) return false;
+                 surface.bind(environment);
+@@ -172,7 +174,14 @@ public final class BedrockParticlePlayback {
+             if (playing == null) return false;
+             playing.emitter.queryContext(sampledAttachment, minecraft.gameRenderer.mainCamera().position());
+             if (parent != null) playing.emitter.initialize(initialization);
+-            if (serverRequest != null) playing.emitter.requestServerParticle();
++            if (serverRequest != null) {
++                final var burst = serverRequest.burst();
++                if (burst == null) playing.emitter.requestServerParticle();
++                else {
++                    final var velocity = burst.velocity();
++                    playing.emitter.requestServerParticle(new Vector3f(velocity.x(), velocity.y(), velocity.z()), burst.scale());
++                }
++            }
+             if (manual != null) playing.emitter.emit(manual.position(), manual.velocity(), available());
+             return true;
+         } catch (RuntimeException invalid) {
+@@ -435,6 +444,8 @@ public final class BedrockParticlePlayback {
+         private long nativeHash() { return Fnv1.fnv1_64(this.event.getBytes(StandardCharsets.UTF_8)); }
+     }
+     private record Rendering(Identifier texture, RenderType type, long bytes) {}
++    private record ServerRequest(NativeParticlePlaybackMessage message, NativeParticleBurstMessage burst) {}
++
+     private record Loaded(BedrockParticleEffect effect, Optional<Rendering> rendering) {}
+     private static final class Playing {
+         final Key key;
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerParticles.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerParticles.java
+index 9187c96e54c5ea32bd9fc4602f51ba1c16cb3181..45e60dc066d2fd1e1578f190591d00a05d62e2b3 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerParticles.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerParticles.java
+@@ -42,6 +42,7 @@ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.phys.Vec3;
+ import net.minecraft.server.packs.resources.ResourceManager;
+ import net.raphimc.viabedrock.api.model.NativeParticlePlaybackMessage;
++import net.raphimc.viabedrock.api.model.NativeParticleBurstMessage;
+ import net.raphimc.viabedrock.api.model.NativeFishingEvent;
+ import net.raphimc.viabedrock.api.model.NativeParticleRange;
+ import net.raphimc.viabedrock.api.model.MolangVariables;
+@@ -158,9 +159,19 @@ public final class BedrockServerParticles {
+         }
+     }
+ 
++    public static void accept(final NativeParticleBurstMessage burst) {
++        final Minecraft minecraft = Minecraft.getInstance();
++        if (!minecraft.isSameThread()) { minecraft.execute(() -> accept(burst)); return; }
++        for (int i = 0; i < burst.copies(); i++) accept(burst.particle(), burst);
++    }
++
+     public static void accept(final NativeParticlePlaybackMessage message) {
++        accept(message, null);
++    }
++
++    private static void accept(final NativeParticlePlaybackMessage message, final NativeParticleBurstMessage burst) {
+         final Minecraft minecraft = Minecraft.getInstance();
+-        if (!minecraft.isSameThread()) { minecraft.execute(() -> accept(message)); return; }
++        if (!minecraft.isSameThread()) { minecraft.execute(() -> accept(message, burst)); return; }
+         final ClientLevel level = minecraft.level;
+         if (level == null) return;
+         final Supplier<BedrockParticleAttachment> attachment;
+@@ -186,7 +197,7 @@ public final class BedrockServerParticles {
+         try {
+             final var environment = new BedrockMolang();
+             environment.variables(message.variables());
+-            BedrockParticlePlayback.playServer(BedrockServerResources.library(), message, environment,
++            BedrockParticlePlayback.playServer(BedrockServerResources.library(), message, burst, environment,
+                     origin, attachment).whenComplete((started, error) -> minecraft.execute(() -> {
+                 if (minecraft.level == level && (error != null || !Boolean.TRUE.equals(started))) fallback(message, level);
+             }));
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeParticleBurstPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeParticleBurstPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c01b1b746f365ced358c879b4670673a11571a76
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeParticleBurstPayload.java
+@@ -0,0 +1,38 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.NativeParticleBurstMessage;
++
++public record NativeParticleBurstPayload(NativeParticleBurstMessage message) implements CustomPacketPayload {
++    public static final Type<NativeParticleBurstPayload> TYPE = new Type<>(Identifier.parse(NativeParticleBurstMessage.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, NativeParticleBurstPayload> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> NativeParticleBurstMessage.TYPE.write(buffer, payload.message),
++            buffer -> new NativeParticleBurstPayload(NativeParticleBurstMessage.TYPE.read(buffer)));
++
++    @Override
++    public Type<NativeParticleBurstPayload> type() { return TYPE; }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEventsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEventsTest.java
+index 80f4378dd5ef7e27a5a1925abded0f7476d00f10..599d564c995e8288cc12320666f730c1d198fa72 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEventsTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleEventsTest.java
+@@ -28,6 +28,7 @@ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
+ import net.minecraft.world.phys.Vec3;
+ import org.joml.Matrix4f;
++import net.pistonmaster.stackanvil.particles.BedrockParticleInterpolation;
+ import org.joml.Vector3f;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+@@ -198,6 +199,23 @@ final class BedrockParticleEventsTest {
+         }
+     }
+ 
++    @Test
++    void serverMotionAddsToAuthoredSpeedAndScalesBothBillboardAxes() throws Exception {
++        final var document = manual();
++        components(document).add("minecraft:particle_initial_speed", JsonParser.parseString("[1,0,0]"));
++        components(document).add("minecraft:particle_appearance_billboard", json("""
++                {"size":[0.25,0.5]}"""));
++        final var emitter = BedrockParticleEffect.read(document).emitter(new BedrockMolang(), new Random(2), Vec3.ZERO);
++        emitter.requestServerParticle(new Vector3f(1, 2, -1), 2.5F);
++        emitter.advance(50_000_000, 10, null, (x, y, z) -> List.of());
++        final var particle = emitter.visuals(new BedrockParticleInterpolation.Frame(true, false, true, 1F, 1F)).getFirst();
++        assertEquals(0.1F, particle.position().x(), 0.00001F);
++        assertEquals(0.1F, particle.position().y(), 0.00001F);
++        assertEquals(-0.05F, particle.position().z(), 0.00001F);
++        assertEquals(0.625F, particle.width());
++        assertEquals(1.25F, particle.height());
++    }
++
+     @Test
+     void serverRequestEmitsOnceAndReleasesEvenAPermanentManualEmitter() throws Exception {
+         final var document = manual();

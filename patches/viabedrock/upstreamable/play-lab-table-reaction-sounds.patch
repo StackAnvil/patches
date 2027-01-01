@@ -23,8 +23,7 @@ through named particle playback before the sounds.
 Resolve the secondary bursts through the type bindings set up
 at 0x143824a70 and the lava case at 0x14382acb8. The lookup at
 0x14382c3a9 uses zero velocity and scale one except for smoke.
-Include smoke with zero motion and default scale. Moving smoke,
-scaled smoke and the editor remain separate.
+Use default scale for stationary smoke.
 
 Fertilizer requests 500 type 21 particles with the dirt runtime
 ID at 0x146526800. All sampled points lie in the cell above the
@@ -34,6 +33,74 @@ unit velocity and zero radius. Keep those per-emitter parameters
 for native packs and batch the identical Java block fragments
 when the client only supports standard particles.
 
+For smoke, the numeric particle dispatcher at 0x14382c3d4 converts
+motion to blocks per second and treats data as a percentage, with
+zero selecting 100 percent. At 0x143859fa6 the emitter adds that
+motion to its sample. At 0x14385d0c6 it multiplies the billboard
+dimensions by the interpolated scale. Send these parameters to
+clients advertising the burst extension. The same extension lets
+one fertilizer message carry 500 independent emitter requests.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeParticleBurstMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeParticleBurstMessage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b6100115c9608b03979a66413b4e65e8dd9ee11
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeParticleBurstMessage.java
+@@ -0,0 +1,54 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++/** World emitters with a shared fallback, initial velocity and billboard scale. */
++public record NativeParticleBurstMessage(NativeParticlePlaybackMessage particle, Position3f velocity, float scale, int copies) {
++
++    public static final String CHANNEL = "viabedrock:particle_burst";
++    public static final Type<NativeParticleBurstMessage> TYPE = new Type<>(NativeParticleBurstMessage.class) {
++        @Override
++        public NativeParticleBurstMessage read(final ByteBuf buffer) {
++            final int copies = Types.VAR_INT.readPrimitive(buffer);
++            final Position3f velocity = BedrockTypes.POSITION_3F.read(buffer);
++            final float scale = buffer.readFloat();
++            return new NativeParticleBurstMessage(NativeParticlePlaybackMessage.TYPE.read(buffer), velocity, scale, copies);
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final NativeParticleBurstMessage value) {
++            Types.VAR_INT.writePrimitive(buffer, value.copies);
++            BedrockTypes.POSITION_3F.write(buffer, value.velocity);
++            buffer.writeFloat(value.scale);
++            NativeParticlePlaybackMessage.TYPE.write(buffer, value.particle);
++        }
++    };
++
++    public NativeParticleBurstMessage {
++        if (copies < 1 || copies > 500 || !velocity.isFinite() || !Float.isFinite(scale) || scale <= 0F || particle.actor() != null) {
++            throw new IllegalArgumentException("Invalid world particle burst");
++        }
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 index f2164a31979df1f385744644b350b172e69899b2..408b61cdb2f844a7eb3438ea48b3724a076765bc 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
@@ -48,10 +115,10 @@ index f2164a31979df1f385744644b350b172e69899b2..408b61cdb2f844a7eb3438ea48b3724a
              }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/LabTableParticles.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/LabTableParticles.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bb736304641fbefd4cf6d333ae7dac3b055d147f
+index 0000000000000000000000000000000000000000..3a9c9a9023e17677dee34bdda77798de82716a2f
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/LabTableParticles.java
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,118 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -152,6 +219,23 @@ index 0000000000000000000000000000000000000000..bb736304641fbefd4cf6d333ae7dac3b
 +        return random.nextFloat() * (extent * 2F) - extent;
 +    }
 +
++    record Smoke(Position3f position, Position3f velocity, float scale) {
++
++        static Smoke sample(final Position3f source, final boolean large, final RandomGenerator random) {
++            final float radius = large ? 0.75F : 1F;
++            final float height = large ? 0.25F : 1F;
++            final float speed = large ? 0.1F : 0.025F;
++            final float x = symmetric(random, radius);
++            final float dx = symmetric(random, speed);
++            final float y = random.nextFloat() * height;
++            final float dy = random.nextFloat() * speed;
++            final float z = symmetric(random, radius);
++            final float dz = symmetric(random, speed);
++            final float scale = large ? random.nextInt(100, 300) * 0.01F : 1F;
++            return new Smoke(source.add(x, y, z), new Position3f(dx, dy, dz), scale);
++        }
++    }
++
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
 index 192b4fbaeb610d7edef4798792a82fc01f443a64..a415b03274e21c8be33ec82d4ad1968ef7e293e1 100644
@@ -166,10 +250,18 @@ index 192b4fbaeb610d7edef4798792a82fc01f443a64..a415b03274e21c8be33ec82d4ad1968e
          protocol.cancelClientbound(ClientboundBedrockPackets.CODE_BUILDER); // Not relevant (Education Edition)
          protocol.cancelClientbound(ClientboundBedrockPackets.EDU_URI_RESOURCE); // Not relevant (Education Edition)
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..6f3c64e00ed6dccf5c24bb08113726b49db357a1 100644
+index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..f9b37a375a070730df290c09141b7ef3fecb4942 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-@@ -53,6 +53,8 @@ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+@@ -43,6 +43,7 @@ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.util.MathUtil;
+ import net.raphimc.viabedrock.protocol.model.SpawnParticleEffect;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.api.model.NativeParticleBurstMessage;
+ import net.raphimc.viabedrock.api.model.NativeParticlePlaybackMessage;
+ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.api.util.TextUtil;
+@@ -53,6 +54,8 @@ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
  import net.raphimc.viabedrock.protocol.data.enums.Direction;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.LevelEvent;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.NoteBlockInstrument;
@@ -178,7 +270,7 @@ index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..6f3c64e00ed6dccf5c24bb08113726b4
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.ParticleType;
  import net.raphimc.viabedrock.protocol.data.enums.java.GameEventType;
  import net.raphimc.viabedrock.protocol.data.enums.java.PositionSourceType;
-@@ -95,7 +97,89 @@ public final class WorldEffectPackets {
+@@ -95,7 +98,124 @@ public final class WorldEffectPackets {
      // Java's mace sends this power with its smash attack level event; Bedrock's event carries no count.
      private static final int SMASH_ATTACK_PARTICLE_POWER = 750;
  
@@ -216,6 +308,9 @@ index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..6f3c64e00ed6dccf5c24bb08113726b4
 +    private static void sendLabParticles(final UserConnection user, final LabTableReactionType reaction, final Position3f source, final int dimension) {
 +        if (reaction != LabTableReactionType.Fertilizer) {
 +            LabTableParticles.emit(reaction, source, dimension, ThreadLocalRandom.current(), effect -> sendLabParticle(user, effect));
++            if (reaction == LabTableReactionType.Bleach || reaction == LabTableReactionType.MiscLargeSmoke) {
++                sendLabSmoke(user, source, dimension, reaction == LabTableReactionType.MiscLargeSmoke);
++            }
 +            return;
 +        }
 +
@@ -234,12 +329,44 @@ index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..6f3c64e00ed6dccf5c24bb08113726b4
 +
 +        // Each native terrain emitter sees intensity one. Raising it changes pack expressions.
 +        final var fallback = new BedrockMappingData.JavaParticle(dirt, 0F, 0F, 0F, 0F, 1);
++        if (user.get(ChannelStorage.class).hasChannel(NativeParticleBurstMessage.CHANNEL)) {
++            sendParticleBurst(user, effect, fallback, Position3f.ZERO, 1F, LabTableParticles.FERTILIZER_COUNT);
++            return;
++        }
 +        for (int i = 0; i < LabTableParticles.FERTILIZER_COUNT; i++) {
 +            final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.LEVEL_PARTICLES, user);
 +            PacketFactory.writeJavaLevelParticles(packet, effect.position(), fallback);
 +            writeNativeParticle(packet, effect, effect.position(), null, true);
 +            packet.send(BedrockProtocol.class);
 +        }
++    }
++
++    private static void sendLabSmoke(final UserConnection user, final Position3f source, final int dimension, final boolean large) {
++        final boolean nativeBurst = user.get(ChannelStorage.class).hasChannel(NativeParticleBurstMessage.CHANNEL);
++        final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get(large ? "minecraft:large_smoke" : "minecraft:smoke"));
++        for (int i = 0; i < 75; i++) {
++            final var smoke = LabTableParticles.Smoke.sample(source, large, ThreadLocalRandom.current());
++            final Position3f velocity = smoke.velocity();
++            final var fallback = new BedrockMappingData.JavaParticle(particle, velocity.x(), velocity.y(), velocity.z(), 1F, 0);
++            if (nativeBurst) {
++                final var effect = new SpawnParticleEffect(dimension, SpawnParticleEffect.WORLD, smoke.position(), "minecraft:basic_smoke_particle", null);
++                // Numeric particles use blocks per tick. The emitter consumes blocks per second.
++                final Position3f speed = new Position3f(velocity.x() * 20F, velocity.y() * 20F, velocity.z() * 20F);
++                sendParticleBurst(user, effect, fallback, speed, smoke.scale(), 1);
++            } else {
++                PacketFactory.sendJavaLevelParticles(user, smoke.position(), fallback);
++            }
++        }
++    }
++
++    private static void sendParticleBurst(final UserConnection user, final SpawnParticleEffect effect, final BedrockMappingData.JavaParticle fallback,
++                                          final Position3f velocity, final float scale, final int copies) {
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.LEVEL_PARTICLES, user);
++        PacketFactory.writeJavaLevelParticles(packet, effect.position(), fallback);
++        final var message = nativeParticle(packet, effect, effect.position(), null, true);
++        packet.write(Types.STRING, NativeParticleBurstMessage.CHANNEL);
++        packet.write(NativeParticleBurstMessage.TYPE, new NativeParticleBurstMessage(message, velocity, scale, copies));
++        packet.send(BedrockProtocol.class);
 +    }
 +
 +    private static void sendLabParticle(final UserConnection user, final SpawnParticleEffect effect) {
@@ -268,6 +395,30 @@ index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..6f3c64e00ed6dccf5c24bb08113726b4
          protocol.registerClientbound(ClientboundBedrockPackets.RECORD_STARTED, null, WorldEffectPackets::recordStarted);
          protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_SOUND_DATA, null, wrapper -> {
              final SoundUpdate update;
+@@ -987,6 +1107,13 @@ public final class WorldEffectPackets {
+ 
+     private static void writeNativeParticle(final PacketWrapper wrapper, final SpawnParticleEffect effect, final Position3f position,
+                                             final Entity actor, final boolean hasFallback) {
++        final var message = nativeParticle(wrapper, effect, position, actor, hasFallback);
++        wrapper.write(Types.STRING, NativeParticlePlaybackMessage.CHANNEL);
++        wrapper.write(NativeParticlePlaybackMessage.TYPE, message);
++    }
++
++    private static NativeParticlePlaybackMessage nativeParticle(final PacketWrapper wrapper, final SpawnParticleEffect effect, final Position3f position,
++                                                                final Entity actor, final boolean hasFallback) {
+         final byte[] fallback;
+         final var buffer = Unpooled.buffer();
+         try {
+@@ -1004,8 +1131,7 @@ public final class WorldEffectPackets {
+         final var binding = actor == null ? null : new NativeParticlePlaybackMessage.Actor(actor.javaId(), actor.javaUuid());
+         wrapper.clearPacket();
+         wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
+-        wrapper.write(Types.STRING, NativeParticlePlaybackMessage.CHANNEL);
+-        wrapper.write(NativeParticlePlaybackMessage.TYPE, new NativeParticlePlaybackMessage(effect, position, binding, fallback));
++        return new NativeParticlePlaybackMessage(effect, position, binding, fallback);
+     }
+ 
+     private static void recordStarted(final PacketWrapper wrapper) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 index 7f44e482e242871fd8639b8bed9c4043a9b2f832..fda59eaa343a19d7968814169a12317df66b3115 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
@@ -457,10 +608,10 @@ index acdcea8b3bbfb6eaf015fb68d47488b3b62be010..34c68f6f4486a511198d78566b4e8c54
              when(this.user.get(InventoryTransactionRewriter.class)).thenReturn(mock(InventoryTransactionRewriter.class));
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/LabTableParticlesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/LabTableParticlesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3ff39594223ba37edac4bae378f063470fac6a03
+index 0000000000000000000000000000000000000000..5e19cb3ae564617fd29239261cae761b37d7c43c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/LabTableParticlesTest.java
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,84 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -496,6 +647,19 @@ index 0000000000000000000000000000000000000000..3ff39594223ba37edac4bae378f06347
 +import static org.mockito.Mockito.when;
 +
 +final class LabTableParticlesTest {
++
++    @Test
++    void largeSmokeDrawsItsOwnMotionAndSizeAfterSamplingThePosition() {
++        final Random random = mock(Random.class);
++        when(random.nextFloat()).thenReturn(0F, 0.75F, 0.5F, 0.25F, 0.5F, 0F);
++        when(random.nextInt(100, 300)).thenReturn(275);
++        final var smoke = LabTableParticles.Smoke.sample(Position3f.ZERO, true, random);
++        assertEquals(new Position3f(-0.75F, 0.125F, 0F), smoke.position());
++        assertEquals(0.05F, smoke.velocity().x(), 0.00001F);
++        assertEquals(0.025F, smoke.velocity().y());
++        assertEquals(-0.1F, smoke.velocity().z());
++        assertEquals(2.75F, smoke.scale());
++    }
 +
 +    @Test
 +    void fertilizerSnapsToTheCellAboveTheTableWithoutExtraSpread() throws IOException {
