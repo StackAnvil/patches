@@ -14,10 +14,10 @@ public abstract class MixinNativeSound {
         NativeSoundAudit.level(event, position);
     }
 
-    @Inject(method = "start", at = @At("TAIL"), require = 0)
+    @Inject(method = "start", at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/audio/Channel;play()V", shift = At.Shift.AFTER), require = 0)
     private static void started(@Coerce Object state, @Coerce Object handle, @Coerce Object channel,
-                                @Coerce Object sound, @Coerce Object position, @Coerce Object engine,
-                                @Coerce Object request, CallbackInfo callback) {
+                                String event, @Coerce Object sound, @Coerce Object position,
+                                @Coerce Object engine, @Coerce Object request, CallbackInfo callback) {
         NativeSoundAudit.started(sound, position);
     }
 }
