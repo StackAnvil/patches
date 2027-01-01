@@ -37,6 +37,18 @@ Show a local save error with the first affected page and the byte
 limit. A live Java edit on BDS 1.26.71.1 confirmed that restoring
 the book alone made a rejected save look successful until reopening.
 
+Java 26.4.1 BookEditScreen.saveChanges calls eraseEmptyTrailingPages
+before sending the edit. Bedrock 1.26.70.3 book_screen.json shows
+photos independently of text. Restore empty captions through the
+last photo or hidden filtered page so a text edit cannot send a
+DeletePage for content that Java omitted. Keep intentional caption
+changes and any intervening blank pages in place.
+
+The Bedrock page writer at 0x1444ed070 stores filteredPhotoname
+separately. Keep either photo name and compare the selected text
+after resolving it. A plain text page after the last hidden page
+can still be deleted.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 index ec80eea33ba92ee6c61fa8d124dbc6f209d1faaa..d76bfd8ce324dc0acb98c950b9cbef6acec366ed 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
@@ -58,7 +70,7 @@ index ec80eea33ba92ee6c61fa8d124dbc6f209d1faaa..d76bfd8ce324dc0acb98c950b9cbef6a
                      inventoryContainer.getSelectedHotbarSlot(), usedItem, itemIdentifier);
              if (transaction == null) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 13923d073341dbacdf0030ee8544010043b209b1..6e6fc36b673c8153b81db997a0f9b32869415048 100644
+index 13923d073341dbacdf0030ee8544010043b209b1..b3fd97fc94ccd6f778892337fafa2d1ee6a6c33f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -18,6 +18,8 @@
@@ -140,7 +152,7 @@ index 13923d073341dbacdf0030ee8544010043b209b1..6e6fc36b673c8153b81db997a0f9b328
          protocol.registerServerbound(ServerboundPackets26_3.SET_CARRIED_ITEM, ServerboundBedrockPackets.MOB_EQUIPMENT, wrapper -> {
              final short slot = wrapper.read(Types.SHORT); // slot
              wrapper.user().get(InventoryTracker.class).getInventoryContainer().setSelectedHotbarSlot((byte) slot, wrapper); // slot
-@@ -574,6 +616,78 @@ public final class InventoryPackets {
+@@ -574,6 +616,94 @@ public final class InventoryPackets {
          });
      }
  
@@ -152,10 +164,26 @@ index 13923d073341dbacdf0030ee8544010043b209b1..6e6fc36b673c8153b81db997a0f9b328
 +        final var translator = user.get(ResourcePackStorage.class).getTexts().lookup();
 +        final ClientSettingsStorage settings = user.get(ClientSettingsStorage.class);
 +        final boolean filtered = settings != null && settings.textFiltering();
++        // Java removes trailing empty strings before saving. Keep the positions of photos
++        // and filtered pages the editor could not show, even when their captions were cleared.
++        int pageCount = pages.size();
++        for (int index = visibleCount - 1; index >= pages.size(); index--) {
++            if (!(original.get(index) instanceof CompoundTag page)) {
++                continue;
++            }
++            final var content = ItemDataRewriter.bookPage(page, translator);
++            final boolean hiddenText = (filtered ? content.get() : content.raw()).isEmpty()
++                    && (!page.getString("text", "").isEmpty() || !page.getString("filteredText", "").isEmpty());
++            if (hiddenText || !page.getString("photoname", "").isEmpty() || !page.getString("filteredPhotoname", "").isEmpty()) {
++                pageCount = index + 1;
++                break;
++            }
++        }
 +        // A later invalid page must not leave the server with a partially saved book.
 +        final List<PacketWrapper> edits = new ArrayList<>();
 +        final ListTag<CompoundTag> updated = new ListTag<>(CompoundTag.class);
-+        for (int index = 0; index < pages.size(); index++) {
++        for (int index = 0; index < pageCount; index++) {
++            final String submitted = index < pages.size() ? pages.get(index) : "";
 +            final boolean replace = index < visibleCount;
 +            final Tag existing = replace ? original.get(index) : null;
 +            final CompoundTag page = existing instanceof CompoundTag content ? content : new CompoundTag();
@@ -163,12 +191,12 @@ index 13923d073341dbacdf0030ee8544010043b209b1..6e6fc36b673c8153b81db997a0f9b328
 +            final var content = ItemDataRewriter.bookPage(page, translator);
 +            final String text = filtered ? content.get() : content.raw();
 +            final String visible = ItemDataRewriter.writablePageText(text);
-+            if (replace && pages.get(index).equals(visible)) {
++            if (replace && submitted.equals(visible)) {
 +                continue;
 +            }
 +
 +            // The Java editor only returns the visible prefix. Preserve the rest of the page and its photo.
-+            final String edited = pages.get(index) + text.substring(visible.length());
++            final String edited = submitted + text.substring(visible.length());
 +            final String photo = page.getString("photoname", "");
 +            if (ByteBufUtil.utf8Bytes(edited) > MAX_BOOK_EDIT_STRING_BYTES || ByteBufUtil.utf8Bytes(photo) > MAX_BOOK_EDIT_STRING_BYTES) {
 +                PacketFactory.sendJavaSystemChat(user, TextUtil.stringToNbt("Book not saved. Page " + (index + 1)
@@ -195,7 +223,7 @@ index 13923d073341dbacdf0030ee8544010043b209b1..6e6fc36b673c8153b81db997a0f9b328
 +                updated.add(page);
 +            }
 +        }
-+        for (int index = visibleCount - 1; index >= pages.size(); index--) {
++        for (int index = visibleCount - 1; index >= pageCount; index--) {
 +            final PacketWrapper edit = PacketWrapper.create(ServerboundBedrockPackets.BOOK_EDIT, user);
 +            edit.write(BedrockTypes.VAR_INT, slot);
 +            edit.write(Types.UNSIGNED_BYTE, (short) 2); // delete page
@@ -221,10 +249,10 @@ index 13923d073341dbacdf0030ee8544010043b209b1..6e6fc36b673c8153b81db997a0f9b328
              for (String line : BedrockTextUtils.split(text, "\n")) {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d2391a87a598df184f9b5d0dccd12b196435a015
+index 0000000000000000000000000000000000000000..a86916acc0b3d83c553f556bcb1cd292a99b0c2d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,250 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -278,6 +306,53 @@ index 0000000000000000000000000000000000000000..d2391a87a598df184f9b5d0dccd12b19
 +import static org.mockito.Mockito.*;
 +
 +class BookEditPacketTest {
++
++    @Test
++    void savingKeepsTrailingPhotosWithFilteredNamesOnly() throws Exception {
++        final CompoundTag page = new CompoundTag();
++        page.putString("filteredPhotoname", "landmark");
++        final CompoundTag tag = new CompoundTag();
++        tag.put("pages", new ListTag<>(List.of(page)));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++        assertTrue(save(book, true).isEmpty());
++        final ListTag<?> pages = (ListTag<?>) book.tag().get("pages");
++        assertEquals("landmark", ((CompoundTag) pages.get(0)).getString("filteredPhotoname"));
++    }
++
++    @Test
++    void trimmingTrailingTextKeepsPhotosInTheirOriginalPositions() throws Exception {
++        final CompoundTag first = new CompoundTag();
++        first.putString("text", "Original");
++        final CompoundTag caption = new CompoundTag();
++        caption.putString("text", "Cleared");
++        caption.putString("photoname", "map");
++        final CompoundTag photo = new CompoundTag();
++        photo.putString("text", "");
++        photo.putString("photoname", "landmark");
++        final CompoundTag tag = new CompoundTag();
++        final CompoundTag removed = new CompoundTag();
++        removed.putString("text", "Remove me");
++        tag.put("pages", new ListTag<>(List.of(first, caption, new CompoundTag(), photo, removed)));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++        assertEquals(List.of(new Edit(0, "Revised", ""), new Edit(1, "", "map"), new Edit(4, null, null)),
++                save(book, false, "Revised"));
++        final ListTag<?> pages = (ListTag<?>) book.tag().get("pages");
++        assertEquals("landmark", ((CompoundTag) pages.get(3)).getString("photoname"));
++        assertTrue(save(book, false, "Revised").isEmpty());
++    }
++
++    @Test
++    void savingPreservesTrailingPagesHiddenByTheFilter() throws Exception {
++        final CompoundTag page = new CompoundTag();
++        page.putString("text", "Hidden");
++        page.putString("filteredText", "");
++        final CompoundTag tag = new CompoundTag();
++        tag.put("pages", new ListTag<>(List.of(page)));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++        assertTrue(save(book, true).isEmpty());
++        final ListTag<?> pages = (ListTag<?>) book.tag().get("pages");
++        assertEquals("Hidden", ((CompoundTag) pages.get(0)).getString("text"));
++    }
 +
 +    @Test
 +    void savingVisiblePagesKeepsHiddenTextAndBedrockPhotosAcrossEdits() throws Exception {
@@ -377,6 +452,10 @@ index 0000000000000000000000000000000000000000..d2391a87a598df184f9b5d0dccd12b19
 +                final var edit = spy(new PacketWrapperImpl(ServerboundBedrockPackets.BOOK_EDIT, null, user));
 +                doAnswer(send -> {
 +                    assertEquals(2, edit.get(BedrockTypes.VAR_INT, 0));
++                    if (edit.get(Types.UNSIGNED_BYTE, 0) == 2) {
++                        sent.add(new Edit(edit.get(BedrockTypes.VAR_INT, 1), null, null));
++                        return null;
++                    }
 +                    assertEquals((short) 0, edit.get(Types.UNSIGNED_BYTE, 0));
 +                    sent.add(new Edit(edit.get(BedrockTypes.VAR_INT, 1),
 +                            edit.get(BedrockTypes.STRING, 0), edit.get(BedrockTypes.STRING, 1)));
