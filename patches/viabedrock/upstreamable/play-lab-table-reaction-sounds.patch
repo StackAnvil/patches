@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 07:58:51 +0100
+Subject: [PATCH] feat(world): play lab table reaction sounds
+
+Handle protocol 2259 LabTable updates for a matching block and
+block actor. Keep each reaction with its world and stop it when
+the table is reset, replaced or unloaded.
+
+Bedrock 1.26.70.3 builds a client reaction at 0x146522610. The
+tick at 0x1464e8660 runs start actions at zero, then completion
+actions at 20. The sound action at 0x146526af0 uses the top center
+of the block and data -1. Send these events through normal level
+sound translation in factory order, including the final product
+sound. Particle actions and the interactive editor remain separate.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index f2164a31979df1f385744644b350b172e69899b2..408b61cdb2f844a7eb3438ea48b3724a076765bc 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -934,6 +934,7 @@ public final class ClientPlayerPackets {
+             if (!wrapper.user().get(SimulationTimer.class).isFrozen()) {
+                 entityTracker.tick();
+                 if (clientPlayer.isInitiallySpawned()) {
++                    WorldEffectPackets.tickLabTables(wrapper.user());
+                     animateBorderBlocks(wrapper.user(), clientPlayer);
+                 }
+             }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+index 192b4fbaeb610d7edef4798792a82fc01f443a64..a415b03274e21c8be33ec82d4ad1968ef7e293e1 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+@@ -31,7 +31,6 @@ public final class UnhandledPackets {
+         protocol.cancelClientbound(ClientboundBedrockPackets.GRAPHICS_OVERRIDE_PARAMETER); // Vibrant Visuals parameters have no Java renderer
+         protocol.cancelClientbound(ClientboundBedrockPackets.CAMERA); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.PHOTO_TRANSFER); // Not relevant (Education Edition)
+-        protocol.cancelClientbound(ClientboundBedrockPackets.LAB_TABLE); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.EDUCATION_SETTINGS); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.CODE_BUILDER); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.EDU_URI_RESOURCE); // Not relevant (Education Edition)
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..dd4e2fa31088622faa488796216460f8f86c0d38 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -53,6 +53,8 @@ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+ import net.raphimc.viabedrock.protocol.data.enums.Direction;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.LevelEvent;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.NoteBlockInstrument;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.LabTablePacketPayload_Type;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.LabTableReactionType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ParticleType;
+ import net.raphimc.viabedrock.protocol.data.enums.java.GameEventType;
+ import net.raphimc.viabedrock.protocol.data.enums.java.PositionSourceType;
+@@ -95,7 +97,48 @@ public final class WorldEffectPackets {
+     // Java's mace sends this power with its smash attack level event; Bedrock's event carries no count.
+     private static final int SMASH_ATTACK_PARTICLE_POWER = 750;
+ 
++    static void labTable(final PacketWrapper wrapper) {
++        wrapper.cancel();
++        final LabTablePacketPayload_Type type;
++        final BlockPosition position;
++        final LabTableReactionType reaction;
++        try {
++            type = LabTablePacketPayload_Type.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
++            position = wrapper.read(BedrockTypes.BLOCK_POSITION);
++            reaction = LabTableReactionType.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
++            if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                return;
++            }
++        } catch (final InformativeException | IllegalArgumentException malformed) {
++            return;
++        }
++        final ChunkTracker chunks = wrapper.user().get(ChunkTracker.class);
++        if (chunks != null) {
++            chunks.labTableReactions().update(chunks, wrapper.user().get(BlockStateRewriter.class), position, type, reaction);
++        }
++    }
++
++    static void tickLabTables(final UserConnection user) {
++        final ChunkTracker chunks = user.get(ChunkTracker.class);
++        if (chunks == null) {
++            return;
++        }
++        chunks.labTableReactions().tick(chunks, user.get(BlockStateRewriter.class), (event, position) -> {
++            final PacketWrapper packet = PacketWrapper.create(ClientboundBedrockPackets.LEVEL_SOUND_EVENT, user);
++            packet.write(BedrockTypes.STRING, event);
++            packet.write(BedrockTypes.POSITION_3F, position);
++            packet.write(BedrockTypes.VAR_INT, -1);
++            packet.write(BedrockTypes.STRING, "");
++            packet.write(Types.BOOLEAN, false);
++            packet.write(Types.BOOLEAN, false);
++            packet.write(BedrockTypes.LONG_LE, -1L);
++            packet.write(BedrockTypes.OPTIONAL_POSITION_3F, null);
++            packet.send(BedrockProtocol.class, false);
++        });
++    }
++
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.LAB_TABLE, null, WorldEffectPackets::labTable);
+         protocol.registerClientbound(ClientboundBedrockPackets.RECORD_STARTED, null, WorldEffectPackets::recordStarted);
+         protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_SOUND_DATA, null, wrapper -> {
+             final SoundUpdate update;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+index 7f44e482e242871fd8639b8bed9c4043a9b2f832..fda59eaa343a19d7968814169a12317df66b3115 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+@@ -103,6 +103,7 @@ public class ChunkTracker extends StoredObject {
+     private final Set<Integer> nativeBlockNames = new HashSet<>();
+ 
+     private final Dimension dimension;
++    private final LabTableReactions labTableReactions = new LabTableReactions();
+     private final int minY;
+     private final int worldHeight;
+     private final boolean skyLight;
+@@ -212,14 +213,21 @@ public class ChunkTracker extends StoredObject {
+             }
+         }
+         final long chunkKey = ChunkPosition.chunkKey(chunk.getX(), chunk.getZ());
+-        this.chunks.put(chunkKey, chunk);
++        if (this.chunks.put(chunkKey, chunk) != null) {
++            this.labTableReactions.forgetChunk(chunk.getX(), chunk.getZ());
++        }
+         this.javaBlockStateCache.remove(chunkKey);
+         this.secondaryWaterCache.remove(chunkKey);
+ 
+         return chunk;
+     }
+ 
++    public LabTableReactions labTableReactions() {
++        return this.labTableReactions;
++    }
++
+     public void unloadChunk(final ChunkPosition chunkPos) {
++        this.labTableReactions.forgetChunk(chunkPos.chunkX(), chunkPos.chunkZ());
+         final long chunkKey = chunkPos.chunkKey();
+         this.chunks.remove(chunkKey);
+         this.subChunkRequests.forget(position -> position.chunkX == chunkPos.chunkX()
+@@ -661,6 +669,9 @@ public class ChunkTracker extends StoredObject {
+         }
+ 
+         final boolean stateChanged = prevBlockState != blockState;
++        if (layer == 0 && stateChanged) {
++            this.labTableReactions.forget(blockPosition);
++        }
+         if (stateChanged) {
+             if (layer <= 1 && this.nativeBlocksEnabled()) {
+                 this.sendNativeBlocks(new NativeBlockIdentifiers.Update(this.dimension.ordinal(), blockPosition, layer, blockState));
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/LabTableReactions.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/LabTableReactions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..29a95b0a0bfdf62ca2238e5a0299ab99113dd222
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/LabTableReactions.java
+@@ -0,0 +1,114 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.LabTablePacketPayload_Type;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.LabTableReactionType;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.function.BiConsumer;
++
++public final class LabTableReactions {
++
++    private final Map<BlockPosition, Reaction> active = new HashMap<>();
++
++    public void update(final ChunkTracker chunks, final BlockStateRewriter blocks, final BlockPosition position,
++                       final LabTablePacketPayload_Type type, final LabTableReactionType reaction) {
++        if (type == LabTablePacketPayload_Type.Reset) {
++            this.active.remove(position);
++        } else if (type == LabTablePacketPayload_Type.StartReaction) {
++            if (reaction == null || !isLabTable(chunks, blocks, position)) {
++                this.active.remove(position);
++                return;
++            }
++            this.active.put(position, new Reaction(reaction));
++        }
++    }
++
++    private static boolean isLabTable(final ChunkTracker chunks, final BlockStateRewriter blocks, final BlockPosition position) {
++        final BedrockBlockEntity actor = chunks.getBlockEntity(position);
++        if (actor == null || !"LabTable".equals(actor.tag().getString("id"))) {
++            return false;
++        }
++        final var states = blocks.validBlockStates("minecraft:lab_table");
++        return states != null && states.contains(chunks.getBlockState(position));
++    }
++
++    void forgetChunk(final int x, final int z) {
++        this.active.keySet().removeIf(position -> position.x() >> 4 == x && position.z() >> 4 == z);
++    }
++
++    void forget(final BlockPosition position) {
++        this.active.remove(position);
++    }
++
++    public void tick(final ChunkTracker chunks, final BlockStateRewriter blocks, final BiConsumer<String, Position3f> play) {
++        if (this.active.isEmpty()) {
++            return;
++        }
++        final var entries = this.active.entrySet().iterator();
++        while (entries.hasNext()) {
++            final var entry = entries.next();
++            final BlockPosition position = entry.getKey();
++            final Reaction reaction = entry.getValue();
++            if (!isLabTable(chunks, blocks, position)) {
++                entries.remove();
++            } else if (reaction.age++ == 20) {
++                // The first actor update runs the start actions at age zero.
++                entries.remove();
++                final Position3f source = new Position3f(position.x() + 0.5F, position.y() + 1F, position.z() + 0.5F);
++                for (String sound : sounds(reaction.type)) {
++                    play.accept("lt.reaction." + sound, source);
++                }
++                play.accept("lt.reaction.product", source);
++            }
++        }
++    }
++
++    private static List<String> sounds(final LabTableReactionType type) {
++        return switch (type) {
++            case None -> List.of();
++            case IceBomb -> List.of("icebomb");
++            case Bleach -> List.of("bleach");
++            case ElephantToothpaste -> List.of("epaste", "epaste2");
++            case Fertilizer -> List.of("fertilizer");
++            case HeatBlock, MiscSmoke, MiscLargeSmoke -> List.of("fireball");
++            case MagnesiumSalts -> List.of("mgsalt", "fireball");
++            case MiscFire -> List.of("miscfire", "fire");
++            case MiscExplosion -> List.of("miscexplosion", "fire");
++            case MiscLava -> List.of("fire");
++            case MiscMystical -> List.of("miscmystical", "miscmystical2");
++        };
++    }
++
++    private static final class Reaction {
++        private final LabTableReactionType type;
++        private int age;
++
++        private Reaction(final LabTableReactionType type) {
++            this.type = type;
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
+index acdcea8b3bbfb6eaf015fb68d47488b3b62be010..34c68f6f4486a511198d78566b4e8c542151a302 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
+@@ -74,6 +74,7 @@ import net.raphimc.viabedrock.protocol.storage.NativeSkinStorage;
+ import net.raphimc.viabedrock.protocol.storage.HudVisibilityStorage;
+ import net.raphimc.viabedrock.protocol.storage.CameraEffectsStorage;
+ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.storage.LabTableReactions;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+@@ -1156,6 +1157,7 @@ class CompletedFramePositionTest {
+             when(this.user.get(HudVisibilityStorage.class)).thenReturn(mock(HudVisibilityStorage.class));
+             when(this.user.get(CameraEffectsStorage.class)).thenReturn(mock(CameraEffectsStorage.class));
+             when(this.user.get(ChunkTracker.class)).thenReturn(this.chunks);
++            when(this.chunks.labTableReactions()).thenReturn(new LabTableReactions());
+             when(this.user.get(GameSessionStorage.class)).thenReturn(mock(GameSessionStorage.class));
+             when(this.user.get(InventoryTracker.class)).thenReturn(this.inventory);
+             when(this.user.get(InventoryTransactionRewriter.class)).thenReturn(mock(InventoryTransactionRewriter.class));
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/LabTableReactionsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/LabTableReactionsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5bc8b4f4b7d4cd665e2aa78f72042511bae13f56
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/LabTableReactionsTest.java
+@@ -0,0 +1,110 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.libs.fastutil.ints.IntLinkedOpenHashSet;
++import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.LabTablePacketPayload_Type;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.LabTableReactionType;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++final class LabTableReactionsTest {
++
++    private final ChunkTracker chunks = mock(ChunkTracker.class);
++    private final BlockStateRewriter blocks = mock(BlockStateRewriter.class);
++    private final LabTableReactions reactions = new LabTableReactions();
++    private final List<String> sounds = new ArrayList<>();
++    private final BlockPosition table = new BlockPosition(-17, -8, 15);
++
++    @Test
++    void replacementRestartsTheDelayAndOnlyTheLastReactionSoundsAtTheTable() {
++        this.place(this.table, "LabTable");
++        this.start(this.table, LabTableReactionType.Bleach);
++        this.tick(19);
++        this.start(this.table, LabTableReactionType.MagnesiumSalts);
++        this.tick(20);
++        assertTrue(this.sounds.isEmpty());
++        this.tick(1);
++        assertEquals(List.of("lt.reaction.mgsalt", "lt.reaction.fireball", "lt.reaction.product"), this.sounds);
++        this.tick(25);
++        assertEquals(3, this.sounds.size());
++    }
++
++    @Test
++    void resetAndChunkRemovalCancelOnlyTheAddressedTables() {
++        final BlockPosition reset = new BlockPosition(-18, -8, 15);
++        final BlockPosition unloaded = new BlockPosition(-16, -8, 15);
++        for (BlockPosition position : List.of(this.table, reset, unloaded)) {
++            this.place(position, "LabTable");
++            this.start(position, LabTableReactionType.IceBomb);
++        }
++        this.tick(20);
++        this.reactions.update(this.chunks, this.blocks, reset, LabTablePacketPayload_Type.Reset, null);
++        this.reactions.forgetChunk(-1, 0);
++        this.tick(1);
++        assertEquals(List.of("lt.reaction.icebomb", "lt.reaction.product"), this.sounds);
++    }
++
++    @Test
++    void wrongActorAndReplacedBlockCannotPlayAfterTheTableReturns() {
++        this.place(this.table, "Chest");
++        this.start(this.table, LabTableReactionType.IceBomb);
++        this.place(this.table, "LabTable");
++        this.tick(21);
++        this.start(this.table, LabTableReactionType.IceBomb);
++        when(this.chunks.getBlockState(this.table)).thenReturn(0);
++        this.tick(1);
++        this.place(this.table, "LabTable");
++        this.tick(21);
++        assertTrue(this.sounds.isEmpty());
++    }
++
++    private void place(final BlockPosition position, final String id) {
++        final CompoundTag tag = new CompoundTag();
++        tag.putString("id", id);
++        when(this.chunks.getBlockEntity(position)).thenReturn(new BedrockBlockEntity(position, tag));
++        when(this.chunks.getBlockState(position)).thenReturn(42);
++        when(this.blocks.validBlockStates("minecraft:lab_table")).thenReturn(new IntLinkedOpenHashSet(new int[]{42}));
++    }
++
++    private void start(final BlockPosition position, final LabTableReactionType type) {
++        this.reactions.update(this.chunks, this.blocks, position, LabTablePacketPayload_Type.StartReaction, type);
++    }
++
++    private void tick(final int count) {
++        for (int i = 0; i < count; i++) {
++            this.reactions.tick(this.chunks, this.blocks, (sound, source) -> {
++                assertEquals(new Position3f(-16.5F, -7F, 15.5F), source);
++                this.sounds.add(sound);
++            });
++        }
++    }
++
++}
