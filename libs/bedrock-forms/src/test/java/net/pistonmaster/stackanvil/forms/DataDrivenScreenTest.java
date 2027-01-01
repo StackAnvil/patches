@@ -49,6 +49,28 @@ final class DataDrivenScreenTest {
     }
 
     @Test
+    void fragmentsPreserveTextOrderAndRelativeButtonActionsWithoutOpeningUnknownComponents() {
+        var screens = new DataDrivenScreen(List.of(pack("""
+                [{"component":"Context","attribs":{"data":{"$path":"$.menu.box"}},"children":[
+                  {"children":[
+                    {"text":"Choose an item"},
+                    {"children":[{"component":"Form.Button","attribs":{"label":"Buy","onClick":{"$relativePath":"$.buy.action"}}}]}
+                  ]},
+                  {"component":"Unknown","children":[{"component":"Form.Button","attribs":{"label":"Hidden"}}]},
+                  {"component":"Form.Button","attribs":{"label":"Cancel"}}
+                ]}]
+                """)));
+
+        var controls = screens.resolve("menu", null, new FormDataStore()::get, text -> text).controls();
+        assertEquals(3, controls.size());
+        assertEquals("Choose an item", assertInstanceOf(DataDrivenScreen.Text.class, controls.getFirst()).text());
+        var buy = assertInstanceOf(DataDrivenScreen.Button.class, controls.get(1));
+        assertEquals("Buy", buy.label());
+        assertEquals(new DataDrivenScreen.Binding("menu", "box", "buy"), buy.action());
+        assertEquals("Cancel", assertInstanceOf(DataDrivenScreen.Button.class, controls.getLast()).label());
+    }
+
+    @Test
     void malformedPathsCannotRedirectAnActionOrHideLaterControls() {
         var screens = new DataDrivenScreen(List.of(pack("""
                 [{"component":"minecraft:context","attribs":{"data":{"$path":"$.menu.box"}},"children":[

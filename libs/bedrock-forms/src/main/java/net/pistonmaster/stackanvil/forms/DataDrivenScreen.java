@@ -235,6 +235,20 @@ public class DataDrivenScreen {
                 return;
             }
             final JsonObject node = element.getAsJsonObject();
+            final JsonArray children = node.has("children") && node.get("children").isJsonArray()
+                    ? node.getAsJsonArray("children") : new JsonArray();
+            // The 1.26.70.3 OreUI renderer also accepts literal text and groups without a component.
+            if (!node.has("component")) {
+                if (node.has("text") && !node.get("text").isJsonNull()) {
+                    final String literal = stringMember(node, "text");
+                    if (literal != null && !literal.isEmpty()) {
+                        this.add(new Text(literal, false, ""));
+                    }
+                } else {
+                    this.children(children, context, depth);
+                }
+                return;
+            }
             final String component = stringMember(node, "component");
             if (component == null) {
                 return;
@@ -243,8 +257,6 @@ public class DataDrivenScreen {
             final boolean inline = component.startsWith("minecraft:form.") || component.equals("minecraft:primitive_checkbox");
             final JsonObject attribs = inline ? node : node.has("attribs") && node.get("attribs").isJsonObject()
                     ? node.getAsJsonObject("attribs") : new JsonObject();
-            final JsonArray children = node.has("children") && node.get("children").isJsonArray()
-                    ? node.getAsJsonArray("children") : new JsonArray();
             switch (component) {
                 case "Context", "minecraft:context" -> this.children(children, this.path(attribs.get("data"), context), depth);
                 case "Context.List", "minecraft:context_list" -> {
