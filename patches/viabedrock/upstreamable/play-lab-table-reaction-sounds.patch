@@ -24,7 +24,15 @@ Resolve the secondary bursts through the type bindings set up
 at 0x143824a70 and the lava case at 0x14382acb8. The lookup at
 0x14382c3a9 uses zero velocity and scale one except for smoke.
 Include smoke with zero motion and default scale. Moving smoke,
-scaled smoke, fertilizer terrain and the editor remain separate.
+scaled smoke and the editor remain separate.
+
+Fertilizer requests 500 type 21 particles with the dirt runtime
+ID at 0x146526800. All sampled points lie in the cell above the
+table. At 0x14382b147 the client resolves that block state and
+centers a terrain emitter in the sampled cell with unit intensity,
+unit velocity and zero radius. Keep those per-emitter parameters
+for native packs and batch the identical Java block fragments
+when the client only supports standard particles.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 index f2164a31979df1f385744644b350b172e69899b2..408b61cdb2f844a7eb3438ea48b3724a076765bc 100644
@@ -40,10 +48,10 @@ index f2164a31979df1f385744644b350b172e69899b2..408b61cdb2f844a7eb3438ea48b3724a
              }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/LabTableParticles.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/LabTableParticles.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..43d6d214a3f0abd4b2599792c05d8931cea0b4eb
+index 0000000000000000000000000000000000000000..bb736304641fbefd4cf6d333ae7dac3b055d147f
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/LabTableParticles.java
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,101 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -73,9 +81,22 @@ index 0000000000000000000000000000000000000000..43d6d214a3f0abd4b2599792c05d8931
 +
 +record LabTableParticles(String identifier, int count, float radius, float height, float horizontalSpeed, float verticalSpeed, Integer data) {
 +
++    static final int FERTILIZER_COUNT = 500;
++
 +    // Numeric events without motion overrides use the emitter's own variables.
 +    private LabTableParticles(final String identifier, final int count, final float radius, final float height) {
 +        this(identifier, count, radius, height, 0F, 0F, null);
++    }
++
++    static SpawnParticleEffect fertilizer(final Position3f source, final int dimension) {
++        // Terrain snaps every sample within the 0.35 by 0.1 by 0.35 spread to the same cell center.
++        final Position3f center = source.add(0F, 0.5F, 0F);
++        final String variables = """
++                [{"name":"variable.emitter_particles_count","value":{"type":"float","value":1}},
++                 {"name":"variable.emitter_intensity","value":{"type":"float","value":1}},
++                 {"name":"variable.velocity_scalar","value":{"type":"float","value":1}},
++                 {"name":"variable.emitter_radius","value":{"type":"float","value":0}}]""";
++        return new SpawnParticleEffect(dimension, SpawnParticleEffect.WORLD, center, "minecraft:block_destruct", variables);
 +    }
 +
 +    static void emit(final LabTableReactionType reaction, final Position3f source, final int dimension,
@@ -145,7 +166,7 @@ index 192b4fbaeb610d7edef4798792a82fc01f443a64..a415b03274e21c8be33ec82d4ad1968e
          protocol.cancelClientbound(ClientboundBedrockPackets.CODE_BUILDER); // Not relevant (Education Edition)
          protocol.cancelClientbound(ClientboundBedrockPackets.EDU_URI_RESOURCE); // Not relevant (Education Edition)
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..bc257d3c6ce03bc3bee7d86829817a3579289eef 100644
+index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..6f3c64e00ed6dccf5c24bb08113726b49db357a1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 @@ -53,6 +53,8 @@ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
@@ -157,7 +178,7 @@ index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..bc257d3c6ce03bc3bee7d86829817a35
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.ParticleType;
  import net.raphimc.viabedrock.protocol.data.enums.java.GameEventType;
  import net.raphimc.viabedrock.protocol.data.enums.java.PositionSourceType;
-@@ -95,7 +97,61 @@ public final class WorldEffectPackets {
+@@ -95,7 +97,89 @@ public final class WorldEffectPackets {
      // Java's mace sends this power with its smash attack level event; Bedrock's event carries no count.
      private static final int SMASH_ATTACK_PARTICLE_POWER = 750;
  
@@ -188,9 +209,37 @@ index 7f6df72aaa2f3b2fa1b17808f2a48ce61af4590e..bc257d3c6ce03bc3bee7d86829817a35
 +            return;
 +        }
 +        chunks.labTableReactions().tick(chunks, user.get(BlockStateRewriter.class),
-+                (reaction, source) -> LabTableParticles.emit(reaction, source, chunks.getDimension().ordinal(),
-+                        ThreadLocalRandom.current(), effect -> sendLabParticle(user, effect)),
++                (reaction, source) -> sendLabParticles(user, reaction, source, chunks.getDimension().ordinal()),
 +                (event, position) -> sendLabSound(user, event, position));
++    }
++
++    private static void sendLabParticles(final UserConnection user, final LabTableReactionType reaction, final Position3f source, final int dimension) {
++        if (reaction != LabTableReactionType.Fertilizer) {
++            LabTableParticles.emit(reaction, source, dimension, ThreadLocalRandom.current(), effect -> sendLabParticle(user, effect));
++            return;
++        }
++
++        final Integer state = BedrockProtocol.MAPPINGS.getJavaBlockStates().get(BlockState.fromString("minecraft:dirt"));
++        if (state == null) {
++            return;
++        }
++        final Particle dirt = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:block"));
++        dirt.add(Types.VAR_INT, state);
++        final SpawnParticleEffect effect = LabTableParticles.fertilizer(source, dimension);
++        if (!NativeParticlePlaybackMessage.supports(user)) {
++            PacketFactory.sendJavaLevelParticles(user, effect.position(),
++                    new BedrockMappingData.JavaParticle(dirt, 0F, 0F, 0F, 0F, LabTableParticles.FERTILIZER_COUNT));
++            return;
++        }
++
++        // Each native terrain emitter sees intensity one. Raising it changes pack expressions.
++        final var fallback = new BedrockMappingData.JavaParticle(dirt, 0F, 0F, 0F, 0F, 1);
++        for (int i = 0; i < LabTableParticles.FERTILIZER_COUNT; i++) {
++            final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.LEVEL_PARTICLES, user);
++            PacketFactory.writeJavaLevelParticles(packet, effect.position(), fallback);
++            writeNativeParticle(packet, effect, effect.position(), null, true);
++            packet.send(BedrockProtocol.class);
++        }
 +    }
 +
 +    private static void sendLabParticle(final UserConnection user, final SpawnParticleEffect effect) {
@@ -408,10 +457,10 @@ index acdcea8b3bbfb6eaf015fb68d47488b3b62be010..34c68f6f4486a511198d78566b4e8c54
              when(this.user.get(InventoryTransactionRewriter.class)).thenReturn(mock(InventoryTransactionRewriter.class));
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/LabTableParticlesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/LabTableParticlesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e64869317e3f971dc5b85b37a5dd5fc1020dbf5
+index 0000000000000000000000000000000000000000..3ff39594223ba37edac4bae378f063470fac6a03
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/LabTableParticlesTest.java
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,71 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -447,6 +496,15 @@ index 0000000000000000000000000000000000000000..4e64869317e3f971dc5b85b37a5dd5fc
 +import static org.mockito.Mockito.when;
 +
 +final class LabTableParticlesTest {
++
++    @Test
++    void fertilizerSnapsToTheCellAboveTheTableWithoutExtraSpread() throws IOException {
++        final var effect = LabTableParticles.fertilizer(new Position3f(-12.5F, -2F, 5.5F), 0);
++        assertEquals(new Position3f(-12.5F, -1.5F, 5.5F), effect.position());
++        final var entries = MolangVariables.parse(effect.molangVariables()).entries();
++        assertEquals(new MolangVariables.Member("variable.emitter_intensity", new MolangVariables.Scalar(1F)), entries.get(1));
++        assertEquals(new MolangVariables.Member("variable.emitter_radius", new MolangVariables.Scalar(0F)), entries.get(3));
++    }
 +
 +    @Test
 +    void heatBlockDustUsesIndependentPositionAndDirectionAndRisesAboveTheTable() throws IOException {
