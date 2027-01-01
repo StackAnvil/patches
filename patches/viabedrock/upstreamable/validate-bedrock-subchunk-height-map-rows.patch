@@ -7,8 +7,17 @@ Protocol 2259 SubChunkHeightmapData allows AllCopied only on the render map. In 
 
 Read the optional data and blob ID before rejecting a section, so the existing retry path can request it again without losing later entries. The Java client receives complete translated columns and still derives its own surface and motion blocking heights.
 
+Protocol 2259 subchunk replies carry signed offsets before their
+optional data, both maps and optional blob ID. The 1.26.70.3
+receiver at 0x1479ee600 handles records independently. A row
+whose declared bytes run past the packet left Java waiting for
+that section indefinitely. Retry the known offset and discard
+the unframed remainder without undoing completed sections.
+A fully present row with the wrong width can still be skipped
+without losing later replies.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index 02a126c7be24261cbdff52f85eb6b0ac36294e6c..3a31bdf2d981f368f4f7de4006abe7bf7cac16a6 100644
+index 02a126c7be24261cbdff52f85eb6b0ac36294e6c..8da9754bd588221384f40586899c305a6bdb7228 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 @@ -78,7 +78,6 @@ import net.raphimc.viabedrock.protocol.rewriter.blockentity.BellBlockEntityRewri
@@ -19,36 +28,52 @@ index 02a126c7be24261cbdff52f85eb6b0ac36294e6c..3a31bdf2d981f368f4f7de4006abe7bf
  
  import java.nio.charset.StandardCharsets;
  import java.util.ArrayList;
-@@ -380,16 +379,21 @@ public final class WorldPackets {
+@@ -378,18 +377,35 @@ public final class WorldPackets {
+ 
+             for (int i = 0; i < count; i++) {
                  final BlockPosition offset = wrapper.read(BedrockTypes.SUB_CHUNK_OFFSET); // offset
-                 final SubChunkPacketPayload_SubChunkRequestResult result = SubChunkPacketPayload_SubChunkRequestResult.getByValue(wrapper.read(Types.BYTE), SubChunkPacketPayload_SubChunkRequestResult.Undefined); // result
-                 final byte[] data = wrapper.read(Types.BOOLEAN) ? wrapper.read(BedrockTypes.BYTE_ARRAY) : new byte[0]; // optional data
+-                final SubChunkPacketPayload_SubChunkRequestResult result = SubChunkPacketPayload_SubChunkRequestResult.getByValue(wrapper.read(Types.BYTE), SubChunkPacketPayload_SubChunkRequestResult.Undefined); // result
+-                final byte[] data = wrapper.read(Types.BOOLEAN) ? wrapper.read(BedrockTypes.BYTE_ARRAY) : new byte[0]; // optional data
 -                SubChunkPacketPayload_HeightMapDataType.getByValue(wrapper.read(Types.BYTE), SubChunkPacketPayload_HeightMapDataType.NoData); // heightmap result
 -                if (wrapper.read(Types.BOOLEAN)) {
 -                    wrapper.read(new ByteArrayType(272)); // optional heightmap data
--                }
++                final BlockPosition absolute = new BlockPosition(center.x() + offset.x(), center.y() + offset.y(), center.z() + offset.z());
++                final SubChunkPacketPayload_SubChunkRequestResult result;
++                final byte[] data;
++                final boolean validHeights;
++                final boolean validRenderHeights;
++                final boolean hasBlob;
++                final long hash;
++                try {
++                    result = SubChunkPacketPayload_SubChunkRequestResult.getByValue(wrapper.read(Types.BYTE), SubChunkPacketPayload_SubChunkRequestResult.Undefined);
++                    data = wrapper.read(Types.BOOLEAN) ? wrapper.read(BedrockTypes.BYTE_ARRAY) : new byte[0];
++                    validHeights = readHeightMap(wrapper, false);
++                    validRenderHeights = readHeightMap(wrapper, true);
++                    hasBlob = wrapper.read(Types.BOOLEAN);
++                    if (hasBlob && !cachingEnabled) {
++                        throw new IllegalStateException("Received sub chunk blob id while caching is disabled");
++                    }
++                    hash = hasBlob ? wrapper.read(BedrockTypes.LONG_LE) : 0L;
++                } catch (final InformativeException malformed) {
++                    // Records have no outer length. Only this offset is known after a truncated field.
++                    wrapper.clearInputBuffer();
++                    chunkTracker.retrySubChunk(absolute.x(), absolute.y(), absolute.z());
++                    return;
+                 }
 -                SubChunkPacketPayload_HeightMapDataType.getByValue(wrapper.read(Types.BYTE), SubChunkPacketPayload_HeightMapDataType.NoData); // render heightmap result
 -                if (wrapper.read(Types.BOOLEAN)) {
 -                    wrapper.read(new ByteArrayType(272)); // optional render heightmap data
-+                final boolean validHeights = readHeightMap(wrapper, false);
-+                final boolean validRenderHeights = readHeightMap(wrapper, true);
-+                final boolean hasBlob = wrapper.read(Types.BOOLEAN);
-+                if (hasBlob && !cachingEnabled) {
-+                    throw new IllegalStateException("Received sub chunk blob id while caching is disabled");
-                 }
-+                final long hash = hasBlob ? wrapper.read(BedrockTypes.LONG_LE) : 0L;
- 
-                 final BlockPosition absolute = new BlockPosition(center.x() + offset.x(), center.y() + offset.y(), center.z() + offset.z());
 +                if (!validHeights || !validRenderHeights) {
 +                    ViaBedrock.getPlatform().getLogger().warning("Invalid height map for subchunk " + absolute);
 +                    chunkTracker.retrySubChunk(absolute.x(), absolute.y(), absolute.z());
 +                    continue;
-+                }
-+
+                 }
+ 
+-                final BlockPosition absolute = new BlockPosition(center.x() + offset.x(), center.y() + offset.y(), center.z() + offset.z());
                  final Consumer<byte[]> dataConsumer = combinedData -> {
                      try {
                          if (result == SubChunkPacketPayload_SubChunkRequestResult.SuccessAllAir) {
-@@ -426,13 +430,7 @@ public final class WorldPackets {
+@@ -426,13 +442,7 @@ public final class WorldPackets {
                      }
                  };
  
@@ -62,7 +87,7 @@ index 02a126c7be24261cbdff52f85eb6b0ac36294e6c..3a31bdf2d981f368f4f7de4006abe7bf
                      final UserConnection user = wrapper.user();
                      final BedrockChunk chunk = chunkTracker.getChunk(absolute.x(), absolute.z());
                      user.get(BlobCache.class).getBlob(hash).thenAccept(blob -> {
-@@ -864,6 +862,23 @@ public final class WorldPackets {
+@@ -864,6 +874,23 @@ public final class WorldPackets {
          return (section.x() & 0x3FFFFFL) << 42 | (section.z() & 0x3FFFFFL) << 20 | (section.y() & 0xFFFFFL);
      }
  
@@ -87,10 +112,18 @@ index 02a126c7be24261cbdff52f85eb6b0ac36294e6c..3a31bdf2d981f368f4f7de4006abe7bf
          return limit < 0 ? dimensionSections : Math.min(limit, dimensionSections);
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DelayedChunkBlobTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DelayedChunkBlobTest.java
-index 12b235deea2743e1c91e9e0b29390111a677ee9f..56bd2d88968b444d14f6b3dc1526a4b1ef7a54ae 100644
+index 12b235deea2743e1c91e9e0b29390111a677ee9f..9991508802f4e24296d7eb05ba1f83f64780f603 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/DelayedChunkBlobTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DelayedChunkBlobTest.java
-@@ -24,6 +24,8 @@ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+@@ -17,6 +17,7 @@
+  */
+ package net.raphimc.viabedrock.protocol.packet;
+ 
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
+@@ -24,6 +25,8 @@ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
  import io.netty.buffer.ByteBuf;
  import io.netty.buffer.Unpooled;
  import net.raphimc.viabedrock.api.chunk.BedrockChunk;
@@ -99,7 +132,7 @@ index 12b235deea2743e1c91e9e0b29390111a677ee9f..56bd2d88968b444d14f6b3dc1526a4b1
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.data.enums.Dimension;
-@@ -37,6 +39,7 @@ import org.junit.jupiter.params.provider.EnumSource;
+@@ -37,6 +40,7 @@ import org.junit.jupiter.params.provider.EnumSource;
  import org.mockito.ArgumentCaptor;
  
  import java.util.concurrent.CompletableFuture;
@@ -107,7 +140,7 @@ index 12b235deea2743e1c91e9e0b29390111a677ee9f..56bd2d88968b444d14f6b3dc1526a4b1
  
  import static org.junit.jupiter.api.Assertions.assertFalse;
  import static org.mockito.Mockito.*;
-@@ -85,6 +88,73 @@ class DelayedChunkBlobTest {
+@@ -85,6 +89,97 @@ class DelayedChunkBlobTest {
          verify(this.tracker, times(change == Change.NONE ? 1 : 0)).mergeSubChunk(eq(3), eq(4), eq(-2), any(), anyList());
      }
  
@@ -141,6 +174,30 @@ index 12b235deea2743e1c91e9e0b29390111a677ee9f..56bd2d88968b444d14f6b3dc1526a4b1
 +        this.receive(ClientboundBedrockPackets.SUB_CHUNK, packet);
 +        verify(this.tracker).retrySubChunk(3, 4, -2);
 +        verify(this.tracker, never()).mergeSubChunk(eq(3), anyInt(), anyInt(), any(), anyList());
++        verify(this.tracker).mergeSubChunk(eq(4), eq(4), eq(-2), any(), anyList());
++    }
++
++    @Test
++    void truncatedRenderMapRetriesTheKnownSectionWithoutLosingAnEarlierReply() throws Exception {
++        final var info = mock(ProtocolInfo.class, RETURNS_DEEP_STUBS);
++        when(this.user.getProtocolInfo()).thenReturn(info);
++        final ByteBuf packet = subChunks(2);
++        airSection(packet, 1);
++        packet.writeZero(5);
++        airSection(packet, 2);
++        heightMap(packet, 16);
++        heightMap(packet, 16);
++        packet.writerIndex(packet.writerIndex() - 1);
++
++        this.receive(ClientboundBedrockPackets.SUB_CHUNK, packet);
++        verify(this.tracker).mergeSubChunk(eq(3), eq(4), eq(-2), any(), anyList());
++        verify(this.tracker).retrySubChunk(4, 4, -2);
++        verify(this.tracker, never()).mergeSubChunk(eq(4), eq(4), eq(-2), any(), anyList());
++
++        final ByteBuf replacement = subChunks(1);
++        airSection(replacement, 2);
++        replacement.writeZero(5);
++        this.receive(ClientboundBedrockPackets.SUB_CHUNK, replacement);
 +        verify(this.tracker).mergeSubChunk(eq(4), eq(4), eq(-2), any(), anyList());
 +    }
 +
@@ -181,7 +238,7 @@ index 12b235deea2743e1c91e9e0b29390111a677ee9f..56bd2d88968b444d14f6b3dc1526a4b1
      @Test
      void oldDimensionCannotRequestSectionsWhenItsColumnBlobArrives() throws Exception {
          final var chunk = mock(BedrockChunk.class);
-@@ -115,7 +185,10 @@ class DelayedChunkBlobTest {
+@@ -115,7 +210,10 @@ class DelayedChunkBlobTest {
      }
  
      private void receive(final ClientboundBedrockPackets type, final ByteBuf packet) throws Exception {
