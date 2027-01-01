@@ -112,6 +112,27 @@ final class MapPixelsTest {
     }
 
     @Test
+    void woolSlabsRevealTheFloorButPowderRaisesTheMapSurface() {
+        // Bedrock 1.26.70.3, two adjacent samples on a diamond floor at Y 121.
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 1 && x != 3 || z < -1 || z > 2) return Float.NaN;
+            final int top = MapPixels.color(x == 1 ? "blue_wool_slab" : "yellow_concrete_powder");
+            if (z == -1 || z == 2 || top == MapPixels.TRANSPARENT) {
+                colors[0] = MapPixels.color("diamond_block");
+                return 121;
+            }
+            colors[0] = top;
+            return 122;
+        });
+        final int slab = 64 * 128 + 65;
+        assertEquals(0xFFB7BC4F, pixels[slab]);
+        assertEquals(0xFF33E5E5, pixels[slab + 2]);
+        assertEquals(0xFF2CC5C5, pixels[slab + 2 + 128]);
+        assertEquals(0xFFB7BC4F, pixels[slab + 2 + 256]);
+    }
+
+    @Test
     void paintsACandleButLooksThroughTheSameCandleOnCake() {
         final int[] pixels = new int[128 * 128];
         MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
