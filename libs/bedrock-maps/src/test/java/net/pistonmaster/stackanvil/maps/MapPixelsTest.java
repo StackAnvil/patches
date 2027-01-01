@@ -99,6 +99,19 @@ final class MapPixelsTest {
     }
 
     @Test
+    void barriersAndActivatorRailsLeaveTheStoneFloorAtItsOriginalShade() {
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 0 || z < -1 || z > 1) return Float.NaN;
+            final int top = MapPixels.color(z < 0 ? "stone" : z == 0 ? "barrier" : "activator_rail");
+            colors[0] = top == MapPixels.TRANSPARENT ? MapPixels.color("stone") : top;
+            return z < 0 || top == MapPixels.TRANSPARENT ? 121 : 122;
+        });
+        assertEquals(0xFF606060, pixels[64 * 128 + 64]);
+        assertEquals(0xFF606060, pixels[65 * 128 + 64]);
+    }
+
+    @Test
     void paintsACandleButLooksThroughTheSameCandleOnCake() {
         final int[] pixels = new int[128 * 128];
         MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {

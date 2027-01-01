@@ -264,7 +264,8 @@ public final class MapPixels {
 
     public static int color(final String identifier) {
         return switch (identifier) {
-            // The surface below supplied the color on both the gold and diamond test floors.
+            // Bedrock 1.26.70.3 showed the terrain below these blocks on the test floors.
+            case "activator_rail", "barrier" -> TRANSPARENT;
             case "black_candle_cake", "black_stained_glass_pane", "blue_candle_cake", "blue_concrete_double_slab",
                     "blue_concrete_slab", "blue_concrete_stairs", "blue_stained_glass_pane", "brown_candle_cake",
                     "brown_stained_glass_pane", "cake", "colored_torch_blue", "colored_torch_green",
