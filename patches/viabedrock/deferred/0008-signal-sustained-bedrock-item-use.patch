@@ -84,6 +84,14 @@ before the next input tick takes the restart. Drop the older callback
 when the fresh use starts so it cannot replay the transaction or
 suppress completion of the new use.
 
+Bedrock 1.26.70.3 sent seven FEED events for each drink in the
+protocol 2259 comparison. Milk (364) and potion (430) used ticks
+8 through 32 and honey (604) used 16 through 40, four ticks apart.
+Count the next PlayerAuthInput as tick one. End non-food drinks
+locally because BDS 1.26.71.1 returned method -1 for milk, which
+the native completion handler rejects. Keep honey eligible for
+a held food restart, but only when the item and aux still match.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
 index 0fea9f84eb550e59a27031ee50f1ee073eeed13d..439861bf55cb43e36daf9c5933e9eb41c9bea511 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
@@ -159,10 +167,10 @@ index 8cf6297a9a31e24dc07cf3903b019c3e94fccce1..d6fee63f6dbb26ea410194383c2ff636
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa26ddb08f515643148a91aab94d140d3c8c4bd2
+index 0000000000000000000000000000000000000000..236fd475a0b258ceaf4683690a46fd07755ac981
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,137 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -183,14 +191,17 @@ index 0000000000000000000000000000000000000000..fa26ddb08f515643148a91aab94d140d
 +package net.raphimc.viabedrock.api.model.entity;
 +
 +/**
-+ * The native client sends ActorEvent FEED for its own food use on input ticks 8, 12, 16 and so on after the use
-+ * starts, until the use ends. Servers rebroadcast the event so other clients draw the eating crumbs.
++ * Tracks the local FEED events rebroadcast by the server for eating and drinking.
++ * Bread starts on input tick eight. Drinks use the last seven four-tick intervals.
 + */
 +public final class FoodUseFeed {
 +
 +    static final int FIRST_TICK = 8;
 +    static final int INTERVAL = 4;
 +
++    private int firstTick = FIRST_TICK;
++    private int lastTick = Integer.MAX_VALUE;
++    private boolean waitForCompletion;
 +    private int data;
 +    private int ticks = -1;
 +    private Runnable restart;
@@ -202,6 +213,18 @@ index 0000000000000000000000000000000000000000..fa26ddb08f515643148a91aab94d140d
 +     * @param data the eaten item as {@code runtime id << 16 | aux}, the FEED event data
 +     */
 +    public void start(final int data) {
++        this.start(data, FIRST_TICK, Integer.MAX_VALUE, true);
++    }
++
++    /** Milk and potions finish locally. Honey is food and can queue a held restart. */
++    public void startDrink(final int data, final int duration, final boolean food) {
++        this.start(data, duration - 6 * INTERVAL, duration, food);
++    }
++
++    private void start(final int data, final int firstTick, final int lastTick, final boolean waitForCompletion) {
++        this.firstTick = firstTick;
++        this.lastTick = lastTick;
++        this.waitForCompletion = waitForCompletion;
 +        // A new use can arrive between completion and the next input tick.
 +        this.restart = null;
 +        this.queuedRestart = null;
@@ -274,8 +297,14 @@ index 0000000000000000000000000000000000000000..fa26ddb08f515643148a91aab94d140d
 +        if (this.ticks < 0) {
 +            return null;
 +        }
++        if (this.ticks == this.lastTick) {
++            if (!this.waitForCompletion) {
++                this.stop();
++            }
++            return null;
++        }
 +        this.ticks++;
-+        return this.ticks >= FIRST_TICK && this.ticks % INTERVAL == 0 ? this.data : null;
++        return this.ticks >= this.firstTick && (this.ticks - this.firstTick) % INTERVAL == 0 ? this.data : null;
 +    }
 +
 +}
@@ -485,7 +514,7 @@ index d58375cf0952816d8ad8751403b5f3f35193605f..dcf681bcc4331cadd40b7f378e04deac
              return feet.add(0F, height, 0F);
          }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd77824e07e08d 100644
+index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a055ec6f54e5fa7d07b7d8b2ccfabeabf228dc72 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -52,16 +52,20 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -646,7 +675,7 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd7782
 +                            || isContinuousUseItem(itemIdentifier, itemIdentifier == null ? Set.of()
 +                                    : BedrockProtocol.MAPPINGS.getBedrockItemTags().getOrDefault(itemIdentifier, Set.of()));
 +            final int feedData = usedItem.identifier() << 16 | usedItem.data() & 0xFFFF;
-+            if (food.food() && startUsingItem && clientPlayer.foodUseFeed().active()) {
++            if (food.food() && startUsingItem && clientPlayer.foodUseFeed().matches(feedData)) {
 +                // Java can restart before the server confirms the previous use. Wait for the updated
 +                // stack, then recheck admission because eating can fill hunger or difficulty can change.
 +                wrapper.cancel();
@@ -679,17 +708,25 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd7782
              if (transaction == null) {
                  wrapper.cancel();
                  if (hand == InteractionHand.OFF_HAND && !"minecraft:shield".equals(itemIdentifier)) {
-@@ -455,6 +537,9 @@ public final class InteractionPackets {
+@@ -455,6 +537,17 @@ public final class InteractionPackets {
                  }
                  return;
              }
-+            if (food.food() && startUsingItem) {
-+                clientPlayer.foodUseFeed().start(feedData);
++            if (startUsingItem) {
++                if ("minecraft:milk_bucket".equals(itemIdentifier) || "minecraft:potion".equals(itemIdentifier)) {
++                    clientPlayer.foodUseFeed().startDrink(feedData, 32, false);
++                } else if ("minecraft:honey_bottle".equals(itemIdentifier)) {
++                    clientPlayer.foodUseFeed().startDrink(feedData, 40, true);
++                } else if (food.food()) {
++                    clientPlayer.foodUseFeed().start(feedData);
++                } else {
++                    clientPlayer.foodUseFeed().stop();
++                }
 +            }
              wrapper.write(inventoryTransactionRewriter.getInventoryTransactionType(), transaction);
              final BlockUseStorage blockUse = wrapper.user().get(BlockUseStorage.class);
              if (blockUse != null && hand == InteractionHand.MAIN_HAND && clientPlayer.javaGameMode() == GameMode.ADVENTURE) {
-@@ -533,8 +618,7 @@ public final class InteractionPackets {
+@@ -533,8 +626,7 @@ public final class InteractionPackets {
              wrapper.cancel();
              final BedrockInventoryTransaction inventoryTransaction = wrapper.read(inventoryTransactionRewriter.getInventoryTransactionType());
  
@@ -699,7 +736,7 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd7782
                  return;
              }
  
-@@ -563,14 +647,39 @@ public final class InteractionPackets {
+@@ -563,15 +655,40 @@ public final class InteractionPackets {
                  PacketFactory.sendJavaContainerSetContent(wrapper.user(), container);
              });
  
@@ -717,8 +754,8 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd7782
 +                final PacketWrapper stop = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper.user());
 +                stop.write(Types.STRING, ITEM_USE_STOP_CHANNEL);
 +                stop.send(BedrockProtocol.class);
-+            }
-+        });
+             }
+         });
 +        protocol.registerClientbound(ClientboundBedrockPackets.COMPLETED_USING_ITEM, ClientboundPackets26_4.ENTITY_EVENT, wrapper -> {
 +            final short usedItemId = wrapper.read(BedrockTypes.SHORT_LE);
 +            final int useMethod = wrapper.read(BedrockTypes.INT_LE);
@@ -739,14 +776,15 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd7782
 +                // A completion for a previous selected item must not consume its replacement.
 +                wrapper.cancel();
 +                return;
-             }
++            }
 +            player.setItemUseHand(InteractionHand.MAIN_HAND);
 +            wrapper.write(Types.INT, player.javaId());
 +            wrapper.write(Types.BYTE, EntityEvent.USE_ITEM_COMPLETE.getValue());
-         });
++        });
          protocol.registerClientbound(ClientboundBedrockPackets.SET_ENTITY_LINK, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-@@ -591,6 +700,17 @@ public final class InteractionPackets {
+             final EntityLink link = wrapper.read(BedrockTypes.ENTITY_LINK);
+@@ -591,6 +708,17 @@ public final class InteractionPackets {
  
      }
  
@@ -764,7 +802,7 @@ index 9e5bcfa0e7bbe5269d291b9ad93e4cf58fd463eb..a8bd00b76d3c53fdc2131f6551dd7782
      static void sendPassengerUpdates(final PacketWrapper source, final EntityTracker entityTracker) {
          for (Entity vehicle : entityTracker.drainPassengerUpdates()) {
              PlayerActionPacketFactory.sendJavaSetPassengers(source.user(), vehicle);
-@@ -599,18 +719,23 @@ public final class InteractionPackets {
+@@ -599,18 +727,23 @@ public final class InteractionPackets {
  
      static BedrockInventoryTransaction beginItemUse(final ClientPlayerEntity player,
              final InteractionHand hand, final int hotbarSlot, final BedrockItem item,
@@ -1561,10 +1599,10 @@ index 0000000000000000000000000000000000000000..6123814c4a44a57db5248774d5a5901b
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b8bcd8c972b9e771bee9562bd9607ba19770841
+index 0000000000000000000000000000000000000000..6d621efd6d5a7320db7dddcedc375acbde4dd302
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,301 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1599,7 +1637,9 @@ index 0000000000000000000000000000000000000000..4b8bcd8c972b9e771bee9562bd9607ba
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.InteractionHand;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.ItemAirUseProperties;
 +import net.raphimc.viabedrock.protocol.model.ItemFoodProperties;
++import net.raphimc.viabedrock.protocol.model.ItemRegistry;
 +import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
@@ -1616,7 +1656,9 @@ index 0000000000000000000000000000000000000000..4b8bcd8c972b9e771bee9562bd9607ba
 +import org.junit.jupiter.api.Test;
 +
 +import java.lang.reflect.Proxy;
++import java.util.ArrayList;
 +import java.util.HashMap;
++import java.util.List;
 +import java.util.Map;
 +import java.util.UUID;
 +
@@ -1760,6 +1802,42 @@ index 0000000000000000000000000000000000000000..4b8bcd8c972b9e771bee9562bd9607ba
 +            assertFalse(player.authInputData().contains(PlayerAuthInputData.StartUsingItem));
 +            packets.verifyNoInteractions();
 +        }
++    }
++
++    @Test
++    void milkAndPotionsFinishAfterSevenFeedEventsWithoutServerCompletion() throws Exception {
++        checkDrink("minecraft:milk_bucket", 32, 0);
++        checkDrink("minecraft:potion", 32, 21);
++    }
++
++    @Test
++    void honeyWaitsUntilTheSixteenthInputTickBeforeSendingFeed() throws Exception {
++        checkDrink("minecraft:honey_bottle", 40, 0);
++    }
++
++    private static void checkDrink(final String identifier, final int duration, final int aux) throws Exception {
++        final var fixture = foodFixture();
++        fixture.held.setData(aux);
++        final var registry = mock(ItemRegistry.class);
++        when(fixture.items.getItemRegistry()).thenReturn(registry);
++        when(fixture.items.itemIdentifier(fixture.held)).thenReturn(identifier);
++        when(registry.airUseProperties(fixture.held)).thenReturn(new ItemAirUseProperties(false, true, false, duration, null));
++        when(fixture.items.foodProperties(fixture.held)).thenReturn(duration == 40
++                ? new ItemFoodProperties(true, true, false, 6, 0F, "drink") : ItemFoodProperties.NONE);
++        try (var packets = mockStatic(PacketFactory.class)) {
++            assertTrue(fixture.use(1));
++        }
++        final var feed = fixture.entities.getClientPlayer().foodUseFeed();
++        final List<Integer> ticks = new ArrayList<>();
++        for (int tick = 1; tick <= duration + 8; tick++) {
++            final Integer event = feed.tick();
++            if (event != null) {
++                assertEquals(fixture.held.identifier() << 16 | aux, event);
++                ticks.add(tick);
++            }
++        }
++        assertEquals(duration == 40, feed.active());
++        assertEquals(duration == 40 ? List.of(16, 20, 24, 28, 32, 36, 40) : List.of(8, 12, 16, 20, 24, 28, 32), ticks);
 +    }
 +
 +    private static FoodFixture foodFixture() {
