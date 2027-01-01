@@ -8,6 +8,16 @@ supplied components into the tracked pose before translating movement or
 applying a local correction. Keep actor positions in Bedrock coordinates
 until conversion so Java offsets do not accumulate.
 
+Bedrock 1.26.70.3 and BDS 1.26.71.1 sent a knockback position
+and a teleport back in the same update. In two seven-attack
+NetherNet fixtures, native aim stayed on the returned cow while
+Java aimed above it after damage. Java 26.4.1 cancels its pending
+stepped path when startImmediately is set (REA JavaSteps111).
+
+Start the replacement path immediately for remote absolute and
+delta teleports. Keep ordinary updates queued and preserve the
+separate local correction path.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
 index cf13f9ce2aed05f90fc0c1c55285f4476eb885e2..2653dbbcab7b32fb19f7255e6d789cb8b1d9c2c8 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
@@ -103,7 +113,7 @@ index 8b5082b74bb7623610059a5020035012d6c53334..4eb87a6fafbdd907eb1d5925a57574b6
          return this.onGround;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index a0688fbc8757c3585e0a35da2908b0b6deff82f2..f683f193d18776c7fddcc2fba51b68ff494a2e7d 100644
+index a0688fbc8757c3585e0a35da2908b0b6deff82f2..ed417628f09ddcc14d09f8211291bd43415ba660 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -73,6 +73,11 @@ public final class EntityPackets {
@@ -141,7 +151,7 @@ index a0688fbc8757c3585e0a35da2908b0b6deff82f2..f683f193d18776c7fddcc2fba51b68ff
              wrapper.write(Types.DOUBLE, (double) position.z()); // z
              wrapper.write(Types.VAR_INT, INTERPOLATION_STEP_TICKS);
 -            wrapper.write(Types.BOOLEAN, true); // Start immediately
-+            wrapper.write(Types.BOOLEAN, false); // Start immediately
++            wrapper.write(Types.BOOLEAN, teleported); // Discard pending steps on teleport
              wrapper.write(Types.FLOAT, yaw); // yaw
              wrapper.write(Types.FLOAT, pitch); // pitch
              wrapper.write(Types.FLOAT, headYaw); // head yaw
@@ -223,7 +233,7 @@ index a0688fbc8757c3585e0a35da2908b0b6deff82f2..f683f193d18776c7fddcc2fba51b68ff
              wrapper.write(Types.DOUBLE, (double) entity.position().z()); // z
              wrapper.write(Types.VAR_INT, INTERPOLATION_STEP_TICKS);
 -            wrapper.write(Types.BOOLEAN, true); // Start immediately
-+            wrapper.write(Types.BOOLEAN, false); // Start immediately
++            wrapper.write(Types.BOOLEAN, teleported); // Discard pending steps on teleport
              wrapper.write(Types.FLOAT, entity.rotation().y()); // yaw
              wrapper.write(Types.FLOAT, entity.rotation().x()); // pitch
              wrapper.write(Types.FLOAT, entity.rotation().z()); // head yaw
@@ -422,10 +432,10 @@ index 0000000000000000000000000000000000000000..3547962ada915d154116c5c06c03d948
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SpatialPacketCacheTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SpatialPacketCacheTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d95575d63b59f677fd3e6722b8440b4097d3c70f
+index 0000000000000000000000000000000000000000..0b77b4acc0c36ec2c2fbcec4fc94a65ce201ada1
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SpatialPacketCacheTest.java
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,366 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -497,6 +507,37 @@ index 0000000000000000000000000000000000000000..d95575d63b59f677fd3e6722b8440b40
 +        assertEquals(new Position3f(NETWORK_ROTATION.x(), NETWORK_ROTATION.y(), MathUtil.byte2Float((byte) 45)), player.lastReceivedRotation());
 +        assertEquals(new Position3f(400, 500, 600), player.position());
 +        assertEquals(new Position3f(90, 90, 90), player.rotation());
++    }
++
++    @Test
++    void actorTeleportsDiscardQueuedKnockbackSteps() throws Exception {
++        final var context = new Context();
++        final Entity actor = new Entity(context.user, 21, RUNTIME_ID, "minecraft:cow", 301,
++                UUID.randomUUID(), EntityTypes26_4.COW);
++        when(context.tracker.getEntityByRid(RUNTIME_ID)).thenReturn(actor);
++        actor.setPosition(new Position3f(1, 2, 3));
++        actor.setRotation(new Position3f(4, 5, 6));
++        try (var packets = mockStatic(PacketFactory.class)) {
++            assertFalse(startsImmediately(context.absolute()));
++            assertTrue(startsImmediately(context.delta(7, false, false, 0, true)));
++            assertFalse(startsImmediately(context.delta(2, false)));
++            assertTrue(startsImmediately(context.absolute((short) 2)));
++        }
++    }
++
++    private static boolean startsImmediately(final Translation translated) {
++        final ByteBuf output = Unpooled.wrappedBuffer(translated.bytes());
++        try {
++            assertEquals(ClientboundPackets26_4.ENTITY_POSITION_SYNC.getId(), Types.VAR_INT.read(output));
++            Types.VAR_INT.read(output); // actor
++            assertEquals(1, Types.VAR_INT.read(output)); // stepped path
++            assertEquals(1, Types.VAR_INT.read(output)); // one target
++            output.skipBytes(3 * Double.BYTES);
++            Types.VAR_INT.read(output); // duration
++            return Types.BOOLEAN.read(output);
++        } finally {
++            output.release();
++        }
 +    }
 +
 +    @Test
@@ -695,6 +736,11 @@ index 0000000000000000000000000000000000000000..d95575d63b59f677fd3e6722b8440b40
 +        }
 +
 +        private Translation delta(final int mask, final boolean onGround, final boolean forceCompletion, final long interpolationTicks) throws Exception {
++            return this.delta(mask, onGround, forceCompletion, interpolationTicks, false);
++        }
++
++        private Translation delta(final int mask, final boolean onGround, final boolean forceCompletion, final long interpolationTicks,
++                                  final boolean teleported) throws Exception {
 +            return this.translate(ClientboundBedrockPackets.MOVE_ENTITY_DELTA, input -> {
 +                BedrockTypes.UNSIGNED_VAR_LONG.write(input, RUNTIME_ID);
 +                final float[] positions = {-1.25F, -2.5F, -3.75F};
@@ -714,7 +760,7 @@ index 0000000000000000000000000000000000000000..d95575d63b59f677fd3e6722b8440b40
 +                    }
 +                }
 +                Types.BOOLEAN.write(input, onGround);
-+                Types.BOOLEAN.write(input, false);
++                Types.BOOLEAN.write(input, teleported);
 +                Types.BOOLEAN.write(input, false);
 +                Types.BOOLEAN.write(input, forceCompletion);
 +                BedrockTypes.UNSIGNED_VAR_LONG.write(input, interpolationTicks);
