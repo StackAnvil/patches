@@ -24,6 +24,11 @@ A separate preset gave the stone tag zero priority and stone itself
 priority 60. Both clients selected stone and ignored andesite.
 The first input after a target disappears can still differ.
 
+At water depths 0 through 7, both clients aimed at the top of the cell.
+The seven clicks at depths 0 through 6 produced the same transaction
+bodies apart from request IDs. Only the source filled the bucket.
+The reported pitch differed by one float step.
+
 With Show Debug Render enabled, a private Java replay kept the target
 marker and attack on the same three of seven attempts. The Java selector
 matched Bedrock 1.26.70.3 in 256 cases with up to four actors and
