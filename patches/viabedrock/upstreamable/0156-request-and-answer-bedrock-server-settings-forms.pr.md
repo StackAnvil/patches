@@ -1,7 +1,7 @@
 ## Suggested verification
 
-Close Options after the preview arrives. Expect no form reply. Reopen Options, visit Server twice and check that each visit requests a fresh form. Compare the submitted IDs and values.
+Open Options and close it after the preview arrives. Check that the client sends no reply. Visit Server twice, edit the first form and leave the second unchanged. Check that each visit requests a fresh form and submits its own ID and values.
 
 ## Local regression coverage
 
-`ServerSettingsFormTest`
+`ServerSettingsFormTest`, `BedrockServerSettingsTest`

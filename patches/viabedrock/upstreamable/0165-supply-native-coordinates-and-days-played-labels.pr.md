@@ -1,7 +1,7 @@
 ## Suggested verification
 
-Toggle coordinate and day display independently. Compare the labels after crossing a block boundary and advancing a day.
+Toggle coordinates and days played independently. Cross a block boundary, advance past midnight and change the GUI scale. Check the values and placement of both labels.
 
 ## Local regression coverage
 
-`HudStatusLinesTest`
+`HudStatusLinesTest`, `BedrockStatusLinesTest`
