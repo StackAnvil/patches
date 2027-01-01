@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 08:36:33 +0100
-Subject: [PATCH] feat(blocks): recognize snowlogged plants in native block
- layers
+Subject: [PATCH] feat(render): show plants through Bedrock snow layers
 
 A protocol 2259 world had short grass, fern, firefly bush and bush in
 the second layer of 77 snow cells. The Bedrock 1.26.70.3 client drew
@@ -13,6 +12,16 @@ or left it floating over air.
 Keep snow as the Java collision and interaction state. Expose the
 visible plant through the existing native block mirror and skip
 invalid-layer warnings for these pairs during chunk loads and edits.
+
+The 1.26.70.3 client renders short grass, fern, firefly bush and bush
+through snow in a local protocol 2259 world. Java has one block state
+per cell. Keep its snow intact and submit a second model to the active
+terrain renderer so it uses the plant's own seed, tint and material.
+
+Read both layers only from the level that owns the render region or
+Sodium slice. Remesh just the affected section for a plant change
+under unchanged snow. Restoring a plant to the primary layer or
+clearing that layer must not leave the secondary copy on screen.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java
 index 7986cdfcffbcebf433157e1771b76fd52f325e04..074f7f358a9eb1a06fb561e91ecc91486b8affbc 100644
@@ -204,3 +213,349 @@ index 4553b3525a3b8b227ba908419db8b1543ef2d5c3..7fbfd63e6c750aa53c9c5147319d1150
      @Test
      void preservesEveryCellAcrossBitWidthsAndPaletteExpansion() {
          final Random random = new Random(2193);
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdates.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdates.java
+index caa67b40758d714654f62f0ce0f7438c0ee76205..29ba5657079c030183ad62f3eac4469c5fa1c30e 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdates.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdates.java
+@@ -24,7 +24,7 @@ import net.raphimc.viabedrock.api.model.NativeBlockView;
+ 
+ import java.util.Objects;
+ 
+-/** Keeps render invalidation aligned with the authoritative native fluid view. */
++/** Keeps render invalidation aligned with visible changes to both native block layers. */
+ final class BedrockNativeBlockUpdates {
+ 
+     // Sodium 0.9.2's hidden-fluid exposure walk samples a five-by-five horizontal area.
+@@ -54,9 +54,14 @@ final class BedrockNativeBlockUpdates {
+         if (message instanceof NativeBlockIdentifiers.Update update) {
+             final var pos = update.position();
+             final Integer previous = this.view.fluidJavaId(pos.x(), pos.y(), pos.z());
++            final var plant = update.layer() == 1 ? this.view.snowloggedPlant(pos.x(), pos.y(), pos.z()) : null;
+             this.view.accept(update);
+             if (Objects.equals(previous, this.view.fluidJavaId(pos.x(), pos.y(), pos.z()))) {
+-                return null;
++                // A primary block update invalidates its own mesh. A plant can change under unchanged snow.
++                if (update.layer() == 0 || plant == this.view.snowloggedPlant(pos.x(), pos.y(), pos.z())) {
++                    return null;
++                }
++                return bounds(pos.x(), pos.y(), pos.z(), pos.x(), pos.y(), pos.z());
+             }
+             return bounds((long) pos.x() - HORIZONTAL_RADIUS, (long) pos.y() - VERTICAL_RADIUS, (long) pos.z() - HORIZONTAL_RADIUS,
+                     (long) pos.x() + HORIZONTAL_RADIUS, (long) pos.y() + VERTICAL_RADIUS, (long) pos.z() + HORIZONTAL_RADIUS);
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlocks.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlocks.java
+index e8feb6b4c50660640de4363e10a69cf50f107573..7b00d153fb01b38707e36baed9f38862e9f4eb53 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlocks.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlocks.java
+@@ -19,6 +19,7 @@
+  */
+ package com.viaversion.viafabricplus.bedrock.appearance;
+ 
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeBlockView;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.multiplayer.ClientLevel;
+ import net.minecraft.network.Connection;
+@@ -26,6 +27,8 @@ import net.minecraft.world.level.Level;
+ import net.minecraft.world.level.BlockGetter;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.material.FluidState;
+ import net.minecraft.world.level.material.Fluids;
+ import net.raphimc.viabedrock.api.model.NativeBlockIdentifiers;
+@@ -101,6 +104,21 @@ public final class BedrockNativeBlocks {
+         return state == null ? null : state.geometry();
+     }
+ 
++    /** Extra terrain model for a snow cell in this level. Snow still owns collisions and targeting. */
++    public static BlockState snowloggedPlant(final BlockGetter region, final int x, final int y, final int z, final BlockState primary) {
++        if (!primary.is(Blocks.SNOW) || !(region instanceof IBedrockNativeBlockView view)
++                || level == null || view.viaFabricPlusBedrock$blockLevel() != level) {
++            return null;
++        }
++        return switch (VIEW.snowloggedPlant(x, y, z)) {
++            case SHORT_GRASS -> Blocks.SHORT_GRASS.defaultBlockState();
++            case FERN -> Blocks.FERN.defaultBlockState();
++            case FIREFLY_BUSH -> Blocks.FIREFLY_BUSH.defaultBlockState();
++            case BUSH -> Blocks.BUSH.defaultBlockState();
++            case null -> null;
++        };
++    }
++
+     /** Worker-safe fluid query. Null retains vanilla behavior until this world's native mirror is ready. */
+     public static FluidState fluidState(final Level owner, final int x, final int y, final int z) {
+         if (owner == null || owner != level) {
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockNativeFluidView.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockNativeBlockView.java
+similarity index 67%
+rename from viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockNativeFluidView.java
+rename to viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockNativeBlockView.java
+index 283ecb9d1fed3314cfbe06c0828ccce9145669d9..c6cee648901fc75bd7e3cff875b8d1a95e987ab3 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockNativeFluidView.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockNativeBlockView.java
+@@ -19,13 +19,19 @@
+  */
+ package com.viaversion.viafabricplus.bedrock.injection.access;
+ 
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockNativeBlocks;
++import net.minecraft.client.multiplayer.ClientLevel;
+ import net.minecraft.world.level.material.FluidState;
+ import org.jetbrains.annotations.Nullable;
+ 
+-/** Position-aware native fluid input for chunk render views. Null preserves the Java fallback. */
+-public interface IBedrockNativeFluidView {
++/** The world that owns a worker's render region or level slice. */
++public interface IBedrockNativeBlockView {
++
++    ClientLevel viaFabricPlusBedrock$blockLevel();
+ 
+     @Nullable
+-    FluidState viaFabricPlusBedrock$fluidState(int x, int y, int z);
++    default FluidState viaFabricPlusBedrock$fluidState(final int x, final int y, final int z) {
++        return BedrockNativeBlocks.fluidState(this.viaFabricPlusBedrock$blockLevel(), x, y, z);
++    }
+ 
+ }
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumNativeFluid.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumNativeFluid.java
+index cda5b3edb88a0bae55f08d982d4c3be0dd67dedb..21ff55778b5dea07833143d5fe936a55573221c9 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumNativeFluid.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumNativeFluid.java
+@@ -19,8 +19,7 @@
+  */
+ package com.viaversion.viafabricplus.bedrock.injection.mixin.compat.sodium;
+ 
+-import com.viaversion.viafabricplus.bedrock.appearance.BedrockNativeBlocks;
+-import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeFluidView;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeBlockView;
+ import net.minecraft.client.multiplayer.ClientLevel;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.world.level.material.FluidState;
+@@ -34,7 +33,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+ 
+ @Pseudo
+ @Mixin(targets = "net.caffeinemc.mods.sodium.client.world.LevelSlice", remap = false)
+-public abstract class MixinSodiumNativeFluid implements IBedrockNativeFluidView {
++public abstract class MixinSodiumNativeFluid implements IBedrockNativeBlockView {
+ 
+     @Shadow
+     @Final
+@@ -49,8 +48,8 @@ public abstract class MixinSodiumNativeFluid implements IBedrockNativeFluidView
+     }
+ 
+     @Override
+-    public FluidState viaFabricPlusBedrock$fluidState(final int x, final int y, final int z) {
+-        return BedrockNativeBlocks.fluidState(this.level, x, y, z);
++    public ClientLevel viaFabricPlusBedrock$blockLevel() {
++        return this.level;
+     }
+ 
+ }
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumNativeFluidMesh.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumNativeFluidMesh.java
+index 3a29b309b1b5b6a6adad35ade466e44564f41a25..9aeab02d0f9d6d2c1b7f4ffed44f341924b0b5cf 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumNativeFluidMesh.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumNativeFluidMesh.java
+@@ -24,7 +24,11 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+ import com.llamalad7.mixinextras.sugar.Share;
+ import com.llamalad7.mixinextras.sugar.ref.LocalRef;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockNativeBlocks;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockFluidRendering;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
++import net.minecraft.core.BlockPos;
+ import net.minecraft.world.level.BlockGetter;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.material.FluidState;
+@@ -38,10 +42,12 @@ import org.spongepowered.asm.mixin.injection.Coerce;
+ public abstract class MixinSodiumNativeFluidMesh {
+ 
+     @WrapOperation(method = "execute", at = @At(value = "INVOKE", target = "Lnet/caffeinemc/mods/sodium/client/world/LevelSlice;getBlockState(III)Lnet/minecraft/world/level/block/state/BlockState;"))
+-    private BlockState nativeFluidInput(@Coerce final Object level, final int x, final int y, final int z,
+-                                        final Operation<BlockState> original, @Share("bedrockFluid") final LocalRef<FluidState> fluid) {
++    private BlockState captureNativeLayers(@Coerce final Object level, final int x, final int y, final int z,
++                                        final Operation<BlockState> original, @Share("bedrockFluid") final LocalRef<FluidState> fluid,
++                                        @Share("bedrockPlant") final LocalRef<BlockState> plant) {
+         final var primary = original.call(level, x, y, z);
+         fluid.set(BedrockFluidRendering.fluid((BlockGetter) level, x, y, z, primary.getFluidState()));
++        plant.set(BedrockNativeBlocks.snowloggedPlant((BlockGetter) level, x, y, z, primary));
+         return primary;
+     }
+ 
+@@ -57,4 +63,16 @@ public abstract class MixinSodiumNativeFluidMesh {
+         return fluid.get();
+     }
+ 
++    @WrapOperation(method = "execute", at = @At(value = "INVOKE", target = "Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/pipeline/BlockRenderer;renderModel(Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;)V"))
++    private void renderSnowloggedPlant(@Coerce final Object renderer, final BlockStateModel model, final BlockState state,
++                                       final BlockPos position, final BlockPos origin, final Operation<Void> original,
++                                       @Share("bedrockPlant") final LocalRef<BlockState> plant) {
++        original.call(renderer, model, state, position, origin);
++        final var extra = plant.get();
++        if (extra != null) {
++            final var models = Minecraft.getInstance().getModelManager().getBlockStateModelSet();
++            original.call(renderer, models.get(extra), extra, position, origin);
++        }
++    }
++
+ }
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeFluidMesh.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeFluidMesh.java
+index 8f96e48ff4fe2a215c6c62f97ecff3f819252d58..16c80e9ad4656986a347432c89c3fab4b9c40647 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeFluidMesh.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeFluidMesh.java
+@@ -24,7 +24,13 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+ import com.llamalad7.mixinextras.sugar.Share;
+ import com.llamalad7.mixinextras.sugar.ref.LocalRef;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockNativeBlocks;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockFluidRendering;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.block.BlockAndTintGetter;
++import net.minecraft.client.renderer.block.BlockQuadOutput;
++import net.minecraft.client.renderer.block.ModelBlockRenderer;
++import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+ import net.minecraft.client.renderer.chunk.RenderSectionRegion;
+ import net.minecraft.client.renderer.chunk.SectionCompiler;
+ import net.minecraft.core.BlockPos;
+@@ -37,10 +43,12 @@ import org.spongepowered.asm.mixin.injection.At;
+ public abstract class MixinNativeFluidMesh {
+ 
+     @WrapOperation(method = "compile", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"))
+-    private BlockState nativeFluidInput(final RenderSectionRegion level, final BlockPos position,
+-                                        final Operation<BlockState> original, @Share("bedrockFluid") final LocalRef<FluidState> fluid) {
++    private BlockState captureNativeLayers(final RenderSectionRegion level, final BlockPos position,
++                                        final Operation<BlockState> original, @Share("bedrockFluid") final LocalRef<FluidState> fluid,
++                                        @Share("bedrockPlant") final LocalRef<BlockState> plant) {
+         final var primary = original.call(level, position);
+         fluid.set(BedrockFluidRendering.fluid(level, position, primary.getFluidState()));
++        plant.set(BedrockNativeBlocks.snowloggedPlant(level, position.getX(), position.getY(), position.getZ(), primary));
+         return primary;
+     }
+ 
+@@ -56,4 +64,18 @@ public abstract class MixinNativeFluidMesh {
+         return fluid.get();
+     }
+ 
++    @WrapOperation(method = "compile", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/block/ModelBlockRenderer;tesselateBlock(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFFLnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V"))
++    private void renderSnowloggedPlant(final ModelBlockRenderer renderer, final BlockQuadOutput output,
++                                       final float x, final float y, final float z, final BlockAndTintGetter level,
++                                       final BlockPos position, final BlockState state, final BlockStateModel model,
++                                       final long seed, final Operation<Void> original,
++                                       @Share("bedrockPlant") final LocalRef<BlockState> plant) {
++        original.call(renderer, output, x, y, z, level, position, state, model, seed);
++        final var extra = plant.get();
++        if (extra != null) {
++            final var models = Minecraft.getInstance().getModelManager().getBlockStateModelSet();
++            original.call(renderer, output, x, y, z, level, position, extra, models.get(extra), extra.getSeed(position));
++        }
++    }
++
+ }
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeRegionFluid.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeRegionFluid.java
+index ae0396cd3efd12573f6e5635ef267e81ca1bcff2..3dd12c74a369bbd6cc747e6c3220392c74f9413a 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeRegionFluid.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeRegionFluid.java
+@@ -19,8 +19,7 @@
+  */
+ package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
+ 
+-import com.viaversion.viafabricplus.bedrock.appearance.BedrockNativeBlocks;
+-import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeFluidView;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeBlockView;
+ import net.minecraft.client.multiplayer.ClientLevel;
+ import net.minecraft.client.renderer.chunk.RenderSectionRegion;
+ import net.minecraft.core.BlockPos;
+@@ -33,7 +32,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
+ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+ 
+ @Mixin(RenderSectionRegion.class)
+-public abstract class MixinNativeRegionFluid implements IBedrockNativeFluidView {
++public abstract class MixinNativeRegionFluid implements IBedrockNativeBlockView {
+ 
+     @Shadow
+     @Final
+@@ -48,8 +47,8 @@ public abstract class MixinNativeRegionFluid implements IBedrockNativeFluidView
+     }
+ 
+     @Override
+-    public FluidState viaFabricPlusBedrock$fluidState(final int x, final int y, final int z) {
+-        return BedrockNativeBlocks.fluidState(this.level, x, y, z);
++    public ClientLevel viaFabricPlusBedrock$blockLevel() {
++        return this.level;
+     }
+ 
+ }
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFluidRendering.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFluidRendering.java
+index 926d0bbe58bdf4a3af02a5ce521dd56f750538e8..f1081de947dda0c8049063f628b0f6aef7a188ba 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFluidRendering.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFluidRendering.java
+@@ -20,7 +20,7 @@
+ package com.viaversion.viafabricplus.bedrock.render;
+ 
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockNativeBlocks;
+-import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeFluidView;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeBlockView;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.world.level.BlockGetter;
+ import net.minecraft.world.level.Level;
+@@ -38,7 +38,7 @@ public final class BedrockFluidRendering {
+ 
+     public static FluidState fluid(final BlockGetter level, final int x, final int y, final int z, final FluidState fallback) {
+         final FluidState nativeFluid;
+-        if (level instanceof IBedrockNativeFluidView view) {
++        if (level instanceof IBedrockNativeBlockView view) {
+             nativeFluid = view.viaFabricPlusBedrock$fluidState(x, y, z);
+         } else if (level instanceof Level world) {
+             nativeFluid = BedrockNativeBlocks.fluidState(world, x, y, z);
+diff --git a/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdatesTest.java b/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdatesTest.java
+index 72f51335d42bc850416cee31f0915465765cabb4..453e48ffd436c34f3397f48a3bfc4c7065ce3e39 100644
+--- a/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdatesTest.java
++++ b/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdatesTest.java
+@@ -64,6 +64,25 @@ final class BedrockNativeBlockUpdatesTest {
+         assertEquals(-1, view.fluidJavaId(position.x(), position.y(), position.z()));
+     }
+ 
++    @Test
++    void remeshesOnlyTheAffectedSectionWhenThePlantChangesUnderSnow() {
++        final var updates = new BedrockNativeBlockUpdates(new NativeBlockView());
++        final var position = new BlockPosition(-16, 15, 32);
++        updates.accept(new NativeBlockIdentifiers.Reset(0, -64, 384, 0));
++        updates.accept(new NativeBlockIdentifiers.Dictionary(0, List.of(
++                new NativeBlockIdentifiers.Name(1, "minecraft:snow_layer", Map.of("height", "0"), -1),
++                new NativeBlockIdentifiers.Name(2, "minecraft:short_grass", Map.of(), -1),
++                new NativeBlockIdentifiers.Name(3, "minecraft:bush", Map.of(), -1))));
++        updates.accept(new NativeBlockIdentifiers.Section(0, -1, 0, 2, 0, NativeBlockSection.create(_ -> 1)));
++        final var section = new BedrockNativeBlockUpdates.SectionRange(-1, 0, 2, -1, 0, 2);
++        assertEquals(section, updates.accept(new NativeBlockIdentifiers.Update(0, position, 1, 2)));
++        assertNull(updates.accept(new NativeBlockIdentifiers.Update(0, position, 1, 2)));
++        assertEquals(section, updates.accept(new NativeBlockIdentifiers.Update(0, position, 1, 3)));
++        assertEquals(section, updates.accept(new NativeBlockIdentifiers.Update(0, position, 1, 0)));
++        updates.accept(new NativeBlockIdentifiers.Update(0, position, 0, 0));
++        assertNull(updates.accept(new NativeBlockIdentifiers.Update(0, position, 1, 3)));
++    }
++
+     @Test
+     void keepsTheDirtyRegionBoundedAtTheIntegerCoordinateLimits() {
+         final var view = new NativeBlockView();
+diff --git a/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFluidRenderingTest.java b/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFluidRenderingTest.java
+index f7f4b90c0a9fd6ec87814f5d9c21a1ef3293cf12..869a4e62a91ee3e7b58c450b139951d7198d269f 100644
+--- a/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFluidRenderingTest.java
++++ b/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFluidRenderingTest.java
+@@ -19,7 +19,7 @@
+  */
+ package com.viaversion.viafabricplus.bedrock.render;
+ 
+-import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeFluidView;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockNativeBlockView;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.server.Bootstrap;
+@@ -36,8 +36,8 @@ final class BedrockFluidRenderingTest {
+     void resolvesEachCellIndependentlyAndDistinguishesDryFromUnknownNativeData() {
+         SharedConstants.tryDetectVersion();
+         Bootstrap.bootStrap();
+-        final var world = mock(BlockGetter.class, withSettings().extraInterfaces(IBedrockNativeFluidView.class));
+-        final var nativeView = (IBedrockNativeFluidView) world;
++        final var world = mock(BlockGetter.class, withSettings().extraInterfaces(IBedrockNativeBlockView.class));
++        final var nativeView = (IBedrockNativeBlockView) world;
+         final var origin = new BlockPos(-17, -1, -33);
+         final var water = Fluids.WATER.defaultFluidState();
+         final var lava = Fluids.LAVA.getFlowing(3);

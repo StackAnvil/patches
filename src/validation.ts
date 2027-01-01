@@ -72,7 +72,6 @@ const offlineSteps = [
 ];
 const buildSteps = [
   { id: "pr-viabedrock", args: ["run", "pr", "check", "viabedrock"] },
-  { id: "pr-addon", args: ["run", "pr", "check", "viafabricplus-bedrock"] },
   { id: "java-probe", args: ["run", "test-pack:java:build"] },
   { id: "build", args: ["run", "build", "all"] },
   { id: "viaproxy-startup", args: ["src/viaproxy-startup.ts"] },

@@ -3,6 +3,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Record as EffectRecord, Schema } from "effect";
 import { parseJson } from "./guards.ts";
+import { diffPaths, projectPrPatch } from "./pr-patch.ts";
 import { parsePatchMessage } from "./patch-message.ts";
 
 export const root = join(import.meta.dir, "..");
@@ -18,6 +19,7 @@ export interface Target {
   publication: string;
   buildTask: string;
   artifactProject?: string;
+  fabric?: { buildTask: string; artifactProject: string; prAssignees: string[] };
 }
 
 export interface UpstreamablePatch {
@@ -67,6 +69,13 @@ const TargetSchema = Schema.Struct({
   publication: Schema.String,
   buildTask: Schema.String,
   artifactProject: Schema.optionalKey(Schema.String),
+  fabric: Schema.optionalKey(
+    Schema.Struct({
+      buildTask: Schema.String,
+      artifactProject: Schema.String,
+      prAssignees: Schema.String.pipe(Schema.Array, Schema.mutable),
+    }),
+  ),
 });
 const TargetsSchema = Schema.Record(Schema.String, TargetSchema);
 
@@ -107,6 +116,28 @@ export async function getTarget(id: string): Promise<Target> {
   if (!target)
     throw new Error(`Unknown target ${id}. Choose: ${EffectRecord.keys(targets).join(", ")}`);
   return target;
+}
+
+/** Include the Fabric reviewers and artifact only for changes shipped in the module. */
+export async function fabricForPr(
+  id: string,
+  target: Target,
+  patchFile?: string,
+  repository = root,
+) {
+  if (!target.fabric) return undefined;
+  const file = patchFile ?? (await getSeries(id, repository)).upstreamable[0]?.file;
+  if (!file || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*\.patch$/u.test(file))
+    throw new Error(`Invalid patch filename for ${id}`);
+  const source = await readFile(join(repository, "patches", id, "upstreamable", file), "utf8");
+  const sections = projectPrPatch(source).patch.split(/(?=^diff --git )/mu);
+  return sections.some(
+    (section) =>
+      section.startsWith("diff --git ") &&
+      diffPaths(section).some((path) => path.startsWith("viafabricplus/")),
+  )
+    ? target.fabric
+    : undefined;
 }
 
 export async function targetIds(): Promise<string[]> {

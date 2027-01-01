@@ -98,7 +98,7 @@ test.skipIf(process.platform !== "win32")(
 );
 
 test("pushes that change a stack's patches or the pinned bases select the stacks to replay", () => {
-  const ids = ["viabedrock", "viafabricplus-bedrock"];
+  const ids = ["viabedrock", "viaproxy"];
   expect(affectedProjects(["patches/viabedrock/series.json", "docs/x.md"], ids)).toEqual([
     "viabedrock",
   ]);
@@ -208,11 +208,8 @@ test.each([
   "bedrock-marketplace",
 ])("changes in libs/%s check the consuming add-on", (library) => {
   expect(
-    affectedProjects(
-      [`libs/${library}/src/main/java/Example.java`],
-      ["viaproxy", "viafabricplus-bedrock"],
-    ),
-  ).toEqual(["viafabricplus-bedrock"]);
+    affectedProjects([`libs/${library}/src/main/java/Example.java`], ["viaproxy", "viabedrock"]),
+  ).toEqual(["viabedrock"]);
 });
 
 test.each([
@@ -252,11 +249,11 @@ test.each([
   "bedrock-crafting",
   "json-ui",
 ])("%s changes check both clients and the shared ViaBedrock adapter", (library) => {
-  const targets = ["viabedrock", "viafabricplus-bedrock", "viaproxy"];
+  const targets = ["viabedrock", "viaproxy"];
   expect(affectedProjects([`libs/${library}/build.gradle`], targets)).toEqual(targets);
 });
 
 test("shared library conventions check every Java consumer", () => {
-  const targets = ["viabedrock", "viafabricplus-bedrock", "viaproxy"];
+  const targets = ["viabedrock", "viaproxy"];
   expect(affectedProjects(["libs/java-library.gradle"], targets)).toEqual(targets);
 });

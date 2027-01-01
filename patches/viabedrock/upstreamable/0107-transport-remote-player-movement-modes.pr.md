@@ -10,7 +10,7 @@ Official Bedrock 1.26.60.5/BDS 1.26.60.6 controls use protocol 2225. Current nat
 
 Focused tests invoke the registered handlers and decode their actual output. They cover normal, respawn, teleport, head-only, known riding, absolute, and sparse updates. Fractional pitch and conflicting yaw/head values distinguish raw native inputs from the translated byte-angle target. Other cases cover unsigned duration, packet-family correlation, actor replacement, connection reset, overflow, capability gates, and local-player exclusion. The focused suite and both Checkstyle tasks pass.
 
-The [client integration](../../viafabricplus-bedrock/upstreamable/0041-interpolate-native-remote-player-movement.pr.md) records current native instruction controls, installed comparisons, and complete build validation.
+The [client integration](0041-interpolate-native-remote-player-movement.pr.md) records current native instruction controls, installed comparisons, and complete build validation.
 
 ## Limits
 

@@ -1,8 +1,10 @@
 # Patch workflow and Paper research
 
-StackAnvil keeps one ordered patch series per build target. The source checkout under `.worktrees/<project>` is a disposable Git repository; the `.patch` files and `series.json` in this repository are the saved work. This design comes from Paper's patch workflow, adapted for normal upstream Git repositories and a single upstream PR at a time.
+StackAnvil keeps one ordered patch series per upstream repository. The source checkout under `.worktrees/<project>` is a disposable Git repository; the `.patch` files and `series.json` in this repository are the saved work. This design comes from Paper's patch workflow, adapted for normal upstream Git repositories and a single upstream PR at a time.
 
-ViaBedrock and the Bedrock add-on share one upstream repository. Pin both targets to the same commit in `targets.json`. Edit the add-on under `.worktrees/viafabricplus-bedrock/viafabricplus/`. Its build embeds the core JAR from the same StackAnvil build.
+Use `viabedrock` for all stack and PR commands that affect ViaBedrock or its Fabric add-on. Edit the add-on under `.worktrees/viabedrock/viafabricplus/`. Keep both parts of one feature in the same commit and patch. Keep independently useful APIs in separate patches.
+
+Run `bun run build viafabricplus-bedrock` to build the add-on. It embeds the core JAR from the same checkout and build. The `fabric` section in `targets.json` defines the module task and reviewers.
 
 The first `stack sync` of a project in any worktree creates a bare mirror of its upstream under the repository's common Git directory, `.git/stackanvil/mirrors/`. Later checkouts in every worktree borrow its objects through Git alternates, so a new worktree does not clone the upstream from GitHub again. Do not delete a mirror while checkouts use it.
 
@@ -20,7 +22,7 @@ Replace `all` with a project ID to replay one project. The first run fetches pin
 
 Run `bun run changestack sync all` to append changes. If a replay stops, run `backfill` again after you fix the cause. Both commands resume from the last generated commit. Run `bun run changestack verify all` to reconstruct the history from the start and compare commit IDs without moving any branch.
 
-Two historical stacks need corrections. For ViaBedrock at `5a089b48`, replay uses the inventory patch's test dependencies, as confirmed by `b702f8c6`. For the add-on at `c368b973`, replay uses the corrected server status patch from `7d40b30b`. ViaFabricPlus history ends at its last tracked stack.
+Two historical stacks need corrections. For ViaBedrock at `5a089b48`, replay uses the inventory patch's test dependencies, as confirmed by `b702f8c6`. For the add-on at `c368b973`, replay uses the corrected server status patch from `7d40b30b`. ViaFabricPlus and the separate add-on history each end at their last tracked stack. Later add-on changes appear in the ViaBedrock history.
 
 ### Publish source histories
 
@@ -153,11 +155,11 @@ Use the same `--patch` option with `pr build` and `pr assign`. If a selected pat
 
 `targets.json` lists the default people for each upstream PR. `bun run pr sync <project>` assigns them and requests their reviews on a ready PR. Run `bun run pr assign <project>` to update both without pushing the branch. The tool keeps people added manually and does not request another review from someone who has already reviewed.
 
-| Project               | Default assignees and reviewers              |
-| --------------------- | -------------------------------------------- |
-| ViaBedrock            | `RaphiMC` (RK_01), `Exterminate5573`         |
-| viafabricplus-bedrock | `RaphiMC`, `Exterminate5573`, `florianreuth` |
-| ViaProxy              | `RaphiMC` (RK_01)                            |
+| Project                        | Default assignees and reviewers              |
+| ------------------------------ | -------------------------------------------- |
+| ViaBedrock                     | `RaphiMC` (RK_01), `Exterminate5573`         |
+| ViaBedrock with Fabric changes | `RaphiMC`, `Exterminate5573`, `florianreuth` |
+| ViaProxy                       | `RaphiMC` (RK_01)                            |
 
 New PRs open ready for review. If you manually convert a PR to a draft, the tool still assigns it and waits to request reviews. After you mark it ready, run `bun run pr assign <project>` or `bun run pr sync <project>`. Add `--patch <file>` to target a standalone PR. Assignment needs upstream triage or write access. Review requests need upstream write access. The command reports actions it could not complete, so an upstream maintainer can finish them.
 

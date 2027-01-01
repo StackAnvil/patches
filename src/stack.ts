@@ -171,12 +171,6 @@ export const cloneIfMissing = Effect.fn("cloneIfMissing")(function* (
       root,
     );
   }
-  // Older add-on checkouts still point at the standalone repository.
-  if (id === "viafabricplus-bedrock" && target.upstream === "ViaVersionAddons/ViaBedrock") {
-    const origin = yield* git(["remote", "get-url", "origin"], dir);
-    if (origin === "https://github.com/ViaVersionAddons/viafabricplus-bedrock.git")
-      yield* git(["remote", "set-url", "origin", `https://github.com/${target.upstream}.git`], dir);
-  }
   // Checkouts cloned before this fix still need the setting stored in their own config.
   yield* configureLongPaths(dir);
   // Generated checkouts are separate repositories, so the root .gitignore does not apply here.

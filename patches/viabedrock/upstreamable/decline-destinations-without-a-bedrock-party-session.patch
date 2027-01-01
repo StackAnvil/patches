@@ -1,12 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 15:52:42 +0100
-Subject: [PATCH] feat(matchmaking): decline destinations without a Bedrock
- party session
+Subject: [PATCH] feat(party): coordinate party chat and travel
 
 Route protocol 2259 party destinations through a platform provider and echo the opaque cookie with its decision. Without a party session the 1.26.70.3 client branches at 0x145bd81be before checking intent. A local replay confirmed negative replies for notify, optin and optout.
 
 Sending a numeric zero instead of a string produced a terminating packet 156 for malformed packet 349 in the official client. Keep untrusted values out of the diagnostic and enforce the schema limits on cookie and name.
+
+Track invitations, leader destinations and travel decisions for the active account.
+
+Use the ViaBedrock destination provider so the protocol 2259 lowercase intents reach the party leader as typed values. Check the original connection on the game thread before publishing a destination or replying.
+
+Share lobby destination validation with standalone social clients.
+
+Keep login claims and credential refresh in the client. The party library owns lobby operations and chat.
+
+Pass an omitted AppDisplayPicRaw through as absent. The shared picture
+cache distinguishes missing profile data from an explicit image reset,
+as required by the 1.26.70.3 profile options update at 0x14a5376b0.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index 7f8f2201555af8b6bb61e826251f076e7319f4e6..3e671c6e8304e2b2fdea36750b206cf9dcaff2f9 100644
@@ -273,6 +284,1989 @@ index 0000000000000000000000000000000000000000..329b4c1578b664cd13b4d08656c42a22
 +        } finally {
 +            input.release();
 +        }
++    }
++
++}
+diff --git a/viafabricplus/build.gradle b/viafabricplus/build.gradle
+index 631a959d82e37ceefbd83708114f277173919b01..333a066ad5fcd0f6ba245601dcfc062a34232510 100644
+--- a/viafabricplus/build.gradle
++++ b/viafabricplus/build.gradle
+@@ -173,6 +173,13 @@ dependencies {
+         exclude(group: "dev.opencollab", module: "libdatachannel-java")
+     }
+     jarInJar "dev.opencollab:libdatachannel-java-arch-detect:0.24.6.0-20261201.112142-16"
++    jarInJar("com.microsoft.signalr.messagepack:signalr-messagepack:9.0.4")
++    // SignalR still requests MessagePack 0.8.20 and Jackson 2.9 transitively.
++    // Keep the embedded adapter and Jackson 2 jars compatible with Jackson 3 hosts.
++    jarInJar("org.msgpack:jackson-dataformat-msgpack:0.9.12")
++    jarInJar("com.fasterxml.jackson.core:jackson-annotations:2.22")
++    jarInJar("com.fasterxml.jackson.core:jackson-core:2.22.3")
++    jarInJar("com.fasterxml.jackson.core:jackson-databind:2.22.3")
+ }
+ 
+ dependencies {
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyDestinationProvider.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyDestinationProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8f5aa29b406c70dadde04bff90ff9132ee12157
+--- /dev/null
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyDestinationProvider.java
+@@ -0,0 +1,58 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package com.viaversion.viafabricplus.bedrock.party;
++
++import net.pistonmaster.stackanvil.social.BedrockPartyDestination;
++import com.viaversion.viafabricplus.ViaFabricPlus;
++import com.viaversion.viaversion.api.connection.UserConnection;
++
++import java.util.function.Consumer;
++
++import net.minecraft.client.Minecraft;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PartyDestinationCookieIntent;
++import net.raphimc.viabedrock.protocol.provider.PartyDestinationProvider;
++
++public final class BedrockPartyDestinationProvider implements PartyDestinationProvider {
++
++    @Override
++    public void receive(
++            final UserConnection connection,
++            final String cookie,
++            final PartyDestinationCookieIntent intent,
++            final String name,
++            final Consumer<Boolean> reply) {
++        Minecraft.getInstance()
++                .execute(
++                        () -> {
++                            if (ViaFabricPlus.api().userConnection() != connection
++                                    || !connection.getChannel().isActive()) {
++                                return;
++                            }
++                            final BedrockPartyDestination.Intent destinationIntent =
++                                switch (intent) {
++                                case Notify -> BedrockPartyDestination.Intent.Notify;
++                                case OptIn -> BedrockPartyDestination.Intent.OptIn;
++                                case OptOut -> BedrockPartyDestination.Intent.OptOut;
++                            };
++                            reply.accept(BedrockPartyTravel.receiveCookie(cookie, destinationIntent, name));
++                        });
++    }
++
++}
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyInvites.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyInvites.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0aeb41f8a6c81b3492db3951f934ca6c946bb7c0
+--- /dev/null
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyInvites.java
+@@ -0,0 +1,241 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package com.viaversion.viafabricplus.bedrock.party;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import com.microsoft.signalr.HubConnection;
++import com.microsoft.signalr.HubConnectionBuilder;
++import com.microsoft.signalr.messagepack.MessagePackHubProtocol;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockXboxError;
++import com.viaversion.viafabricplus.screen.base.VFPScreen;
++import java.io.IOException;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.nio.charset.StandardCharsets;
++import java.time.Duration;
++import java.util.Base64;
++import java.util.List;
++import java.util.Map;
++import java.util.Objects;
++import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.TimeUnit;
++import net.minecraft.client.Minecraft;
++import net.minecraft.network.chat.Component;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.minecraftauth.playfab.model.PlayFabEntityToken;
++import org.jetbrains.annotations.Nullable;
++
++/** Receives invitation notifications from the PlayFab lobby PubSub hub. */
++public final class BedrockPartyInvites {
++
++    private static final URI SUBSCRIBE = URI.create("https://20ca2.playfabapi.com/Lobby/SubscribeToLobbyResource");
++    private static final URI HUB = URI.create("https://20ca2.playfabapi.com/pubsub");
++    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
++    private static final List<Invite> INVITES = new CopyOnWriteArrayList<>();
++
++    @Nullable
++    private static volatile BedrockAuthManager account;
++    @Nullable
++    private static volatile HubConnection connection;
++    @Nullable
++    private static volatile String inviteTopic;
++    @Nullable
++    private static volatile CompletableFuture<Void> starting;
++
++    private BedrockPartyInvites() {
++    }
++
++    public static List<Invite> invitations(final BedrockAuthManager selectedAccount) {
++        return account == selectedAccount ? List.copyOf(INVITES) : List.of();
++    }
++
++    public static synchronized CompletableFuture<Void> start(final BedrockAuthManager selectedAccount) {
++        if (account == selectedAccount && starting != null && !starting.isCompletedExceptionally()
++            && (!starting.isDone() || connection != null)) {
++            return starting;
++        }
++        reset();
++        account = selectedAccount;
++        starting = CompletableFuture.runAsync(() -> connect(selectedAccount));
++        return starting;
++    }
++
++    private static void connect(final BedrockAuthManager selectedAccount) {
++        HubConnection hub = null;
++        try {
++            final PlayFabEntityToken token = selectedAccount.getPlayFabToken().getUpToDate().getEntityToken();
++            hub = HubConnectionBuilder.create(HUB.toString())
++                .withHeader("X-EntityToken", token.getToken())
++                .withHeader("X-PlayFabSDK", "PlayFabMultiplayerSDK.WinGameCore-1.8.0")
++                .withHubProtocol(new MessagePackHubProtocol())
++                .withKeepAliveInterval(5_000)
++                .build();
++            final HubConnection connectedHub = hub;
++            hub.on("ReceiveMessage", message -> receive(selectedAccount, message), PubSubMessage.class);
++            hub.onClosed(error -> {
++                if (account == selectedAccount && connection == connectedHub) {
++                    connection = null;
++                    if (error != null) {
++                        ViaFabricPlusBedrock.impl().logger().warn("Bedrock party invitation stream closed", error);
++                    }
++                    CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS).execute(() -> {
++                        if (account == selectedAccount && connection == null) {
++                            start(selectedAccount).exceptionally(reconnectError -> {
++                                ViaFabricPlusBedrock.impl().logger().warn("Could not reconnect party invitations", reconnectError);
++                                return null;
++                            });
++                        }
++                    });
++                }
++            });
++            hub.start().blockingAwait();
++            final String traceId = UUID.randomUUID().toString().replace("-", "");
++            final String parentId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
++            final Map<String, String> request = Map.of("traceParent", "00-" + traceId + "-" + parentId + "-01");
++            final Map<?, ?> response = hub.invoke(Map.class, "StartOrRecoverSession", request).blockingGet();
++            final Object handle = response.get("newConnectionHandle");
++            if (!(handle instanceof String value) || value.isBlank()) {
++                throw new IOException("PlayFab returned no invitation connection handle");
++            }
++            final String topic = subscribe(token, value);
++            if (account == selectedAccount) {
++                inviteTopic = topic;
++                connection = hub;
++            } else {
++                hub.close();
++            }
++        } catch (final Exception exception) {
++            if (hub != null) {
++                hub.close();
++            }
++            throw new IllegalStateException("Could not receive Bedrock party invitations", exception);
++        }
++    }
++
++    private static String subscribe(final PlayFabEntityToken token, final String handle) throws IOException, InterruptedException {
++        final JsonObject entity = new JsonObject();
++        entity.addProperty("Id", token.getEntityId());
++        entity.addProperty("Type", token.getEntityType());
++        final JsonObject body = new JsonObject();
++        body.add("EntityKey", entity);
++        body.addProperty("PubSubConnectionHandle", handle);
++        body.addProperty("ResourceId", "@me");
++        body.addProperty("SubscriptionVersion", 1);
++        body.addProperty("Type", "LobbyInvite");
++        final HttpRequest request = HttpRequest.newBuilder(SUBSCRIBE)
++            .timeout(Duration.ofSeconds(15))
++            .header("X-EntityToken", token.getToken())
++            .header("X-PlayFabSDK", "PlayFabMultiplayerSDK.WinGameCore-1.8.0")
++            .header("Content-Type", "application/json")
++            .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
++        final HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
++        if (response.statusCode() / 100 != 2) {
++            throw BedrockXboxError.response("Bedrock party invitation subscription", response);
++        }
++        final JsonObject data = JsonParser.parseString(response.body()).getAsJsonObject();
++        final JsonObject result = data.has("data") && data.get("data").isJsonObject() ? data.getAsJsonObject("data") : data;
++        final String topic = string(result, "Topic");
++        if (topic.isBlank()) {
++            throw new IOException("PlayFab returned no invitation topic");
++        }
++        return topic;
++    }
++
++    private static void receive(final BedrockAuthManager selectedAccount, final PubSubMessage message) {
++        if (account != selectedAccount || message == null || inviteTopic == null
++            || !Objects.equals(message.topic, inviteTopic)) {
++            return;
++        }
++        try {
++            final byte[] payload = message.payloadBytes();
++            final JsonObject invitation = JsonParser.parseString(new String(payload, StandardCharsets.UTF_8)).getAsJsonObject();
++            final String lobbyId = string(invitation, "lobbyId");
++            final String connectionString = string(invitation, "connectionString");
++            if (lobbyId.isBlank() || connectionString.isBlank()) {
++                return;
++            }
++            INVITES.removeIf(existing -> existing.partyId().equals(lobbyId));
++            INVITES.add(new Invite(lobbyId, connectionString));
++            Minecraft.getInstance().execute(() ->
++                VFPScreen.showToast(
++                    Component.translatable("bedrock_party.viafabricplus.new_invite")));
++        } catch (final RuntimeException exception) {
++            ViaFabricPlusBedrock.impl().logger().warn("Could not read Bedrock party invitation", exception);
++        }
++    }
++
++    public static void dismiss(final Invite invite) {
++        INVITES.remove(invite);
++    }
++
++    public static CompletableFuture<Void> ignore(final BedrockAuthManager selectedAccount, final Invite invite) {
++        return BedrockPartyService.ignoreInvite(selectedAccount, invite.partyId()).thenRun(() -> dismiss(invite));
++    }
++
++    public static synchronized void reset() {
++        final HubConnection old = connection;
++        connection = null;
++        inviteTopic = null;
++        starting = null;
++        account = null;
++        INVITES.clear();
++        if (old != null) {
++            old.close();
++        }
++    }
++
++    private static String string(final JsonObject data, final String key) {
++        return data.has(key) && data.get(key).isJsonPrimitive() ? data.get(key).getAsString() : "";
++    }
++
++    public record Invite(String partyId, String connectionString) {
++    }
++
++    /** MessagePack maps these public fields from the SignalR payload. */
++    @SuppressWarnings("checkstyle:VisibilityModifier")
++    public static final class PubSubMessage {
++        public String topic;
++        public Object payload;
++
++        public byte[] payloadBytes() {
++            if (this.payload instanceof byte[] bytes) {
++                return bytes;
++            }
++            if (this.payload instanceof String base64) {
++                return Base64.getDecoder().decode(base64);
++            }
++            if (this.payload instanceof List<?> numbers) {
++                final byte[] bytes = new byte[numbers.size()];
++                for (int index = 0; index < numbers.size(); index++) {
++                    bytes[index] = ((Number) numbers.get(index)).byteValue();
++                }
++                return bytes;
++            }
++            return new byte[0];
++        }
++    }
++
++}
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyService.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7640a64d1a1445825a8a3d6fe5194a80814ae4b
+--- /dev/null
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyService.java
+@@ -0,0 +1,227 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package com.viaversion.viafabricplus.bedrock.party;
++
++import net.pistonmaster.stackanvil.party.PartyAccount;
++
++import net.pistonmaster.stackanvil.party.PartyService.Party;
++
++import net.pistonmaster.stackanvil.party.PartyService;
++
++import net.pistonmaster.stackanvil.party.BedrockPartyChat;
++
++import net.pistonmaster.stackanvil.social.BedrockPartyDestination;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
++import java.util.Map;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockXboxError;
++
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.minecraftauth.util.holder.Holder;
++import net.raphimc.minecraftauth.xbl.model.XblTitleToken;
++import net.raphimc.minecraftauth.xbl.model.XblXstsToken;
++import net.raphimc.minecraftauth.xbl.request.XblXstsAuthorizeRequest;
++
++import org.jetbrains.annotations.Nullable;
++
++import java.io.IOException;
++import java.net.http.HttpResponse;
++import java.util.List;
++import java.util.concurrent.CompletableFuture;
++
++/** Adapts the active client account to the party service. */
++public final class BedrockPartyService {
++
++    @Nullable
++    private static volatile BedrockAuthManager searchTokenAccount;
++    @Nullable
++    private static volatile Holder<XblXstsToken> searchToken;
++
++    private BedrockPartyService() {
++    }
++
++    /** Adds party claims only for the authenticated account that owns this login. */
++    public static void appendLoginClaims(final UserConnection user, final Map<String, Object> claims) {
++        final var addon = ViaFabricPlusBedrock.impl();
++        if (addon == null || addon.account() == null) {
++            return;
++        }
++        final var account = addon.account().get();
++        final var party = BedrockPartyService.current(account);
++        final var auth = user.get(AuthData.class);
++        if (account == null
++                || party == null
++                || auth == null
++                || !account.getSessionKeyPair()
++                        .getPublic()
++                        .equals(auth.getSessionKeyPair().getPublic())) {
++            return;
++        }
++        final var profile = account.getXboxUserProfile().getCached();
++        if (profile == null) {
++            return;
++        }
++        claims.put("PartyId", party.id());
++        claims.put("IsPartyLeader", profile.getId().equals(party.leaderXuid()));
++    }
++
++    private static XblXstsToken searchToken(final BedrockAuthManager account) throws IOException {
++        Holder<XblXstsToken> holder = searchToken;
++        if (searchTokenAccount != account || holder == null) {
++            synchronized (BedrockPartyService.class) {
++                if (searchTokenAccount != account || searchToken == null) {
++                    searchToken =
++                            new Holder<>(
++                                    () -> {
++                                        final XblTitleToken title =
++                                                account.getMsaApplicationConfig().isTitleClientId()
++                                                        ? account.getXblTitleToken().getUpToDate()
++                                                        : null;
++                                        return account.getHttpClient()
++                                                .executeAndHandle(
++                                                        new XblXstsAuthorizeRequest(
++                                                                account.getXblDeviceToken()
++                                                                        .getUpToDate(),
++                                                                account.getXblUserToken()
++                                                                        .getUpToDate(),
++                                                                title,
++                                                                "http://playfab.xboxlive.com/"));
++                                    });
++                    searchTokenAccount = account;
++                }
++                holder = searchToken;
++            }
++        }
++        return holder.getUpToDate();
++    }
++
++    @Nullable
++    public static Party current(final BedrockAuthManager account) {
++        return PartyService.current(new Account(account));
++    }
++
++    public static List<BedrockPartyChat.Message> messages(final BedrockAuthManager account) {
++        return PartyService.messages(new Account(account));
++    }
++
++    public static boolean chatConnected(final BedrockAuthManager account) {
++        return PartyService.chatConnected(new Account(account));
++    }
++
++    public static CompletableFuture<List<Party>> findJoinable(final BedrockAuthManager account) {
++        return PartyService.findJoinable(new Account(account));
++    }
++
++    public static CompletableFuture<Party> create(
++            final BedrockAuthManager account, final boolean open) {
++        return PartyService.create(new Account(account), open);
++    }
++
++    public static CompletableFuture<Party> join(
++            final BedrockAuthManager account, final String partyId) {
++        return PartyService.join(new Account(account), partyId);
++    }
++
++    public static CompletableFuture<Party> acceptInvite(
++            final BedrockAuthManager account, final String partyId, final String connectionString) {
++        return PartyService.acceptInvite(new Account(account), partyId, connectionString);
++    }
++
++    public static CompletableFuture<Void> ignoreInvite(
++            final BedrockAuthManager account, final String partyId) {
++        return PartyService.ignoreInvite(new Account(account), partyId);
++    }
++
++    public static CompletableFuture<Void> invite(
++            final BedrockAuthManager account, final String xuid) {
++        return PartyService.invite(new Account(account), xuid);
++    }
++
++    public static CompletableFuture<Void> promote(
++            final BedrockAuthManager account, final String xuid) {
++        return PartyService.promote(new Account(account), xuid);
++    }
++
++    public static CompletableFuture<Void> remove(
++            final BedrockAuthManager account, final String xuid) {
++        return PartyService.remove(new Account(account), xuid);
++    }
++
++    public static CompletableFuture<Void> leave(final BedrockAuthManager account) {
++        return PartyService.leave(new Account(account));
++    }
++
++    public static CompletableFuture<Party> refresh(final BedrockAuthManager account) {
++        return PartyService.refresh(new Account(account));
++    }
++
++    public static CompletableFuture<Party> setPrivacy(
++            final BedrockAuthManager account, final boolean open) {
++        return PartyService.setPrivacy(new Account(account), open);
++    }
++
++    public static CompletableFuture<Void> sendChat(
++            final BedrockAuthManager account, final String message) {
++        return PartyService.sendChat(new Account(account), message);
++    }
++
++    public static synchronized void reset() {
++        BedrockPartyTravel.reset();
++        BedrockPartyInvites.reset();
++        PartyService.reset();
++    }
++
++    public static CompletableFuture<Void> setDestination(
++            final BedrockAuthManager account, final @Nullable BedrockPartyDestination destination) {
++        return PartyService.setDestination(new Account(account), destination);
++    }
++
++    private record Account(BedrockAuthManager client) implements PartyAccount {
++        public String xboxAuthorization() throws IOException {
++            return this.client.getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
++        }
++
++        public String searchAuthorization() throws IOException {
++            return searchToken(this.client).getAuthorizationHeader();
++        }
++
++        public String minecraftAuthorization() throws IOException {
++            return this.client.getMinecraftSession().getUpToDate().getAuthorizationHeader();
++        }
++
++        public String entityToken() throws IOException {
++            return this.client.getPlayFabToken().getUpToDate().getEntityToken().getToken();
++        }
++
++        public String xuid() throws IOException {
++            return this.client.getXboxUserProfile().getUpToDate().getId();
++        }
++
++        public String clientVersion() {
++            return this.client.getGameVersion();
++        }
++
++        public IOException failure(final String operation, final HttpResponse<String> response) {
++            return BedrockXboxError.response(operation, response);
++        }
++    }
++
++}
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyTravel.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyTravel.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..714b834215c08a99472c4f9fef8b830507bb9290
+--- /dev/null
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyTravel.java
+@@ -0,0 +1,378 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package com.viaversion.viafabricplus.bedrock.party;
++
++import net.pistonmaster.stackanvil.social.BedrockPartyDestination;
++import com.viaversion.viafabricplus.ViaFabricPlus;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockFriendsService;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockXboxError;
++import com.viaversion.viafabricplus.bedrock.protocoltranslator.network.BedrockConnectionUtil;
++import com.viaversion.viafabricplus.bedrock.protocoltranslator.network.NetherNetJsonRpcAddress;
++import com.viaversion.viafabricplus.screen.base.VFPScreen;
++import com.viaversion.viafabricplus.util.network.ConnectionUtil;
++
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.screens.DisconnectedScreen;
++import net.minecraft.client.multiplayer.resolver.ServerAddress;
++import net.minecraft.network.chat.Component;
++import net.raphimc.minecraftauth.MinecraftAuth;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.minecraftauth.extra.realms.model.RealmsJoinInformation;
++import net.raphimc.minecraftauth.extra.realms.service.impl.BedrockRealmsService;
++import net.raphimc.viabedrock.api.BedrockProtocolVersion;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++import org.cloudburstmc.netty.channel.nethernet.config.NetherNetAddress;
++import org.jetbrains.annotations.Nullable;
++
++import java.util.Objects;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.TimeUnit;
++
++/** Party travel continues while the party screen is closed, including between worlds. */
++public final class BedrockPartyTravel {
++
++    @Nullable
++    private static BedrockAuthManager account;
++    private static String partyId = "";
++    private static String leaderId = "";
++    @Nullable
++    private static BedrockPartyDestination pending;
++    @Nullable
++    private static BedrockPartyDestination connected;
++    @Nullable
++    private static BedrockPartyDestination advertised;
++    @Nullable
++    private static BedrockPartyDestination attempted;
++    @Nullable
++    private static BedrockPartyDestination notified;
++    private static boolean follow;
++    private static boolean polling;
++    private static boolean publishing;
++    private static boolean joining;
++    private static boolean inWorld;
++    private static long nextPoll;
++    private static long nextPublish;
++    private static long nextTravel;
++
++    private BedrockPartyTravel() {
++    }
++
++    public static boolean following() {
++        return follow;
++    }
++
++    public static void following(final boolean value) {
++        follow = value;
++        attempted = null;
++        nextTravel = System.nanoTime() + TimeUnit.SECONDS.toNanos(7);
++    }
++
++    public static void prepare(final BedrockPartyDestination destination) {
++        pending = destination;
++    }
++
++    public static boolean joining() {
++        return joining;
++    }
++
++    public static void reset() {
++        account = null;
++        partyId = "";
++        leaderId = "";
++        pending = null;
++        connected = null;
++        advertised = null;
++        attempted = null;
++        notified = null;
++        follow = false;
++        polling = false;
++        publishing = false;
++        joining = false;
++        inWorld = false;
++        nextPoll = 0;
++        nextPublish = 0;
++        nextTravel = 0;
++    }
++
++    public static boolean receiveCookie(
++            final String cookie, final BedrockPartyDestination.Intent intent, final String name) {
++        final var implementation = ViaFabricPlusBedrock.impl();
++        final var active = implementation.account().get();
++        final var party = BedrockPartyService.current(active);
++        if (active == null || party == null || Minecraft.getInstance().level == null) {
++            return false;
++        }
++        final var profile = active.getXboxUserProfile().getCached();
++        if (profile == null || !profile.getId().equals(party.leaderXuid())) {
++            return false;
++        }
++        // The cookie can arrive before the first client tick after a connection finishes.
++        tick(Minecraft.getInstance());
++        if (connected == null) {
++            return false;
++        }
++        connected =
++                new BedrockPartyDestination(
++                        connected.type(), connected.id(), connected.port(), name, cookie, intent);
++        nextPublish = 0;
++        return true;
++    }
++
++    public static void tick(final Minecraft minecraft) {
++        final var implementation = ViaFabricPlusBedrock.impl();
++        if (implementation == null || implementation.account() == null) {
++            return;
++        }
++        final var active = implementation.account().get();
++        final var party = BedrockPartyService.current(active);
++        if (active != account || !Objects.equals(partyId, party == null ? "" : party.id())) {
++            final var prepared = account == null || active == account ? pending : null;
++            reset();
++            account = active;
++            partyId = party == null ? "" : party.id();
++            pending = prepared;
++        }
++        final boolean world =
++                minecraft.level != null
++                        && ViaFabricPlus.api()
++                                .targetVersion()
++                                .equals(BedrockProtocolVersion.BEDROCK_LATEST);
++        if (world && !inWorld) {
++            connected = pending;
++            pending = null;
++            if (connected == null && minecraft.getCurrentServer() != null) {
++                final var server = minecraft.getCurrentServer();
++                final var address =
++                        ServerAddress.parseString(
++                                implementation
++                                        .settings()
++                                        .replaceDefaultPort(
++                                                server.ip, BedrockProtocolVersion.BEDROCK_LATEST));
++                if (!server.ip.equals("nethernet.viafabricplus.localhost")) {
++                    connected =
++                            new BedrockPartyDestination(
++                                    BedrockPartyDestination.Type.External,
++                                    address.getHost(),
++                                    address.getPort(),
++                                    server.name,
++                                    "",
++                                    BedrockPartyDestination.Intent.Notify);
++                }
++            }
++        } else if (!world && inWorld) {
++            connected = null;
++        }
++        inWorld = world;
++        if (party == null || active == null) {
++            return;
++        }
++        final var profile = active.getXboxUserProfile().getCached();
++        if (profile == null) {
++            return;
++        }
++        final boolean leader = profile.getId().equals(party.leaderXuid());
++        if (!leaderId.equals(party.leaderXuid())) {
++            leaderId = party.leaderXuid();
++            advertised = party.destination();
++            attempted = null;
++            nextPublish = 0;
++        }
++        if (minecraft.gui.screen() instanceof DisconnectedScreen) {
++            pending = null;
++        }
++        final long now = System.nanoTime();
++        if (!polling && now >= nextPoll) {
++            polling = true;
++            nextPoll = now + TimeUnit.SECONDS.toNanos(5);
++            final String expected = party.id();
++            BedrockPartyService.refresh(active)
++                    .whenComplete(
++                            (_, error) ->
++                                    minecraft.execute(
++                                            () -> {
++                                                if (account != active || !partyId.equals(expected)) {
++                                                    return;
++                                                }
++                                                polling = false;
++                                                if (error != null) {
++                                                    nextPoll =
++                                                            System.nanoTime()
++                                                                    + TimeUnit.SECONDS.toNanos(30);
++                                                }
++                                            }));
++        }
++        if (leader && !publishing && now >= nextPublish && !Objects.equals(connected, advertised)) {
++            final var destination = connected;
++            final String expected = party.id();
++            publishing = true;
++            BedrockPartyService.setDestination(active, destination)
++                    .whenComplete(
++                            (_, error) ->
++                                    minecraft.execute(
++                                            () -> {
++                                                if (account != active || !partyId.equals(expected)) {
++                                                    return;
++                                                }
++                                                publishing = false;
++                                                if (error == null) {
++                                                    advertised = destination;
++                                                } else {
++                                                    nextPublish =
++                                                            System.nanoTime()
++                                                                    + TimeUnit.SECONDS.toNanos(30);
++                                                }
++                                            }));
++        }
++        final var destination = party.destination();
++        if (!leader
++                && destination != null
++                && (!destination.sameTarget(notified) || destination.intent() != notified.intent())
++                && !destination.sameTarget(connected)) {
++            notified = destination;
++            nextTravel = now + TimeUnit.SECONDS.toNanos(7);
++            final boolean automatic =
++                    follow && destination.intent() != BedrockPartyDestination.Intent.OptIn;
++            VFPScreen.showToast(
++                    Component.literal(
++                            "Party loading: "
++                                    + (destination.name().isBlank()
++                                            ? "host's world"
++                                            : destination.name())
++                                    + (automatic
++                                            ? ". Travel starts in 7 seconds. Turn off Travel with host to stay."
++                                            : ". Open Party and choose Join host to follow.")));
++        }
++        if (!leader
++                && follow
++                && !joining
++                && destination != null
++                && destination.intent() != BedrockPartyDestination.Intent.OptIn
++                && now >= nextTravel
++                && !destination.sameTarget(attempted)
++                && !destination.sameTarget(connected)) {
++            joinHost();
++        }
++    }
++
++    public static void joinHost() {
++        final var active = account;
++        final var party = BedrockPartyService.current(active);
++        if (active == null || party == null || party.destination() == null || joining) {
++            return;
++        }
++        final var destination = party.destination();
++        final String expected = party.id();
++        attempted = destination;
++        joining = true;
++        final CompletableFuture<Runnable> connection =
++            switch (destination.type()) {
++                case Realm -> {
++                    final var realms =
++                                new BedrockRealmsService(
++                                        MinecraftAuth.createHttpClient(),
++                                        ProtocolConstants.BEDROCK_VERSION_NAME,
++                                        active.getRealmsXstsToken());
++                    yield realms.getWorldsAsync()
++                                .thenCompose(
++                                        worlds ->
++                                                realms.joinWorldAsync(
++                                                        worlds.stream()
++                                                                .filter(
++                                                                        world ->
++                                                                                world.getId()
++                                                                                        == Long
++                                                                                                .parseLong(
++                                                                                                        destination
++                                                                                                                .id()))
++                                                                .findFirst()
++                                                                .orElseThrow(
++                                                                        () ->
++                                                                                new IllegalStateException(
++                                                                                        "The host's Realm is not in your Realm list"))))
++                                .thenApply(info -> () -> connect(info));
++                }
++                case External ->
++                    CompletableFuture.completedFuture(
++                                    () ->
++                                            ConnectionUtil.connect(
++                                                    (destination.id().contains(":")
++                                                                    ? "[" + destination.id() + "]"
++                                                                    : destination.id())
++                                                            + ":"
++                                                            + destination.port(),
++                                                    BedrockProtocolVersion.BEDROCK_LATEST));
++                case P2P ->
++                    BedrockFriendsService.joinHandle(active, destination.id())
++                                    .thenApply(
++                                            joined ->
++                                                    () ->
++                                                            BedrockConnectionUtil.connectNetherNet(
++                                                                    joined.address()));
++                case Gathering ->
++                    CompletableFuture.failedFuture(
++                                    new IllegalStateException(
++                                            "This destination requires a gathering client"));
++            };
++        connection.whenComplete(
++                (connect, error) ->
++                        Minecraft.getInstance()
++                                .execute(
++                                        () -> {
++                                            if (account != active || !partyId.equals(expected)) {
++                                                return;
++                                            }
++                                            joining = false;
++                                            final var current = BedrockPartyService.current(active);
++                                            if (current == null
++                                                    || !current.id().equals(expected)
++                                                    || !destination.sameTarget(
++                                                            current.destination())) {
++                                                return;
++                                            }
++                                            if (error != null) {
++                                                VFPScreen.showToast(
++                                                        BedrockXboxError.describe(error));
++                                                return;
++                                            }
++                                            final Minecraft minecraft = Minecraft.getInstance();
++                                            if (minecraft.level != null) {
++                                                minecraft.disconnectWithProgressScreen();
++                                            }
++                                            prepare(destination);
++                                            connect.run();
++                                        }));
++    }
++
++    public static void connect(final RealmsJoinInformation info) {
++        final String protocol = info.getNetworkProtocol();
++        if (protocol.equalsIgnoreCase(RealmsJoinInformation.PROTOCOL_DEFAULT)) {
++            ConnectionUtil.connect(info.getAddress(), BedrockProtocolVersion.BEDROCK_LATEST);
++        } else if (protocol.equalsIgnoreCase(RealmsJoinInformation.PROTOCOL_NETHERNET)) {
++            BedrockConnectionUtil.connectNetherNet(new NetherNetAddress(info.getAddress()));
++        } else if (protocol.equalsIgnoreCase(RealmsJoinInformation.PROTOCOL_NETHERNET_JSONRPC)) {
++            BedrockConnectionUtil.connectNetherNet(new NetherNetJsonRpcAddress(info.getAddress()));
++        } else {
++            throw new IllegalArgumentException("Unsupported Realm network protocol");
++        }
++    }
++
++}
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPartyScreen.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPartyScreen.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1222ea1188e250140651b655d1119e9a344f9230
+--- /dev/null
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockPartyScreen.java
+@@ -0,0 +1,919 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viafabricplus.bedrock.features.friends.ClientSocialAccount;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockSocialService;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockSocialService.SocialUser;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockXboxError;
++import net.pistonmaster.stackanvil.party.BedrockPartyChat;
++import com.viaversion.viafabricplus.bedrock.party.BedrockPartyInvites;
++import com.viaversion.viafabricplus.bedrock.party.BedrockPartyInvites.Invite;
++import com.viaversion.viafabricplus.bedrock.party.BedrockPartyService;
++import com.viaversion.viafabricplus.bedrock.visual.BedrockPlayerImages;
++import net.pistonmaster.stackanvil.party.PartyService.Member;
++import net.pistonmaster.stackanvil.party.PartyService.Party;
++import com.viaversion.viafabricplus.bedrock.party.BedrockPartyTravel;
++import com.viaversion.viafabricplus.screen.base.VFPScreen;
++import com.viaversion.viafabricplus.screen.base.list.VFPListEntry;
++import com.viaversion.viafabricplus.screen.base.list.VFPTextEntry;
++import java.util.List;
++import java.util.Map;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Set;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.TimeUnit;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.Font;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.gui.components.Button;
++import net.minecraft.client.gui.components.EditBox;
++import net.minecraft.client.gui.screens.ConfirmScreen;
++import net.minecraft.network.chat.Component;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import org.jetbrains.annotations.Nullable;
++import org.jspecify.annotations.NonNull;
++
++/** Party discovery, membership controls, invitations, and text chat. */
++public final class BedrockPartyScreen extends VFPScreen {
++
++    private static final int TABS_TOP = 48;
++    private static final int LIST_TOP = 76;
++    private static final int ROW_WIDTH = 352;
++    private static final long MEMBERS_REFRESH = TimeUnit.SECONDS.toNanos(5);
++    private static final long MEMBERS_RETRY_DELAY = TimeUnit.SECONDS.toNanos(30);
++    private static final long DISCOVERY_REFRESH = TimeUnit.SECONDS.toNanos(30);
++    private static final long DISCOVERY_RATE_LIMIT_RETRY = TimeUnit.MINUTES.toNanos(2);
++
++    private View view = View.FIND;
++    @Nullable
++    private List<Party> joinable;
++    @Nullable
++    private List<SocialUser> friends;
++    private final Map<String, String> memberNames = new HashMap<>();
++    private final Set<String> requestedNames = new HashSet<>();
++    @Nullable
++    private String selfXuid;
++    private boolean finding;
++    private boolean loadingFriends;
++    private boolean loadingSelf;
++    private boolean refreshing;
++    private boolean loadingInvites;
++    private boolean invitesFailed;
++    private boolean invitesStarted;
++    private boolean busy;
++    private boolean findFailed;
++    private boolean findRateLimited;
++    private boolean membersFailed;
++    private long lastMembersRefresh;
++    private long lastDiscoveryRefresh;
++    private int shownMessages;
++    private int shownInvites;
++    private PartyList list;
++    @Nullable
++    private EditBox chatInput;
++    private Button primary;
++    private Button secondary;
++    private Button tertiary;
++    private Button refreshButton;
++    @Nullable
++    private Button privacyButton;
++    @Nullable
++    private Button travelButton;
++    @Nullable
++    private Button followButton;
++
++    public BedrockPartyScreen() {
++        super(Component.translatable("screen.viafabricplus.bedrock_party"), true);
++    }
++
++    @Override
++    protected void init() {
++        final int tabWidth = Math.min(80, (this.width - 20) / View.values().length);
++        final int left = (this.width - tabWidth * View.values().length) / 2;
++        for (final View tab : View.values()) {
++            final Button button = Button.builder(Component.translatable("bedrock_party.viafabricplus.tab."
++                    + tab.name().toLowerCase()), _ -> this.show(tab))
++                .pos(left + tab.ordinal() * tabWidth, TABS_TOP).size(tabWidth, 20).build();
++            button.active = tab != this.view;
++            this.addRenderableWidget(button);
++        }
++
++        if (this.view == View.PARTY) {
++            this.privacyButton = this.addRenderableWidget(Button.builder(Component.empty(), _ -> this.changePrivacy())
++                .pos((this.width - 160) / 2, LIST_TOP).size(160, 20).build());
++        } else {
++            this.privacyButton = null;
++        }
++        if (this.view == View.PARTY) {
++            final int controlsWidth = Math.min(352, this.width - 24);
++            this.travelButton =
++                    this.addRenderableWidget(
++                            Button.builder(
++                                            Component.literal("Join host"),
++                                            _ -> BedrockPartyTravel.joinHost())
++                                    .pos((this.width - controlsWidth) / 2, LIST_TOP + 24)
++                                    .size(controlsWidth / 2 - 2, 20)
++                                    .build());
++            this.followButton =
++                    this.addRenderableWidget(
++                            Button.builder(
++                                            Component.empty(),
++                                            _ ->
++                                                    BedrockPartyTravel.following(
++                                                            !BedrockPartyTravel.following()))
++                                    .pos(this.width / 2 + 2, LIST_TOP + 24)
++                                    .size(controlsWidth / 2 - 2, 20)
++                                    .build());
++        } else {
++            this.travelButton = null;
++            this.followButton = null;
++        }
++        final int bottom = this.view == View.CHAT ? FOOTER_HEIGHT + 25 : FOOTER_HEIGHT;
++        this.list =
++                this.addRenderableWidget(
++                        new PartyList(
++                                this.minecraft,
++                                this.width,
++                                this.height,
++                                LIST_TOP + (this.view == View.PARTY ? 48 : 0),
++                                bottom,
++                                this.font.lineHeight * 2 + 12));
++        if (this.view == View.CHAT) {
++            final int fieldWidth = Math.min(350, this.width - 28);
++            this.chatInput = this.addRenderableWidget(new SubmitEditBox(this.font, (this.width - fieldWidth) / 2,
++                this.height - FOOTER_HEIGHT - 25, fieldWidth, 20,
++                Component.translatable("bedrock_party.viafabricplus.message"), this::sendChat));
++            this.chatInput.setHint(Component.translatable("bedrock_party.viafabricplus.message"));
++            this.chatInput.setMaxLength(256);
++        } else {
++            this.chatInput = null;
++        }
++        this.primary = Button.builder(this.label("primary"), _ -> this.primaryAction()).build();
++        this.secondary = Button.builder(this.label("secondary"), _ -> this.secondaryAction()).build();
++        this.tertiary = Button.builder(this.label("tertiary"), _ -> this.tertiaryAction()).build();
++        this.refreshButton = Button.builder(Component.translatable(this.view == View.PARTY
++            ? "bedrock_party.viafabricplus.leave" : "bedrock_party.viafabricplus.refresh"), _ -> {
++                if (this.view == View.PARTY) {
++                    this.leave();
++                } else {
++                    this.refresh();
++                }
++            }).build();
++        if (this.view == View.FIND || this.view == View.PARTY) {
++            this.addFooter(this.primary, this.secondary, this.tertiary, this.refreshButton);
++        } else {
++            this.addFooter(this.primary, this.secondary, this.refreshButton);
++        }
++        super.init();
++        this.loadSelf();
++        if (!this.invitesFailed && !this.invitesStarted) {
++            this.loadInvites();
++        }
++        if (this.view == View.FIND && this.joinable == null && !this.findFailed) {
++            this.find();
++        }
++        if (this.view == View.INVITE && this.friends == null) {
++            this.loadFriends();
++        }
++        if (this.view == View.PARTY && this.lastMembersRefresh == 0
++            && BedrockPartyService.current(this.account()) != null) {
++            this.refreshMembers();
++        }
++    }
++
++    @Override
++    public void tick() {
++        super.tick();
++        final Party party = BedrockPartyService.current(this.account());
++        final boolean leader = party != null && party.leaderXuid().equals(this.selfXuid);
++        final boolean active = party != null;
++        this.primary.active = !this.busy && switch (this.view) {
++            case FIND -> !active;
++            case PARTY -> active;
++            case INVITES -> !active && this.selectedInvite() != null;
++            case INVITE -> active && this.selectedFriend() != null;
++            case CHAT -> active && this.chatInput != null && !this.chatInput.getValue().isBlank()
++                && BedrockPartyService.chatConnected(this.account());
++        };
++        this.secondary.active = !this.busy && switch (this.view) {
++            case FIND -> !active;
++            case PARTY -> leader && this.selectedMember() != null && !this.selectedMember().xuid().equals(this.selfXuid);
++            case INVITES -> this.selectedInvite() != null;
++            case INVITE -> true;
++            case CHAT -> active;
++        };
++        this.tertiary.active = !this.busy && switch (this.view) {
++            case FIND -> !active && this.selectedParty() != null;
++            case PARTY -> leader && this.selectedMember() != null && !this.selectedMember().xuid().equals(this.selfXuid);
++            case INVITES, INVITE, CHAT -> false;
++        };
++        this.refreshButton.active = !this.busy && !this.finding && !this.loadingFriends && !this.refreshing
++            && !this.loadingInvites && !(this.view == View.FIND && this.findRateLimited
++                && System.nanoTime() - this.lastDiscoveryRefresh < DISCOVERY_REFRESH);
++        if (this.privacyButton != null) {
++            this.privacyButton.active = active && leader && !this.busy;
++            this.privacyButton.setMessage(
++                    Component.translatable(
++                            party != null && party.open()
++                                    ? "bedrock_party.viafabricplus.make_private"
++                                    : "bedrock_party.viafabricplus.make_open"));
++        }
++        if (this.travelButton != null) {
++            this.travelButton.active =
++                    active
++                            && !leader
++                            && party.destination() != null
++                            && !this.busy
++                            && !BedrockPartyTravel.joining();
++            this.followButton.active = active && !leader;
++            this.followButton.setMessage(
++                    Component.literal(
++                            "Travel with host: "
++                                    + (BedrockPartyTravel.following() ? "On" : "Off")));
++        }
++        if (active
++                && System.nanoTime() - this.lastMembersRefresh > MEMBERS_REFRESH
++                && !this.refreshing) {
++            this.refreshMembers();
++        }
++        if (this.view == View.FIND && System.nanoTime() - this.lastDiscoveryRefresh > DISCOVERY_REFRESH && !this.finding) {
++            this.find();
++        }
++        if (this.view == View.CHAT) {
++            final int size = BedrockPartyService.messages(this.account()).size();
++            if (size != this.shownMessages) {
++                this.shownMessages = size;
++                this.rebuildWidgets();
++            }
++        }
++        if (this.view == View.INVITES && this.account() != null) {
++            final int count = BedrockPartyInvites.invitations(this.account()).size();
++            if (count != this.shownInvites) {
++                this.shownInvites = count;
++                this.rebuildWidgets();
++            }
++        }
++    }
++
++    @Override
++    public void renderTitle(final GuiGraphicsExtractor graphics) {
++        super.renderTitle(graphics);
++        graphics.centeredText(this.font, this.title, this.width / 2, 32, -1);
++    }
++
++    private Component label(final String action) {
++        final String key = "bedrock_party.viafabricplus." + this.view.name().toLowerCase() + "." + action;
++        return Component.translatable(key);
++    }
++
++    private void show(final View tab) {
++        this.view = tab;
++        this.rebuildWidgets();
++    }
++
++    @Nullable
++    private BedrockAuthManager account() {
++        return ViaFabricPlusBedrock.impl().account().get();
++    }
++
++    private void loadSelf() {
++        final BedrockAuthManager account = this.account();
++        if (account == null || this.selfXuid != null || this.loadingSelf) {
++            return;
++        }
++        this.loadingSelf = true;
++        account.getXboxUserProfile().getUpToDateAsync().thenAcceptAsync(profile -> {
++            this.loadingSelf = false;
++            if (this.account() == account) {
++                this.selfXuid = profile.getId();
++                BedrockPlayerImages.remember(profile.getId(),
++                    profile.getSettings().get("AppDisplayPicRaw"));
++            }
++        }, Minecraft.getInstance()).exceptionally(error -> this.fail("Failed to load party identity", error));
++    }
++
++    private void loadInvites() {
++        final BedrockAuthManager account = this.account();
++        if (account == null || this.loadingInvites) {
++            return;
++        }
++        this.loadingInvites = true;
++        BedrockPartyInvites.start(account).thenRunAsync(() -> {
++            this.loadingInvites = false;
++            this.invitesFailed = false;
++            this.invitesStarted = true;
++            if (this.view == View.INVITES) {
++                this.rebuildWidgets();
++            }
++        }, Minecraft.getInstance()).exceptionally(error -> {
++            ViaFabricPlusBedrock.impl().logger().error("Failed to receive Bedrock party invitations", error);
++            Minecraft.getInstance().execute(() -> {
++                this.loadingInvites = false;
++                this.invitesFailed = true;
++                if (this.view == View.INVITES) {
++                    showToast(BedrockXboxError.describe(error));
++                    this.rebuildWidgets();
++                }
++            });
++            return null;
++        });
++    }
++
++    private void loadFriends() {
++        final BedrockAuthManager account = this.account();
++        if (account == null || this.loadingFriends) {
++            return;
++        }
++        this.loadingFriends = true;
++        BedrockSocialService.friends(new ClientSocialAccount(account)).thenAcceptAsync(users -> {
++            this.loadingFriends = false;
++            if (this.account() == account) {
++                this.friends = users;
++                if (this.view == View.INVITE || this.view == View.PARTY) {
++                    this.rebuildWidgets();
++                }
++            }
++        }, Minecraft.getInstance()).exceptionally(error -> this.fail("Failed to load party invitees", error));
++    }
++
++    private void find() {
++        final BedrockAuthManager account = this.account();
++        if (account == null || this.finding) {
++            return;
++        }
++        this.finding = true;
++        this.findFailed = false;
++        this.findRateLimited = false;
++        this.lastDiscoveryRefresh = System.nanoTime();
++        BedrockPartyService.findJoinable(account).thenAcceptAsync(parties -> {
++            this.finding = false;
++            if (this.account() == account) {
++                this.joinable = parties;
++                if (this.view == View.FIND) {
++                    this.rebuildWidgets();
++                }
++            }
++        }, Minecraft.getInstance()).exceptionally(error -> {
++            this.findFailed = true;
++            this.findRateLimited = BedrockXboxError.isRateLimited(error);
++            if (this.findRateLimited) {
++                this.lastDiscoveryRefresh = System.nanoTime() + DISCOVERY_RATE_LIMIT_RETRY - DISCOVERY_REFRESH;
++            }
++            return this.fail("Failed to find Bedrock parties", error);
++        });
++    }
++
++    private void refreshMembers() {
++        final BedrockAuthManager account = this.account();
++        if (account == null || this.refreshing || BedrockPartyService.current(account) == null) {
++            return;
++        }
++        this.refreshing = true;
++        this.lastMembersRefresh = System.nanoTime();
++        BedrockPartyService.refresh(account).thenAcceptAsync(party -> {
++            this.refreshing = false;
++            this.membersFailed = false;
++            this.resolveNames(account, party);
++            if (this.view == View.PARTY) {
++                this.rebuildWidgets();
++            }
++        }, Minecraft.getInstance()).exceptionally(error -> {
++            ViaFabricPlusBedrock.impl().logger().warn("Failed to refresh Bedrock party", error);
++            Minecraft.getInstance().execute(() -> {
++                this.refreshing = false;
++                this.lastMembersRefresh = System.nanoTime() + MEMBERS_RETRY_DELAY - MEMBERS_REFRESH;
++                if (!this.membersFailed) {
++                    showToast(BedrockXboxError.describe(error));
++                    this.membersFailed = true;
++                }
++            });
++            return null;
++        });
++    }
++
++    private void resolveNames(final BedrockAuthManager account, final Party party) {
++        final List<String> missing = party.members().stream().map(Member::xuid)
++            .filter(xuid -> !xuid.equals(this.selfXuid) && !this.requestedNames.contains(xuid))
++            .toList();
++        if (missing.isEmpty()) {
++            return;
++        }
++        this.requestedNames.addAll(missing);
++        BedrockSocialService.profileNames(new ClientSocialAccount(account), missing).thenAcceptAsync(names -> {
++            if (this.account() == account) {
++                this.memberNames.putAll(names);
++                if (this.view == View.PARTY) {
++                    this.rebuildWidgets();
++                }
++            }
++        }, Minecraft.getInstance()).exceptionally(error -> {
++            ViaFabricPlusBedrock.impl().logger().warn("Could not resolve party member names", error);
++            Minecraft.getInstance().execute(() -> this.requestedNames.removeAll(missing));
++            return null;
++        });
++    }
++
++    private void refresh() {
++        switch (this.view) {
++            case FIND -> this.find();
++            case PARTY -> this.refreshMembers();
++            case INVITES -> {
++                this.invitesStarted = false;
++                this.loadInvites();
++            }
++            case INVITE -> this.loadFriends();
++            case CHAT -> this.rebuildWidgets();
++        }
++    }
++
++    private void primaryAction() {
++        switch (this.view) {
++            case FIND -> this.create(false);
++            case PARTY -> this.show(View.INVITE);
++            case INVITES -> this.acceptInvite();
++            case INVITE -> this.invite();
++            case CHAT -> this.sendChat();
++        }
++    }
++
++    private void secondaryAction() {
++        switch (this.view) {
++            case FIND -> this.create(true);
++            case PARTY -> this.promote();
++            case INVITES -> this.ignoreInvite();
++            case INVITE -> this.show(View.PARTY);
++            case CHAT -> this.show(View.PARTY);
++        }
++    }
++
++    private void tertiaryAction() {
++        switch (this.view) {
++            case FIND -> this.join();
++            case PARTY -> this.remove();
++            case INVITES, INVITE, CHAT -> {
++            }
++        }
++    }
++
++    private void create(final boolean open) {
++        final BedrockAuthManager account = this.account();
++        if (account != null && !this.busy) {
++            this.run(BedrockPartyService.create(account, open), () -> this.show(View.PARTY));
++        }
++    }
++
++    private void join() {
++        final BedrockAuthManager account = this.account();
++        final Party selected = this.selectedParty();
++        if (account != null && selected != null && !this.busy) {
++            this.run(BedrockPartyService.join(account, selected.id()), () -> this.show(View.PARTY));
++        }
++    }
++
++    private void invite() {
++        final BedrockAuthManager account = this.account();
++        final SocialUser selected = this.selectedFriend();
++        if (account != null && selected != null && !this.busy) {
++            this.run(BedrockPartyService.invite(account, selected.xuid()), () ->
++                showToast(Component.translatable("bedrock_party.viafabricplus.invited", selected.name())));
++        }
++    }
++
++    private void acceptInvite() {
++        final BedrockAuthManager account = this.account();
++        final Invite selected = this.selectedInvite();
++        if (account != null && selected != null && BedrockPartyService.current(account) == null && !this.busy) {
++            this.run(BedrockPartyService.acceptInvite(account, selected.partyId(), selected.connectionString()), () -> {
++                BedrockPartyInvites.dismiss(selected);
++                this.show(View.PARTY);
++            });
++        }
++    }
++
++    private void ignoreInvite() {
++        final BedrockAuthManager account = this.account();
++        final Invite selected = this.selectedInvite();
++        if (account != null && selected != null && !this.busy) {
++            this.run(BedrockPartyInvites.ignore(account, selected), () -> this.rebuildWidgets());
++        }
++    }
++
++    private void promote() {
++        final BedrockAuthManager account = this.account();
++        final Member selected = this.selectedMember();
++        if (account != null && selected != null && !this.busy) {
++            this.run(BedrockPartyService.promote(account, selected.xuid()), this::refreshMembers);
++        }
++    }
++
++    private void changePrivacy() {
++        final BedrockAuthManager account = this.account();
++        final Party party = BedrockPartyService.current(account);
++        if (account != null && party != null && party.leaderXuid().equals(this.selfXuid) && !this.busy) {
++            this.run(BedrockPartyService.setPrivacy(account, !party.open()), () -> this.show(View.PARTY));
++        }
++    }
++
++    private void remove() {
++        final BedrockAuthManager account = this.account();
++        final Member selected = this.selectedMember();
++        if (account == null || selected == null || this.busy) {
++            return;
++        }
++        VFPScreen.setScreen(new ConfirmScreen(confirmed -> {
++            VFPScreen.setScreen(this);
++            if (confirmed) {
++                this.run(BedrockPartyService.remove(account, selected.xuid()), this::refreshMembers);
++            }
++        }, Component.translatable("bedrock_party.viafabricplus.remove_confirm", this.name(selected.xuid())),
++            Component.translatable("bedrock_party.viafabricplus.remove_explanation")));
++    }
++
++    private void sendChat() {
++        final BedrockAuthManager account = this.account();
++        if (account == null || this.chatInput == null || this.chatInput.getValue().isBlank() || this.busy
++            || BedrockPartyService.current(account) == null || !BedrockPartyService.chatConnected(account)) {
++            return;
++        }
++        final String message = this.chatInput.getValue();
++        this.run(BedrockPartyService.sendChat(account, message), () -> {
++            if (this.chatInput != null) {
++                this.chatInput.setValue("");
++            }
++        });
++    }
++
++    private void leave() {
++        final BedrockAuthManager account = this.account();
++        if (account != null && BedrockPartyService.current(account) != null && !this.busy) {
++            this.run(BedrockPartyService.leave(account), () -> {
++                this.lastMembersRefresh = 0;
++                this.show(View.FIND);
++                this.find();
++            });
++        }
++    }
++
++    private <T> void run(final CompletableFuture<T> task, final Runnable success) {
++        this.busy = true;
++        task.thenAcceptAsync(_ -> {
++            this.busy = false;
++            success.run();
++        }, Minecraft.getInstance()).exceptionally(error -> this.fail("Bedrock party action failed", error));
++    }
++
++    private Void fail(final String operation, final Throwable error) {
++        ViaFabricPlusBedrock.impl().logger().error(operation, error);
++        Minecraft.getInstance().execute(() -> {
++            this.busy = false;
++            this.finding = false;
++            this.loadingFriends = false;
++            this.loadingSelf = false;
++            this.refreshing = false;
++            showToast(BedrockXboxError.describe(error));
++            this.rebuildWidgets();
++        });
++        return null;
++    }
++
++    @Nullable
++    private Party selectedParty() {
++        return this.list.getFocused() instanceof PartyEntry entry ? entry.party : null;
++    }
++
++    @Nullable
++    private Invite selectedInvite() {
++        return this.list.getFocused() instanceof InviteEntry entry ? entry.invite : null;
++    }
++
++    @Nullable
++    private Member selectedMember() {
++        return this.list.getFocused() instanceof MemberEntry entry ? entry.member : null;
++    }
++
++    @Nullable
++    private SocialUser selectedFriend() {
++        return this.list.getFocused() instanceof FriendEntry entry ? entry.user : null;
++    }
++
++    private String name(final String xuid) {
++        if (xuid.equals(this.selfXuid)) {
++            final String display = ViaFabricPlusBedrock.impl().account().displayName();
++            return display == null ? Component.translatable("bedrock_party.viafabricplus.you").getString() : display;
++        }
++        if (this.friends != null) {
++            for (final SocialUser friend : this.friends) {
++                if (friend.xuid().equals(xuid)) {
++                    return friend.name();
++                }
++            }
++        }
++        final String memberName = this.memberNames.get(xuid);
++        if (memberName != null) {
++            return memberName;
++        }
++        return Component.translatable("bedrock_party.viafabricplus.player").getString();
++    }
++
++    private static String fit(final Font font, final String value, final int available) {
++        if (available <= 0) {
++            return "";
++        }
++        if (font.width(value) <= available) {
++            return value;
++        }
++        final String ellipsis = "…";
++        return font.plainSubstrByWidth(value, Math.max(0, available - font.width(ellipsis))) + ellipsis;
++    }
++
++    private enum View {
++        FIND, PARTY, INVITES, INVITE, CHAT
++    }
++
++    private final class PartyList extends ActionList {
++
++        private PartyList(final Minecraft minecraft, final int width, final int height, final int top, final int bottom,
++                          final int entryHeight) {
++            super(minecraft, width, height, top, bottom, entryHeight);
++            switch (BedrockPartyScreen.this.view) {
++                case FIND -> this.findEntries();
++                case PARTY -> this.memberEntries();
++                case INVITES -> this.inviteEntries();
++                case INVITE -> this.friendEntries();
++                case CHAT -> this.chatEntries();
++            }
++        }
++
++        @Override
++        protected boolean activate(final VFPListEntry entry) {
++            if (BedrockPartyScreen.this.busy) {
++                return false;
++            }
++            final BedrockAuthManager account = BedrockPartyScreen.this.account();
++            final boolean inParty = account != null && BedrockPartyService.current(account) != null;
++            if (BedrockPartyScreen.this.view == View.FIND && entry instanceof PartyEntry && !inParty) {
++                BedrockPartyScreen.this.join();
++            } else if (BedrockPartyScreen.this.view == View.INVITES && entry instanceof InviteEntry && !inParty) {
++                BedrockPartyScreen.this.acceptInvite();
++            } else if (BedrockPartyScreen.this.view == View.INVITE && entry instanceof FriendEntry && inParty) {
++                BedrockPartyScreen.this.invite();
++            } else {
++                return false;
++            }
++            return true;
++        }
++
++        private void findEntries() {
++            if (BedrockPartyScreen.this.joinable == null) {
++                this.addEntry(new VFPTextEntry(Component.translatable(BedrockPartyScreen.this.findRateLimited
++                    ? "bedrock_party.viafabricplus.rate_limited" : BedrockPartyScreen.this.findFailed
++                        ? "bedrock_party.viafabricplus.load_failed" : "bedrock_party.viafabricplus.loading")));
++            } else if (BedrockPartyScreen.this.joinable.isEmpty()) {
++                this.addEntry(new VFPTextEntry(Component.translatable("bedrock_party.viafabricplus.none")));
++            } else {
++                BedrockPartyScreen.this.joinable.forEach(party -> this.addEntry(new PartyEntry(party)));
++            }
++        }
++
++        private void memberEntries() {
++            final Party party = BedrockPartyService.current(BedrockPartyScreen.this.account());
++            if (party == null) {
++                this.addEntry(new VFPTextEntry(Component.translatable("bedrock_party.viafabricplus.not_in_party")));
++                return;
++            }
++            this.addEntry(new VFPTextEntry(Component.translatable(party.open()
++                ? "bedrock_party.viafabricplus.open_count" : "bedrock_party.viafabricplus.private_count",
++                party.members().size(), party.maxPlayers())));
++            party.members().forEach(member -> this.addEntry(new MemberEntry(member, member.xuid().equals(party.leaderXuid()))));
++        }
++
++        private void inviteEntries() {
++            final BedrockAuthManager account = BedrockPartyScreen.this.account();
++            if (account == null) {
++                return;
++            }
++            final List<Invite> pending = BedrockPartyInvites.invitations(account);
++            if (pending.isEmpty()) {
++                this.addEntry(new VFPTextEntry(Component.translatable(BedrockPartyScreen.this.invitesFailed
++                    ? "bedrock_party.viafabricplus.invites_failed" : BedrockPartyScreen.this.loadingInvites
++                        ? "bedrock_party.viafabricplus.loading" : "bedrock_party.viafabricplus.no_invites")));
++            } else {
++                pending.forEach(invite -> this.addEntry(new InviteEntry(invite)));
++            }
++        }
++
++        private void friendEntries() {
++            if (BedrockPartyScreen.this.friends == null) {
++                this.addEntry(new VFPTextEntry(Component.translatable("bedrock_party.viafabricplus.loading_friends")));
++            } else if (BedrockPartyScreen.this.friends.isEmpty()) {
++                this.addEntry(new VFPTextEntry(Component.translatable("bedrock_party.viafabricplus.no_friends")));
++            } else {
++                BedrockPartyScreen.this.friends.forEach(friend -> this.addEntry(new FriendEntry(friend)));
++            }
++        }
++
++        private void chatEntries() {
++            if (BedrockPartyService.current(BedrockPartyScreen.this.account()) == null) {
++                this.addEntry(new VFPTextEntry(Component.translatable("bedrock_party.viafabricplus.not_in_party")));
++            } else {
++                final List<BedrockPartyChat.Message> messages = BedrockPartyService.messages(BedrockPartyScreen.this.account());
++                if (messages.isEmpty()) {
++                    this.addEntry(new VFPTextEntry(Component.translatable("bedrock_party.viafabricplus.no_messages")));
++                } else {
++                    messages.forEach(message -> this.addEntry(new ChatEntry(message)));
++                }
++            }
++        }
++
++        @Override
++        public int getRowWidth() {
++            return Math.min(ROW_WIDTH, this.width - 20);
++        }
++
++    }
++
++    private abstract static class TextRow extends VFPListEntry {
++
++        protected abstract String title();
++
++        protected String xuid() {
++            return "";
++        }
++
++        protected String detail() {
++            return "";
++        }
++
++        @Override
++        @NonNull
++        public Component getNarration() {
++            return Component.literal(this.title() + (this.detail().isBlank() ? "" : ", " + this.detail()));
++        }
++
++        @Override
++        public void mappedRender(final GuiGraphicsExtractor graphics, final int entryWidth, final int entryHeight) {
++            final Font font = Minecraft.getInstance().font;
++            final String xuid = this.xuid();
++            final int portrait = xuid.isBlank() ? 0 : Math.min(23, entryHeight - 5);
++            final int textX = SLOT_MARGIN + (portrait == 0 ? 0 : portrait + 5);
++            if (portrait > 0) {
++                BedrockPlayerImages.draw(graphics, xuid, SLOT_MARGIN, (entryHeight - portrait) / 2, portrait);
++            }
++            graphics.text(font, fit(font, this.title(), entryWidth - textX - SLOT_MARGIN), textX,
++                this.detail().isBlank() ? (entryHeight - font.lineHeight) / 2 : SLOT_MARGIN + 1, -1);
++            if (!this.detail().isBlank()) {
++                graphics.text(font, fit(font, this.detail(), entryWidth - textX - SLOT_MARGIN), textX,
++                    SLOT_MARGIN + font.lineHeight + 4, 0xFFB8B8B8);
++            }
++        }
++
++    }
++
++    private final class PartyEntry extends TextRow {
++
++        private final Party party;
++
++        private PartyEntry(final Party party) {
++            this.party = party;
++        }
++
++        @Override
++        protected String title() {
++            return BedrockPartyScreen.this.name(this.party.leaderXuid());
++        }
++
++        @Override
++        protected String xuid() {
++            return this.party.leaderXuid();
++        }
++
++        @Override
++        protected String detail() {
++            return Component.translatable("bedrock_party.viafabricplus.open_count", this.party.members().size(),
++                this.party.maxPlayers()).getString();
++        }
++
++    }
++
++    private final class MemberEntry extends TextRow {
++
++        private final Member member;
++        private final boolean leader;
++
++        private MemberEntry(final Member member, final boolean leader) {
++            this.member = member;
++            this.leader = leader;
++        }
++
++        @Override
++        protected String title() {
++            return BedrockPartyScreen.this.name(this.member.xuid());
++        }
++
++        @Override
++        protected String xuid() {
++            return this.member.xuid();
++        }
++
++        @Override
++        protected String detail() {
++            return Component.translatable(this.leader ? "bedrock_party.viafabricplus.leader"
++                : "bedrock_party.viafabricplus.member").getString();
++        }
++
++    }
++
++    private static final class InviteEntry extends TextRow {
++
++        private final Invite invite;
++
++        private InviteEntry(final Invite invite) {
++            this.invite = invite;
++        }
++
++        @Override
++        protected String title() {
++            return Component.translatable("bedrock_party.viafabricplus.invitation").getString();
++        }
++
++        @Override
++        protected String detail() {
++            return Component.translatable("bedrock_party.viafabricplus.invitation_detail").getString();
++        }
++
++    }
++
++    private static final class FriendEntry extends TextRow {
++
++        private final SocialUser user;
++
++        private FriendEntry(final SocialUser user) {
++            this.user = user;
++        }
++
++        @Override
++        protected String title() {
++            return this.user.name();
++        }
++
++        @Override
++        protected String xuid() {
++            return this.user.xuid();
++        }
++
++        @Override
++        protected String detail() {
++            return Component.translatable(this.user.online() ? "bedrock_friends.viafabricplus.online"
++                : "bedrock_friends.viafabricplus.offline").getString();
++        }
++
++    }
++
++    private final class ChatEntry extends TextRow {
++
++        private final BedrockPartyChat.Message message;
++
++        private ChatEntry(final BedrockPartyChat.Message message) {
++            this.message = message;
++        }
++
++        @Override
++        protected String title() {
++            final String sender = this.message.sender();
++            return sender.matches("[0-9]+") ? BedrockPartyScreen.this.name(sender) : sender;
++        }
++
++        @Override
++        protected String xuid() {
++            final String sender = this.message.sender();
++            return sender.matches("[0-9]+") ? sender : "";
++        }
++
++        @Override
++        protected String detail() {
++            return this.message.text();
++        }
++
++    }
++
++}
+diff --git a/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyDestinationTest.java b/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyDestinationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..958d34876ad96263b6932fe06b69f1f6bb421552
+--- /dev/null
++++ b/viafabricplus/src/test/java/com/viaversion/viafabricplus/bedrock/party/BedrockPartyDestinationTest.java
+@@ -0,0 +1,106 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package com.viaversion.viafabricplus.bedrock.party;
++
++import net.pistonmaster.stackanvil.social.BedrockPartyDestination;
++import static org.junit.jupiter.api.Assertions.*;
++
++import com.google.gson.JsonObject;
++
++import org.junit.jupiter.api.Test;
++
++final class BedrockPartyDestinationTest {
++
++    @Test
++    void malformedLobbyDataCannotStartTravel() {
++        final JsonObject lobby = new JsonObject();
++        assertNull(BedrockPartyDestination.parse(lobby));
++        lobby.addProperty("DestinationType", "External");
++        lobby.addProperty("DestinationId", "play.example.com");
++        lobby.addProperty("DestinationPort", "19132");
++        final var valid = BedrockPartyDestination.parse(lobby);
++        assertNotNull(valid);
++        assertEquals(BedrockPartyDestination.Intent.Notify, valid.intent());
++        for (final String port : new String[] {"0", "-1", "65536", "19132.5", "invalid"}) {
++            lobby.addProperty("DestinationPort", port);
++            assertNull(BedrockPartyDestination.parse(lobby));
++        }
++        lobby.addProperty("DestinationPort", "19132");
++        lobby.addProperty("Intent", "Unknown");
++        assertNull(BedrockPartyDestination.parse(lobby));
++    }
++
++    @Test
++    void renamedDestinationsDoNotRestartTravelButNewCookiesDo() {
++        final var original =
++                new BedrockPartyDestination(
++                        BedrockPartyDestination.Type.External,
++                        "play.example.com",
++                        19132,
++                        "First name",
++                        "first",
++                        BedrockPartyDestination.Intent.Notify);
++        final var renamed =
++                new BedrockPartyDestination(
++                        original.type(),
++                        original.id(),
++                        original.port(),
++                        "New name",
++                        original.cookie(),
++                        BedrockPartyDestination.Intent.OptIn);
++        assertTrue(original.sameTarget(renamed));
++        assertFalse(
++                original.sameTarget(
++                        new BedrockPartyDestination(
++                                original.type(),
++                                original.id(),
++                                original.port(),
++                                renamed.name(),
++                                "second",
++                                original.intent())));
++        assertFalse(original.sameTarget(null));
++    }
++
++    @Test
++    void realmIdsMustFitTheServiceIntegerRange() {
++        for (final String id : new String[] {"0", "-1", "1/other", "9223372036854775808"}) {
++            assertThrows(
++                    IllegalArgumentException.class,
++                    () ->
++                            new BedrockPartyDestination(
++                                    BedrockPartyDestination.Type.Realm,
++                                    id,
++                                    0,
++                                    "",
++                                    "",
++                                    BedrockPartyDestination.Intent.Notify));
++        }
++        assertDoesNotThrow(
++                () ->
++                        new BedrockPartyDestination(
++                                BedrockPartyDestination.Type.Realm,
++                                Long.toString(Long.MAX_VALUE),
++                                0,
++                                "",
++                                "",
++                                BedrockPartyDestination.Intent.OptIn));
 +    }
 +
 +}

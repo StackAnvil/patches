@@ -37,7 +37,7 @@ These controls use actual 1.26.60.6 server definitions, with no resource-pack mo
 Both routes preserve the server's `*` version and generator `2` through Overworld, Nether, and return transitions.
 Both settings and the dictionary become unavailable during level replacement. Each replacement receives a fresh mirror, and the original block coefficients return with the Overworld.
 Regressions cover wire encoding, reset replacement, disconnect, unknown generator IDs, and exact wildcard, suffix, and malformed version text.
-The [boat provider controls](../../viafabricplus-bedrock/upstreamable/0025-send-completed-local-physics-to-viabedrock.pr.md) establish the bounded native version-selection path.
+The [boat provider controls](0025-send-completed-local-physics-to-viabedrock.pr.md) establish the bounded native version-selection path.
 A stable read-only snapshot of the original 1.26.60.5 registry covers all 1,480 palette names and 23,960 finalized state caches.
 Every state agrees with its type's default. The compiled coefficients match native bits for all 1,382 hardcoded types.
 A regression carries vanilla coefficients through dictionary encoding and both block layers while preserving unresolved class defaults.

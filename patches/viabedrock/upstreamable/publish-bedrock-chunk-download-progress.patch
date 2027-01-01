@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 10:28:35 +0100
-Subject: [PATCH] feat(resource-packs): publish Bedrock chunk download progress
+Subject: [PATCH] feat(resource-packs): show and cancel active Bedrock pack
+ transfers
 
 Bedrock 1.26.70.3 displays the completed pack count and received
 archive bytes while waiting for missing chunks. Publish a single
@@ -11,6 +12,20 @@ screen never reads the mutable chunk table.
 Count accepted bytes only, including a short final chunk that
 arrives early. Detach replaced downloads and keep completed totals
 until the last concurrent transfer leaves the tracker.
+
+During a local Bedrock 1.26.70.3 transfer held one chunk short,
+the client showed Downloading packs [0 / 1], 2.2MB / 2.3MB and
+a progress bar. Escape closed the connection. Java 26.4.1 showed
+Joining world and waited for the remaining chunk.
+
+Read progress from the current connecting screen connection. Keep
+the Java layout and use its Cancel button for Escape so both paths
+perform the same cleanup. Leave other connections and loading
+phases alone.
+
+A repeated chunk before completion pushes the native 1.26.70.3
+byte counter past the advertised length. Keep the actual count
+but cap the painted fill at the end of the bar.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
 index 2f4a0c6ace7a7945e812d4697c41e38d1e68f2dd..2c9ffd779f4d3d583422887edc2cbfb87bd78b33 100644
@@ -129,3 +144,131 @@ index 3f627cdef4f8dc60ebaa2d48d005f1c32abcab0c..7f1f55125c62a6bc3c6cbb186bcd6599
      @Test
      void trailingPackDataCannotReplaceTheDownloadOrConsumeAnOutstandingChunk() throws Exception {
          final var protocol = new PackProtocol();
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinBedrockPackProgress.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinBedrockPackProgress.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..18c3e4345c49ef37979706d4d5a9a28f6b850143
+--- /dev/null
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinBedrockPackProgress.java
+@@ -0,0 +1,98 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.core.connection;
++
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.viaversion.viafabricplus.bedrock.resourcepack.BedrockResourcePackPrompt;
++import com.viaversion.viafabricplus.injection.access.core.IConnection;
++import net.minecraft.client.gui.Font;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.gui.components.Button;
++import net.minecraft.client.gui.screens.ConnectScreen;
++import net.minecraft.client.gui.screens.Screen;
++import net.minecraft.client.input.KeyEvent;
++import net.minecraft.network.Connection;
++import net.minecraft.network.chat.CommonComponents;
++import net.minecraft.network.chat.Component;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackDownloadTracker;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackDownloadTracker.Progress;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++
++@Mixin(ConnectScreen.class)
++public abstract class MixinBedrockPackProgress extends Screen {
++
++    @Shadow
++    private volatile Connection connection;
++
++    protected MixinBedrockPackProgress() {
++        super(Component.empty());
++    }
++
++    @Unique
++    private Progress bedrockPackProgress() {
++        final Connection current = this.connection;
++        if (!(current instanceof IConnection extension) || !current.isConnected()) {
++            return null;
++        }
++        final var user = extension.viaFabricPlus$getUserConnection();
++        final var tracker = user == null ? null : user.get(ResourcePackDownloadTracker.class);
++        return tracker == null ? null : tracker.progress();
++    }
++
++    @Override
++    public boolean keyPressed(final KeyEvent event) {
++        if (event.isEscape() && this.bedrockPackProgress() != null) {
++            for (final var child : this.children()) {
++                if (child instanceof Button button && button.isActive() && button.getMessage().equals(CommonComponents.GUI_CANCEL)) {
++                    button.onPress(event);
++                    return true;
++                }
++            }
++        }
++        return super.keyPressed(event);
++    }
++
++    @WrapOperation(method = "extractRenderState", at = @At(value = "INVOKE",
++            target = "Lnet/minecraft/client/gui/GuiGraphicsExtractor;centeredText(Lnet/minecraft/client/gui/Font;Lnet/minecraft/network/chat/Component;III)V"), require = 1)
++    private void drawBedrockPackProgress(final GuiGraphicsExtractor graphics, final Font font, final Component status,
++                                         final int x, final int y, final int color, final Operation<Void> original) {
++        final Progress progress = this.bedrockPackProgress();
++        if (progress == null) {
++            original.call(graphics, font, status, x, y, color);
++            return;
++        }
++
++        final Component title = Component.translatable("bedrock_resource_packs.viafabricplus.downloading", progress.completed(), progress.total());
++        original.call(graphics, font, title, x, y, color);
++        graphics.centeredText(font, "(" + BedrockResourcePackPrompt.formatSize(progress.receivedBytes()) + " / "
++                + BedrockResourcePackPrompt.formatSize(progress.totalBytes()) + ")", x, y + 15, color);
++        final int left = x - 100;
++        final int width = (int) (200L * Math.min(progress.receivedBytes(), progress.totalBytes()) / progress.totalBytes());
++        graphics.fill(left, y + 33, left + 200, y + 36, 0xFF353535);
++        if (width > 0) {
++            graphics.fill(left, y + 33, left + width, y + 36, 0xFF83C932);
++        }
++    }
++
++}
+diff --git a/viafabricplus/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/viafabricplus/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+index 16621a580a8743c49ecd1647593f25babe5f0c5f..7e15370ffaf5f6e6e14a76e42694bb9d394d16eb 100644
+--- a/viafabricplus/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
++++ b/viafabricplus/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+@@ -122,6 +122,7 @@
+   "bedrock_settings.viafabricplus.resource_pack_downloads.all": "Download everything",
+   "bedrock_settings.viafabricplus.resource_pack_downloads.required": "Download required only",
+   "bedrock_resource_packs.viafabricplus.title": "Download Resource Packs?",
++  "bedrock_resource_packs.viafabricplus.downloading": "Downloading packs [%s / %s]",
+   "bedrock_resource_packs.viafabricplus.message.optional": "This world has optional Resource Packs applied to it. Would you like to download them before you join?",
+   "bedrock_resource_packs.viafabricplus.message.optionalAndRequired": "This world has optional Resource Packs and required Resource Packs from Add-Ons applied to it. Would you like to download all packs or only the ones required to join?",
+   "bedrock_resource_packs.viafabricplus.message.required": "This world has required Resource Packs from Add-Ons applied to it. Would you like to download them and join?",
+diff --git a/viafabricplus/src/main/resources/viafabricplus-bedrock.mixins.json b/viafabricplus/src/main/resources/viafabricplus-bedrock.mixins.json
+index 308d90ee543e841f84126786c20dbc56ba4af807..38d3b642855f66cf29957b00aa903dfbdf2f61a5 100644
+--- a/viafabricplus/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/viafabricplus/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -62,6 +62,7 @@
+     "core.access.MixinConfirmScreen",
+     "core.access.MixinServerAddress",
+     "core.connection.ConnectScreenAccess",
++    "core.connection.MixinBedrockPackProgress",
+     "core.connection.MixinProtocolTranslationImpl",
+     "core.connection.MixinConnectScreen_1",
+     "core.connection.MixinConnection",

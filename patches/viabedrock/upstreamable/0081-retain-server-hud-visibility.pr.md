@@ -34,7 +34,7 @@ Core Checkstyle passes on the complete stack.
 The preceding complete build reports 875 tests passed and 110 skipped across core, converter, and add-on suites.
 
 Live Java 26.3 tests verify state delivery through direct connections and ViaProxy.
-The [client integration](../../viafabricplus-bedrock/upstreamable/0021-apply-server-element-visibility-restrictions.pr.md) records visible results and remaining comparisons.
+The [client integration](0021-apply-server-element-visibility-restrictions.pr.md) records visible results and remaining comparisons.
 Java has no standard protocol operation for individual HUD visibility.
 Ordinary clients retain their local presentation and receive no unregistered custom payload.
 This patch does not implement player fog or the missing native-only HUD widgets.

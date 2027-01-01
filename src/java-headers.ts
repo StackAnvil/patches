@@ -11,10 +11,6 @@ class JavaHeaderError extends Schema.TaggedError<
 
 // Read the notice and package spacing from the pinned revision, including its copyright years.
 const examples = new Map([
-  [
-    "viafabricplus-bedrock",
-    "viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinInventoryScreen.java",
-  ],
   ["viabedrock", "src/main/java/net/raphimc/viabedrock/ViaBedrock.java"],
   ["viaproxy", "src/main/java/net/raphimc/viaproxy/ViaProxy.java"],
 ]);

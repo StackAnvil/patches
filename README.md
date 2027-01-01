@@ -2,7 +2,7 @@
 
 **Website:** [stackanvil.pistonmaster.net](https://stackanvil.pistonmaster.net) · [Player guide](https://stackanvil.pistonmaster.net/getting-started/) · [Build from source](https://stackanvil.pistonmaster.net/build-from-source/) · [Downloads](https://stackanvil.pistonmaster.net/releases/)
 
-StackAnvil is a place to test changes across ViaBedrock, viafabricplus-bedrock, and ViaProxy. It pins [CubeConverter source](cubeconverter.json) and a ViaFabricPlus build. Each upstream-sized feature lives in one patch. Contributors can try the full build while upstream reviews one feature at a time.
+StackAnvil is a place to test changes across ViaBedrock, its Fabric add-on, and ViaProxy. It pins [CubeConverter source](cubeconverter.json) and a ViaFabricPlus build. Each upstream-sized feature lives in one patch. Contributors can try the full build while upstream reviews one feature at a time.
 
 We welcome bug reports, test results, and patches. You do not need to work on all three patch targets. Start with the project you know.
 
@@ -27,11 +27,10 @@ Each project has up to four ordered groups in `patches/<project>/series.json`:
 
 The full build applies every group in that order. Our upstream PR branch starts at clean upstream and applies only the first upstreamable patch.
 
-| Project               | Upstream                                                                                             | Patch series                                               |
-| --------------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| ViaBedrock            | [ViaVersionAddons/ViaBedrock](https://github.com/ViaVersionAddons/ViaBedrock)                        | [`series.json`](patches/viabedrock/series.json)            |
-| viafabricplus-bedrock | [ViaBedrock / viafabricplus](https://github.com/ViaVersionAddons/ViaBedrock/tree/main/viafabricplus) | [`series.json`](patches/viafabricplus-bedrock/series.json) |
-| ViaProxy              | [ViaVersion/ViaProxy](https://github.com/ViaVersion/ViaProxy)                                        | [`series.json`](patches/viaproxy/series.json)              |
+| Project               | Upstream                                                                      | Patch series                                    |
+| --------------------- | ----------------------------------------------------------------------------- | ----------------------------------------------- |
+| ViaBedrock and Fabric | [ViaVersionAddons/ViaBedrock](https://github.com/ViaVersionAddons/ViaBedrock) | [`series.json`](patches/viabedrock/series.json) |
+| ViaProxy              | [ViaVersion/ViaProxy](https://github.com/ViaVersion/ViaProxy)                 | [`series.json`](patches/viaproxy/series.json)   |
 
 ## Try a stack
 

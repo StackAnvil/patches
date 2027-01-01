@@ -7,10 +7,10 @@ import { Effect, Record as EffectRecord, Schema } from "effect";
 import { parseJson, encodeIndentedJson, optionalEnv, required } from "./guards.ts";
 import { cubeModuleNames } from "./artifact-names.ts";
 import { cubeConverterTarget, cubeSource, type CubeTarget } from "./cubeconverter.ts";
-import { buildOrder } from "./dependencies.ts";
-import { getTarget, getTargets, listArtifacts, root, type Target } from "./model.ts";
+import { buildOrder, buildTargets } from "./dependencies.ts";
+import { fabricForPr, getTarget, getTargets, listArtifacts, root, type Target } from "./model.ts";
 import { command, scratchEnvironment } from "./process.ts";
-import { StackError, sync } from "./stack.ts";
+import { StackError, sync, workdir } from "./stack.ts";
 import { prepareViaFabricPlus } from "./viafabricplus.ts";
 import { installLibDataChannel, readLibDataChannelPin } from "./libdatachannel.ts";
 import { verifyBuiltinUi, verifyEmbeddedBuiltinUi, builtinUiResource } from "./bedrock-ui.ts";
@@ -494,6 +494,11 @@ const runGradle = Effect.fn("runGradle")(function* (
       return yield* StackError.make({ message: `Missing StackAnvil ${property} for ${id}` });
     versionArgs.push(`-P${property}=${base}.${buildId}`);
   }
+  // Gradle also configures the root project when building its Fabric module.
+  if (id === "viafabricplus-bedrock") {
+    const cube = required(built.get("cubeconverter"), "The core CubeConverter dependency");
+    versionArgs.push(`-PstackanvilCubeConverterVersion=${cube.version}`);
+  }
   for (const dependency of target.dependsOn) {
     const coordinate = built.get(dependency);
     if (!coordinate) return yield* StackError.make({ message: `Missing build for ${dependency}` });
@@ -536,7 +541,12 @@ const buildOne = Effect.fn("buildOne")(function* (
   libDataChannelVersion?: string,
 ) {
   const { target } = input;
-  const dir = "sha256" in target ? yield* cubeSource(root, target) : yield* sync(id);
+  const dir =
+    "sha256" in target
+      ? yield* cubeSource(root, target)
+      : id === "viafabricplus-bedrock"
+        ? workdir("viabedrock")
+        : yield* sync(id);
   yield* runGradle(
     id,
     input,
@@ -752,7 +762,11 @@ export async function prepareJavaChecks(
       Effect.runPromise,
     );
   }
-  return check;
+  return async (id: string, dir: string) => {
+    await check(id, dir);
+    if (targets[id]?.fabric && inputs.has("viafabricplus-bedrock"))
+      await check("viafabricplus-bedrock", dir);
+  };
 }
 
 export const build = Effect.fn("build")(function* (id: string) {
@@ -762,7 +776,10 @@ export const build = Effect.fn("build")(function* (id: string) {
   const buildId =
     tag?.slice("stack-v".length) ??
     (yield* command("git", ["rev-parse", "HEAD"], root)).slice(0, 8);
-  const targets = id === "viafabricplus" ? undefined : yield* Effect.promise(() => getTargets());
+  const targets =
+    id === "viafabricplus"
+      ? undefined
+      : yield* Effect.promise(async () => buildTargets(await getTargets()));
   const order = targets === undefined ? [] : buildOrder(targets, id);
   if (order.length > 0) print("Checking JDKs and bundled resources");
   const inputs = yield* Effect.promise(() => prepareBuildInputs(order, targets ?? {}));
@@ -793,7 +810,12 @@ export const build = Effect.fn("build")(function* (id: string) {
 
 export const buildPr = Effect.fn("buildPr")(function* (id: string, patchFile?: string) {
   const target = yield* Effect.promise(() => getTarget(id));
+  const fabric = yield* Effect.promise(() => fabricForPr(id, target, patchFile));
   const builtinAssets = yield* Effect.promise(() => builtinAssetArguments(id));
+  if (fabric)
+    builtinAssets.push(
+      ...(yield* Effect.promise(() => builtinAssetArguments("viafabricplus-bedrock"))),
+    );
   const environment = yield* Effect.promise(() => buildEnvironment(target.java));
   const dir = yield* sync(id, "pr", patchFile);
   const gradle = gradleCommand(
@@ -805,6 +827,14 @@ export const buildPr = Effect.fn("buildPr")(function* (id: string, patchFile?: s
   const artifacts = yield* Effect.promise(() =>
     listArtifacts(artifactProjectDirectory(dir, target.artifactProject)),
   );
+  if (fabric) {
+    const moduleArtifacts = yield* Effect.promise(() =>
+      listArtifacts(artifactProjectDirectory(dir, fabric.artifactProject)),
+    );
+    if (moduleArtifacts.length === 0)
+      return yield* StackError.make({ message: "No Fabric PR JAR found" });
+    artifacts.push(...moduleArtifacts);
+  }
   if (artifacts.length === 0)
     return yield* StackError.make({ message: `No PR JAR artifacts found for ${id}` });
   const output = patchFile

@@ -16,4 +16,4 @@ The add-on reads `viabedrock:full_bright` and `viabedrock:persist_formatting` to
 
 ## Limits
 
-Static analysis established the half-strength tint on unlit faces and the two face flags. The renderer can substitute white in one graphics mode. Two global flags also affect the tint, and their conditions remain unknown. The [add-on renderer](../../viafabricplus-bedrock/upstreamable/0047-draw-bedrock-sign-text-like-the-native-client.pr.md) handles the light sample between adjacent levels and wraps long lines.
+Static analysis established the half-strength tint on unlit faces and the two face flags. The renderer can substitute white in one graphics mode. Two global flags also affect the tint, and their conditions remain unknown. The [add-on renderer](0047-draw-bedrock-sign-text-like-the-native-client.pr.md) handles the light sample between adjacent levels and wraps long lines.

@@ -1,10 +1,18 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { buildOrder } from "../src/dependencies.ts";
+import { buildOrder, buildTargets, releaseProjects } from "../src/dependencies.ts";
 import { required } from "../src/guards.ts";
-import { getTarget, getTargets } from "../src/model.ts";
+import { fabricForPr, getTarget, getTargets } from "../src/model.ts";
 
 test("dependent targets build after their patched dependencies", async () => {
-  const order = buildOrder(await getTargets(), "viafabricplus-bedrock");
+  const stacks = await getTargets();
+  const targets = buildTargets(stacks);
+  const order = buildOrder(targets, "viafabricplus-bedrock");
+  expect(stacks["viafabricplus-bedrock"]).toBeUndefined();
+  expect(targets["viafabricplus-bedrock"]?.baseSha).toBe(stacks["viabedrock"]?.baseSha);
+  expect(await releaseProjects()).toContain("viafabricplus-bedrock");
   expect(order.at(-1)).toBe("viafabricplus-bedrock");
   expect(order.slice(0, 2)).toEqual(["cubeconverter", "viabedrock"]);
   expect(buildOrder(await getTargets(), "cubeconverter")).toEqual(["cubeconverter"]);
@@ -38,4 +46,33 @@ test("inherited object members are unknown targets", async () => {
   expect(() => buildOrder(targets, "constructor")).toThrow("Unknown target constructor");
   expect(() => buildOrder(targets, "__proto__")).toThrow("Unknown target __proto__");
   await expect(getTarget("toString")).rejects.toThrow(/^Unknown target toString\./u);
+});
+
+test("only production changes in the Fabric module add its reviewers to a core PR", async () => {
+  const target = await getTarget("viabedrock");
+  const repository = await mkdtemp(join(tmpdir(), "stackanvil-pr-"));
+  const directory = join(repository, "patches", "viabedrock", "upstreamable");
+  const change = (path: string) => `diff --git a/${path} b/${path}
+--- a/${path}
++++ b/${path}
+@@ -1 +1 @@
+-before
++after
+`;
+  try {
+    await mkdir(directory, { recursive: true });
+    const moduleFor = async (path: string) => {
+      await writeFile(
+        join(directory, "feature.patch"),
+        change("src/main/Core.java") + change(path),
+      );
+      return fabricForPr("viabedrock", target, "feature.patch", repository);
+    };
+    expect(await moduleFor("viafabricplus/src/test/ScreenTest.java")).toBeUndefined();
+    expect((await moduleFor("viafabricplus/src/main/Screen.java"))?.prAssignees).toContain(
+      "florianreuth",
+    );
+  } finally {
+    await rm(repository, { recursive: true, force: true });
+  }
 });

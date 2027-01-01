@@ -2,7 +2,14 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
 import { parseJson } from "./guards.ts";
-import { getSeries, getTarget, root, type Target, type UpstreamablePatch } from "./model.ts";
+import {
+  fabricForPr,
+  getSeries,
+  getTarget,
+  root,
+  type Target,
+  type UpstreamablePatch,
+} from "./model.ts";
 import { parsePatchMessage } from "./patch-message.ts";
 import { gh, git } from "./process.ts";
 import { assertPrProductionChanges, prMode, StackError, sync } from "./stack.ts";
@@ -59,10 +66,9 @@ export function missingPrParticipants(desired: string[], pr: PrParticipants) {
   };
 }
 
-export function prHead(id: string, patchFile?: string): string {
-  const prefix = id === "viafabricplus-bedrock" ? "stackanvil/viafabricplus" : "stackanvil";
+export function prHead(patchFile?: string): string {
   const name = patchFile ? prMode(patchFile).slice("pr-".length) : "north-star";
-  return `${prefix}/${name}`;
+  return `stackanvil/${name}`;
 }
 
 function selectedPatch(series: UpstreamablePatch[], patchFile?: string): UpstreamablePatch {
@@ -103,12 +109,13 @@ export const updatePrParticipants = Effect.fn("updatePrParticipants")(function* 
   patchFile?: string,
 ) {
   const target = yield* Effect.promise(() => getTarget(id));
-  const url = prUrl ?? (yield* openPrForHead(target, prHead(id, patchFile)))?.url;
+  const url = prUrl ?? (yield* openPrForHead(target, prHead(patchFile)))?.url;
   if (!url)
     return yield* StackError.make({
-      message: `No open PR for ${id} from ${prHead(id, patchFile)}`,
+      message: `No open PR for ${id} from ${prHead(patchFile)}`,
     });
-  const desired = [...new Set(target.prAssignees)];
+  const fabric = yield* Effect.promise(() => fabricForPr(id, target, patchFile));
+  const desired = [...new Set(fabric?.prAssignees ?? target.prAssignees)];
   if (desired.length === 0) return { url, desired, added: [], requested: [] };
 
   const repositoryText = yield* gh(["api", `repos/${target.upstream}`], root);
@@ -260,7 +267,7 @@ export const syncPr = Effect.fn("syncPr")(function* (
     return yield* StackError.make({ message: `Expected exactly one PR commit, found ${count}` });
   yield* assertPrProductionChanges(dir, target.baseSha, false, id);
   const remote = `https://github.com/${target.fork}.git`;
-  const head = prHead(id, patchFile);
+  const head = prHead(patchFile);
   const remoteHead = yield* git(["ls-remote", remote, `refs/heads/${head}`], dir);
   const expected = remoteHead.split("\t")[0] ?? "";
   yield* git(

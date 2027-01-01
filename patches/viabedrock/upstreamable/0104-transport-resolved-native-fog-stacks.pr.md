@@ -1,6 +1,4 @@
-# World-resolved native fog transport
-
-## Purpose
+## Fog transport and client transitions
 
 Publish commands, biome settings, and pack-defined defaults through `viabedrock:fog` payload version 4.
 Each complete distance setting carries its optional `transition_fog`.
@@ -24,3 +22,11 @@ Prior direct and ViaProxy controls cover commands, removal, empty commands, and 
 
 Exact sky pixels, biome blending, combined vision effects, other render modes, fluids, and weather remain open.
 The [owning patch](0104-transport-resolved-native-fog-stacks.patch) retains the rationale and versioned evidence.
+
+## Suggested verification
+
+Push two fog settings, remove the top one and sample the transition. Check that the previous setting becomes active again.
+
+## Local regression coverage
+
+Run `FogFrameTest`, `FogStackTest` and `SubmergedDimTest` in `libs/bedrock-environment`.

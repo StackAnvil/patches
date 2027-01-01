@@ -24,6 +24,20 @@ export function buildOrder(targets: Record<string, Target>, requested: string): 
   return ordered;
 }
 
+/** The Fabric artifact uses the same pinned checkout as the core it embeds. */
+export function buildTargets(stacks: Record<string, Target>): Record<string, Target> {
+  const targets: Record<string, Target> = {};
+  Object.setPrototypeOf(targets, null);
+  for (const [id, stack] of EffectRecord.toEntries(stacks)) {
+    targets[id] = stack;
+    if (stack.fabric) {
+      const { fabric, ...core } = stack;
+      targets["viafabricplus-bedrock"] = { ...core, ...fabric, dependsOn: [id] };
+    }
+  }
+  return targets;
+}
+
 export async function releaseProjects() {
-  return buildOrder(await getTargets(), "all");
+  return buildOrder(buildTargets(await getTargets()), "all");
 }

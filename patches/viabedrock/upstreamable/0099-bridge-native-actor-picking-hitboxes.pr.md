@@ -1,16 +1,10 @@
-# feat(entities): bridge authoritative native picking hitboxes
-
-## Purpose
+## Actor bounds and target selection
 
 Keep native picking boxes, Java interaction proxies and negotiated client snapshots above the shared metadata state. Preserve alias click coordinates, connection lifetimes and ordinary Java interaction fallback.
 
 ## Design constraints
 
 Send negotiated actor bounds and atomic picks with exact actor lifetime and hit context. Keep ordinary Java attacks when the capability is unavailable. Preserve block occlusion and server authority. V2 separates physical reach from the padded hit surface and advertises attack support in empty worlds.
-
-Prerequisites:
-
-- viabedrock/0002-preserve-sparse-properties-and-composed-metadata.patch: Land retained metadata and actor bounds before native picking integration.
 
 ## Validation and remaining limits
 
@@ -29,3 +23,11 @@ The [remote-player spawn control](0106-align-retained-remote-spawn-origins.pr.md
 The [owning patch](0099-bridge-native-actor-picking-hitboxes.patch) retains implementation rationale and versioned evidence.
 
 [Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0099-bridge-native-actor-picking-hitboxes.patch#L6-L83)
+
+## Suggested verification
+
+Place two actors along one ray and move the nearer one away. Check the selected identity and reported attack target.
+
+## Local regression coverage
+
+`BedrockActorPickingStateTest`, `NativeActorColorPayloadTest`

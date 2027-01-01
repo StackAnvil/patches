@@ -6,7 +6,7 @@ import { patchPaths, getSeries, getTargets, root, type Target } from "./model.ts
 import { command, gitCommand, scratchEnvironment } from "./process.ts";
 import { checkJavaHeaders } from "./java-headers.ts";
 import { prepareJavaChecks, sharedBedrockLibraries } from "./build.ts";
-import { buildOrder } from "./dependencies.ts";
+import { buildOrder, buildTargets } from "./dependencies.ts";
 import { upstreamMirror } from "./mirror.ts";
 
 const scratchConfig = [
@@ -44,7 +44,7 @@ export function affectedProjects(files: readonly string[], ids: readonly string[
     changed.add("viabedrock");
     changed.add("viaproxy");
   }
-  if (files.some((file) => file.startsWith("libs/"))) changed.add("viafabricplus-bedrock");
+  if (files.some((file) => file.startsWith("libs/"))) changed.add("viabedrock");
   return ids.filter((id) => changed.has(id));
 }
 
@@ -196,15 +196,24 @@ export async function verifyStacks(
     // Patch files merge as plain text, so check the committed snapshot, not the working tree.
     const commit = await runGit(["rev-parse", revision], root);
     const snapshot = await extractSnapshot(commit, scratch, "snapshot", java);
-    const targets = await getTargets(snapshot);
+    const stacks = await getTargets(snapshot);
+    const targets = buildTargets(stacks);
     const failures: string[] = [];
-    const affected = affectedProjects(files, Record.keys(targets));
-    const order = java ? [...new Set(affected.flatMap((id) => buildOrder(targets, id)))] : affected;
+    const affected = affectedProjects(files, Record.keys(stacks));
+    const order = java
+      ? [
+          ...new Set(
+            affected.flatMap((id) =>
+              buildOrder(targets, stacks[id]?.fabric ? "viafabricplus-bedrock" : id),
+            ),
+          ),
+        ]
+      : affected;
     const check = java
       ? await prepareJavaChecks(order, targets, snapshot, commit.slice(0, 8))
       : undefined;
     for (const id of order) {
-      const target = targets[id];
+      const target = stacks[id];
       if (!target) continue;
       const failed = await replayStack(id, target, snapshot, scratch, undefined, check);
       if (failed)

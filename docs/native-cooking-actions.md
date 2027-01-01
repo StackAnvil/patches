@@ -259,6 +259,6 @@ Default hosts consume the double-pressed `coalesce_stack` slot mapping without m
 Broader source-selection transitions and other input modes remain unfinished.
 The shared bundle controller retains padded selection through publication-bound extraction and replies.
 Native physical bundle navigation bindings remain unverified.
-Installed selected-cell extraction uses an admitted authored fixture. See the [container validation](../patches/viafabricplus-bedrock/upstreamable/0029-present-authored-native-containers.pr.md).
+Installed selected-cell extraction uses an admitted authored fixture. See the [container validation](../patches/viabedrock/upstreamable/0029-present-authored-native-containers.pr.md).
 Native state registration and isolated callback execution do not establish live controller delivery.
 A local request test does not establish native graphical behavior or complete server transaction recovery.

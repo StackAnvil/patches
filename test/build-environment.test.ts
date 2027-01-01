@@ -8,7 +8,7 @@ import {
   gradleCommand,
   prepareBuildInputs,
 } from "../src/build.ts";
-import { buildOrder } from "../src/dependencies.ts";
+import { buildOrder, buildTargets } from "../src/dependencies.ts";
 import { getTargets, root } from "../src/model.ts";
 
 const variables = [
@@ -134,7 +134,7 @@ test("a full build reports every missing input before the first Gradle build", a
   process.env["STACKANVIL_REQUIRE_ALL_OREUI_SHAPERS"] = "1";
   process.env["STACKANVIL_JAVA_17"] = await jdk("21.0.11");
   process.env["STACKANVIL_JAVA_25"] = await jdk("25.0.1");
-  const targets = await getTargets();
+  const targets = buildTargets(await getTargets());
   await copyFile(join(root,"cubeconverter.json"),join(repository,"cubeconverter.json"));
   const result = prepareBuildInputs(buildOrder(targets, "all"), targets, repository);
   // CubeConverter and ViaBedrock come first in the order, but the add-on's inputs are still checked.
