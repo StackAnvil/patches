@@ -37,6 +37,14 @@ debris with Slow Falling. Native 60 fps captures showed debris
 after removal at 5.8 blocks above ground but none after removal
 at 2.6 or 1.2 blocks. Count only the remaining unassisted descent.
 
+Start the next descent at the target of a queued near teleport.
+The predicted position stays live until history replay. Counting
+from it includes the teleport itself and the preceding fall.
+In a paired 1.26.70.3 and Java 26.4.1 drop, BDS sent mode 2 after
+eleven ticks and moved the player one block above the floor. Only
+Java raised debris at that landing. Test the mode 2 packet through
+confirmation and the first accepted position.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index fab9818e876ee23c080af93993c0c97fb1f0fb13..6d9a011d63aca5945e23a27625c90f3b2dd55a04 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -124,18 +132,19 @@ index fab9818e876ee23c080af93993c0c97fb1f0fb13..6d9a011d63aca5945e23a27625c90f3b
          this.sleepingInputPosition = null;
          this.prevPosition = position;
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
-index 378d683c38b7c7fcf6ad6e0a8edd73612df34d33..a0299488128c2bcbb0d0c00e04859220e5060d99 100644
+index 378d683c38b7c7fcf6ad6e0a8edd73612df34d33..8e95e9460197f7861ed5b9b4fe3855acf1816634 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
-@@ -125,6 +125,7 @@ public class Entity {
+@@ -125,6 +125,8 @@ public class Entity {
       */
      protected Position3f rotation = Position3f.ZERO;
      protected boolean onGround;
 +    private float fallDistance;
++    private Position3f replayFallOrigin;
      protected final Map<ActorDataIds, EntityData> entityData = new EnumMap<>(ActorDataIds.class);
      private final UUID nativeLifetime = UUID.randomUUID();
      private NativeActorMessage.Snapshot publishedNativeState;
-@@ -315,7 +316,7 @@ public class Entity {
+@@ -315,7 +317,7 @@ public class Entity {
      }
  
      /** The block that CurrentlyStandingOnBlockSystem finds under the actor's collision box (see {@link ActorStepSounds#standingBlock}). */
@@ -144,7 +153,7 @@ index 378d683c38b7c7fcf6ad6e0a8edd73612df34d33..a0299488128c2bcbb0d0c00e04859220
          final float halfWidth = this.boundingBoxDimensions().width().orElse(0F) / 2F;
          return ActorStepSounds.standingBlock(this.position, feet.x() - halfWidth, feet.y(), feet.z() - halfWidth, feet.x() + halfWidth,
                  feet.z() + halfWidth, (x, y, z) -> {
-@@ -643,6 +644,7 @@ public class Entity {
+@@ -643,6 +645,7 @@ public class Entity {
  
      /** Retain admitted network movement independently of ignored updates and live simulation. */
      public void admitSpatialUpdate(final Position3f position, final short flags, final long interpolationTicks) {
@@ -152,16 +161,25 @@ index 378d683c38b7c7fcf6ad6e0a8edd73612df34d33..a0299488128c2bcbb0d0c00e04859220
          this.spatialAction = ActorSpatialCommand.Action.MOVE;
          this.admittedPosition = position;
          this.admittedMovementFlags = flags;
-@@ -723,6 +725,20 @@ public class Entity {
+@@ -723,6 +726,29 @@ public class Entity {
          return MathUtil.byte2Float((byte) ((wrapped - 180F) / 360F * 256F));
      }
  
++    /** A replayed teleport changes the descent origin before prediction replaces the live position. */
++    public final void resetFallForReplay(final Position3f target) {
++        this.fallDistance = 0F;
++        this.replayFallOrigin = target;
++    }
++
 +    /** Count only admitted airborne descent. Ground contact, upward travel and teleports end a fall. */
 +    public final void trackFall(final Position3f next, final boolean reset) {
 +        if (reset || this.position == null) {
 +            this.fallDistance = 0F;
++            this.replayFallOrigin = null;
 +        } else if (next != null) {
-+            final float descent = this.position.y() - next.y();
++            final Position3f origin = this.replayFallOrigin != null ? this.replayFallOrigin : this.position;
++            this.replayFallOrigin = null;
++            final float descent = origin.y() - next.y();
 +            this.fallDistance = descent > 0F && Float.isFinite(descent) ? this.fallDistance + descent : 0F;
 +        }
 +    }
@@ -186,10 +204,18 @@ index 4ce990da22bfa53368b80fa4f9ce05882fa0870c..8a16468775d7c81a9f7ecd7b0573ea34
                      if (!(entity instanceof PlayerEntity) || !channels.hasChannel(NativeKineticHit.CHANNEL)
                              || !NativeActorMessage.hasStateChannel(channels::hasChannel)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-index 0dd4f122549a72655043707f552c8bde1d199b5e..1f2a2e4af9b9b6c8c61954b8fdf33f135b0ccad9 100644
+index 0dd4f122549a72655043707f552c8bde1d199b5e..ac052d5fb2074924373cefa216e71cdefe4d6c49 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-@@ -240,6 +240,7 @@ public final class OtherPlayerPackets {
+@@ -232,6 +232,7 @@ public final class OtherPlayerPackets {
+                         clientPlayer.nativeActorSnapshot().lifetime(), wrapper.get(Types.VAR_INT, 0), timing, position, clientPlayer.movementEyeOffset(),
+                         onGround));
+                 state.send(BedrockProtocol.class);
++                clientPlayer.resetFallForReplay(position);
+                 predictions.discardPending();
+                 return;
+             }
+@@ -240,6 +241,7 @@ public final class OtherPlayerPackets {
                      && (ridingEntityRuntimeId == 0 || entityTracker.getEntityByRid(ridingEntityRuntimeId) == null)) {
                  entity.interpolatePlayerEvents(position);
              }
@@ -493,3 +519,33 @@ index 0000000000000000000000000000000000000000..4dff14ebaf88cb943ec1680d649ef685
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NearTeleportReplayPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NearTeleportReplayPacketTest.java
+index d3a7ebaa31d2650a92172a5f6de5e407749664d5..6feb3149cef173c8327b40d3190c61932ef9303b 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/NearTeleportReplayPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NearTeleportReplayPacketTest.java
+@@ -88,6 +88,25 @@ class NearTeleportReplayPacketTest {
+         }
+     }
+ 
++    @Test
++    void countsOnlyDescentFromTheReplayedTeleportTarget() throws Exception {
++        final Fixture fixture = new Fixture(true);
++        final var player = fixture.player;
++        player.setInitiallySpawned();
++        player.trackFall(CURRENT.add(0, -4, 0), false);
++        final Position3f target = CURRENT.add(0, -5, 0);
++        final var output = fixture.receive(PositionMode.Teleport, target, 0, 9, false);
++        try {
++            Types.VAR_INT.readPrimitive(output);
++            player.confirmTeleport(Types.VAR_INT.readPrimitive(output));
++            assertEquals(CURRENT, player.position());
++            player.updatePlayerPosition(target.x(), target.y() - player.eyeOffset() - 0.25, target.z(), (short) 0);
++            assertEquals(0.25F, player.fallDistance(), 0.00001F);
++        } finally {
++            output.release();
++        }
++    }
++
+     @Test
+     void queuesModeTwoBelowSixteenBlocksAsHistoricalTeleport() throws Exception {
+         for (float distance : new float[]{0F, 0.8901727199554443F, 15.999999046325684F}) {
