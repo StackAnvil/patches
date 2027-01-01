@@ -38,6 +38,13 @@ PlayerSpawn in twelve NetherNet joins, including a detached camera
 fixture. The number of earlier updates varied. Do not replay a fixed
 count or synthesize a perspective before the client reports one.
 
+In private 1.26.70.3 NetherNet joins, holding ReadyToSpawn until
+390 or 520 ms after the first settings reply produced a refresh
+105 or 17 ms after Ready, then another after PlayerSpawn. Delivering
+Ready and PlayerSpawn a millisecond apart produced one refresh.
+Queue the initial position refresh for the next connection tick.
+Consume it if a new view or PlayerSpawn already sent a request.
+
 Bedrock 1.26.70.3 registers named cameras from packet 198 at
 0x143c8fd20 and resolves inheritance at 0x14173a2d0. Packet 321
 identifies the selected camera by name. A numeric instruction
@@ -863,6 +870,20 @@ index 0000000000000000000000000000000000000000..85671fd16cd36eacced263449f265957
 +    private CameraPackets() { }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 2ec86050bd60faaf0c8535ebc000daddf49c0bfb..2a6fb9b16c1a69c5089d52441e356efbdcb7ffbc 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -172,6 +172,9 @@ public final class ClientPlayerPackets {
+                             PacketFactory.sendJavaContainerSetContent(wrapper.user(), inventoryTracker.getInventoryContainer()); // Java client always resets inventory on respawn. Resend it
+                         }
+                         inventoryTracker.getInventoryContainer().sendSelectedHotbarSlotToClient(); // Java client always resets selected hotbar slot on respawn. Resend it
++                    } else {
++                        // PlayerSpawn or a new perspective can satisfy this refresh before the next tick.
++                        wrapper.user().get(CameraEffectsStorage.class).queueInitialPositionRefresh();
+                     }
+                     wrapper.cancel();
+ 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 index 0a65ea8d6583f56df036d5b94fb1704b14dc4a32..f80ac4f1d5408b823f007f230627966b7f8eef4b 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
@@ -980,10 +1001,10 @@ index 55738520c8eb86f52e131c9c2f4ecde028fb512f..253dbfb51bbc9f75c9f2ae9711580e33
          protocol.registerServerboundTransition(ServerboundConfigurationPackets1_21_9.KEEP_ALIVE, null, PacketWrapper::cancel);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1df353872189e94cb951720f94ecf71e4cd1aaee
+index 0000000000000000000000000000000000000000..b4acca7546abba3688a680c83a2a29719d1957c8
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,407 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -1049,6 +1070,7 @@ index 0000000000000000000000000000000000000000..1df353872189e94cb951720f94ecf71e
 +
 +    private final CameraAimAssistActivation aimActivation = new CameraAimAssistActivation();
 +    private final CameraAimAssistBridge aimAssistBridge = new CameraAimAssistBridge();
++    private boolean initialPositionRefresh;
 +    private Integer controlScheme;
 +    private final CameraAimAssistRegistry aimAssist = new CameraAimAssistRegistry();
 +    private final LongSupplier nanoTime;
@@ -1091,7 +1113,12 @@ index 0000000000000000000000000000000000000000..1df353872189e94cb951720f94ecf71e
 +        this.sendAimRequest(this.aimActivation.update(this.position.aimAssistEpoch(), camera, this.aimAssist.definitions(), control.allowed(), control.frontView()));
 +    }
 +
++    public void queueInitialPositionRefresh() {
++        this.initialPositionRefresh = true;
++    }
++
 +    public void refreshAimAssist() {
++        this.initialPositionRefresh = false;
 +        if (this.canSend(CameraAimAssistMessage.CHANNEL)) {
 +            this.sendAimRequest(this.aimActivation.refresh(this.position.aimAssistEpoch(), this.position.aimAssistContext(), this.aimAssist.definitions()));
 +        }
@@ -1099,6 +1126,7 @@ index 0000000000000000000000000000000000000000..1df353872189e94cb951720f94ecf71e
 +
 +    private void sendAimRequest(final CameraAimAssistActivation.Request request) {
 +        if (request != null) {
++            this.initialPositionRefresh = false;
 +            final var packet = PacketWrapper.create(ServerboundBedrockPackets.CLIENT_CAMERA_AIM_ASSIST, this.user());
 +            packet.write(CameraAimAssistActivation.Request.TYPE, request);
 +            packet.sendToServer(BedrockProtocol.class);
@@ -1118,6 +1146,9 @@ index 0000000000000000000000000000000000000000..1df353872189e94cb951720f94ecf71e
 +
 +    /** Called once per connection tick, separately from camera effects advanced by packet handlers. */
 +    public void tickAimAssist() {
++        if (this.initialPositionRefresh) {
++            this.refreshAimAssist();
++        }
 +        this.aimAssist.tick();
 +        this.sendAimAssist(false);
 +    }
@@ -2772,10 +2803,10 @@ index 0000000000000000000000000000000000000000..f612e3aeb7929af859e414bd4bacdc2f
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..43a2b458bd6ecce67a3f07c331d736755966e672
+index 0000000000000000000000000000000000000000..d7a3385a5ba897b12bcfc94fbd65841d90b6e0e2
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,299 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -2830,9 +2861,7 @@ index 0000000000000000000000000000000000000000..43a2b458bd6ecce67a3f07c331d73675
 +
 +class CameraEffectsStorageTest {
 +
-+    @Test
-+    void activationRequiresCurrentPublishedViewAndDoesNotLoopOnServerSettings() throws Exception {
-+        final var user = mock(UserConnection.class);
++    private static CameraEffectsStorage aimStorage(final UserConnection user) {
 +        final var info = mock(ProtocolInfo.class);
 +        when(user.getProtocolInfo()).thenReturn(info);
 +        when(info.getServerState()).thenReturn(State.PLAY);
@@ -2847,7 +2876,43 @@ index 0000000000000000000000000000000000000000..43a2b458bd6ecce67a3f07c331d73675
 +        when(entities.getClientPlayer()).thenReturn(local);
 +        when(entities.getEntities()).thenReturn(List.of(local));
 +        when(user.get(EntityTracker.class)).thenReturn(entities);
-+        final var storage = new CameraEffectsStorage(user);
++        return new CameraEffectsStorage(user);
++    }
++
++    @Test
++    void initialPositionRefreshesOnlyAnAcceptedViewAndSharesTheSpawnTick() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var storage = aimStorage(user);
++        final var requests = mock(PacketWrapper.class);
++        try (var wrappers = PacketFixtures.customPayload(user, mock(PacketWrapper.class))) {
++            wrappers.when(() -> PacketWrapper.create(ServerboundBedrockPackets.CLIENT_CAMERA_AIM_ASSIST, user)).thenReturn(requests);
++            storage.markJoined();
++            storage.queueInitialPositionRefresh();
++            storage.tickAimAssist();
++            verifyNoInteractions(requests);
++
++            storage.queueInitialPositionRefresh();
++            storage.activateAimAssist(new CameraAimAssistActivation.Control(1, true));
++            storage.tickAimAssist();
++            verify(requests).sendToServer(any());
++
++            storage.queueInitialPositionRefresh();
++            storage.tickAimAssist();
++            storage.tickAimAssist();
++            verify(requests, times(2)).sendToServer(any());
++
++            storage.queueInitialPositionRefresh();
++            storage.refreshAimAssist();
++            storage.tickAimAssist();
++            verify(requests, times(3)).sendToServer(any());
++            verify(requests, times(3)).write(CameraAimAssistActivation.Request.TYPE, new CameraAimAssistActivation.Request("", 1, true));
++        }
++    }
++
++    @Test
++    void activationRequiresCurrentPublishedViewAndDoesNotLoopOnServerSettings() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var storage = aimStorage(user);
 +        final var output = mock(PacketWrapper.class);
 +        final var nativeOutput = mock(PacketWrapper.class);
 +        try (var wrappers = PacketFixtures.customPayload(user, output)) {
