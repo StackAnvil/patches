@@ -74,7 +74,7 @@ final class DataDrivenScreenTest {
     void dropdownsKeepTheSameOrderedValuesAndActionForLiteralAndBoundOptions() {
         var screens = new DataDrivenScreen(List.of(pack("""
                 [{"component":"minecraft:form_dropdown","attribs":{
-                    "options":[{"label":"North","value":12},{"label":"South","value":-3}],
+                    "options":[{"label":"North","value":12},{"label":"South","value":-3,"description":"way.south"}],
                     "value":-3,"onChange":{"$path":"$.menu.box.direction.setNumber"}}},
                  {"component":"minecraft:form_dropdown","attribs":{
                     "options":{"$path":"$.menu.box.choices.getObjectArray"},
@@ -82,10 +82,10 @@ final class DataDrivenScreenTest {
                 """)));
 
         var controls = screens.resolve("menu", null, (store, property, path) ->
-                Map.of("length", 2, "1", Map.of("label", "South", "value", -3),
-                        "0", Map.of("label", "North", "value", 12)), text -> text).controls();
+                Map.of("length", 2, "1", Map.of("label", "South", "value", -3, "description", "way.south"),
+                        "0", Map.of("label", "North", "value", 12)), text -> "way.south".equals(text) ? "Towards the docks" : text).controls();
         var dropdown = assertInstanceOf(DataDrivenScreen.Dropdown.class, controls.getFirst());
-        assertEquals(List.of(new DataDrivenScreen.Option("North", 12), new DataDrivenScreen.Option("South", -3)), dropdown.options());
+        assertEquals(List.of(new DataDrivenScreen.Option("North", 12), new DataDrivenScreen.Option("South", -3, "Towards the docks")), dropdown.options());
         assertEquals(-3, dropdown.value());
         assertEquals(new DataDrivenScreen.Binding("menu", "box", "direction"), dropdown.binding());
         assertEquals(dropdown, controls.get(1));

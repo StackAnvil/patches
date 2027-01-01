@@ -188,7 +188,10 @@ public class DataDrivenScreen {
                            boolean disabled) implements Element {
     }
 
-    public record Option(String label, double value) {
+    public record Option(String label, double value, String description) {
+        public Option(final String label, final double value) {
+            this(label, value, "");
+        }
     }
 
     public record TextField(String label, String description, Binding binding, String value, boolean disabled) implements Element {
@@ -331,10 +334,13 @@ public class DataDrivenScreen {
                             if (entry instanceof JsonObject option) {
                                 final String label = stringMember(option, "label");
                                 final double value = option.get("value") instanceof JsonPrimitive id && id.isNumber() ? id.getAsDouble() : index;
-                                options.add(new Option(this.text.apply(label == null ? "" : label), value));
+                                final String description = stringMember(option, "description");
+                                options.add(new Option(this.text.apply(label == null ? "" : label), value,
+                                        description == null ? "" : this.text.apply(description)));
                             } else if (entry instanceof Map<?, ?> option) {
                                 options.add(new Option(this.text.apply(option.get("label") instanceof String label ? label : ""),
-                                        number(option.get("value"), index)));
+                                        number(option.get("value"), index),
+                                        option.get("description") instanceof String description ? this.text.apply(description) : ""));
                             }
                         }
                     }
