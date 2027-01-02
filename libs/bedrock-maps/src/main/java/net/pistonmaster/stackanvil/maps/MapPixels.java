@@ -42,7 +42,8 @@ public final class MapPixels {
 
     public enum Vegetation {
         GRASS(8, 5, 1F, VegetationColor.GRASS),
-        FOLIAGE(4, 8, 138F / 255, VegetationColor.FOLIAGE);
+        FOLIAGE(4, 8, 138F / 255, VegetationColor.FOLIAGE),
+        VINE(4, 8, 170F / 255, VegetationColor.FOLIAGE);
 
         private final int radius;
         private final int count;
@@ -87,7 +88,8 @@ public final class MapPixels {
         private static final long WATER = 1L << 36;
         private static final long GRASS = 2L << 36;
         private static final long FOLIAGE = 3L << 36;
-        private static final long KIND_MASK = 3L << 36;
+        private static final long VINE = 4L << 36;
+        private static final long KIND_MASK = 7L << 36;
         private final long[] colors = new long[256];
         private final IntToLongFunction sample = i -> this.colors[i];
         private int depth;
@@ -113,7 +115,12 @@ public final class MapPixels {
         }
 
         public void vegetation(final int index, final Vegetation type, final int redSum, final int greenSum, final int blueSum) {
-            this.colors[index] = (type == Vegetation.GRASS ? GRASS : FOLIAGE) | (long) redSum << 24 | (long) greenSum << 12 | blueSum;
+            final long kind = switch (type) {
+                case GRASS -> GRASS;
+                case FOLIAGE -> FOLIAGE;
+                case VINE -> VINE;
+            };
+            this.colors[index] = kind | (long) redSum << 24 | (long) greenSum << 12 | blueSum;
         }
 
         public void water(final int index, final int redSum, final int greenSum, final int blueSum, final int blocksBelow) {
@@ -128,6 +135,7 @@ public final class MapPixels {
                 final int shade = slope > 0.6F ? 255 : slope < -0.6F ? 180 : 220;
                 if (kind == GRASS) return Vegetation.GRASS.shade(color, shade);
                 if (kind == FOLIAGE) return Vegetation.FOLIAGE.shade(color, shade);
+                if (kind == VINE) return Vegetation.VINE.shade(color, shade);
                 return shadeColor((int) color, shade);
             }
 
@@ -336,7 +344,7 @@ public final class MapPixels {
                     "nether_brick", "nether_brick_double_slab",
                     "nether_brick_fence", "nether_brick_slab", "nether_brick_stairs", "nether_brick_wall",
                     "nether_gold_ore", "netherrack", "quartz_ore", "red_nether_brick", "red_nether_brick_double_slab",
-                    "red_nether_brick_slab", "red_nether_brick_stairs", "red_nether_brick_wall" -> 0x000270;
+                    "red_nether_brick_slab", "red_nether_brick_stairs", "red_nether_brick_wall", "weeping_vines" -> 0x000270;
             case "short_dry_grass", "tall_dry_grass" -> 0x00FFFF;
             case "black_terracotta" -> 0x101625;
             case "ancient_debris", "basalt", "black_candle", "black_carpet", "black_concrete", "black_concrete_powder",
@@ -366,12 +374,13 @@ public final class MapPixels {
             case "decorated_pot", "red_terracotta" -> 0x2E3C8E;
             case "acacia_sapling", "allium", "azalea", "azalea_leaves", "azalea_leaves_flowered", "azure_bluet",
                     "bamboo", "beetroot", "big_dripleaf", "birch_sapling", "blue_orchid", "bush", "cactus",
+                    "cave_vines", "cave_vines_body_with_berries", "cave_vines_head_with_berries",
                     "carrots", "cornflower",
                     "dandelion", "dark_oak_sapling", "firefly_bush", "flowering_azalea", "golden_dandelion",
                     "hanging_roots", "jungle_sapling",
                     "large_fern", "lilac", "lily_of_the_valley", "mangrove_propagule", "melon_stem", "oak_sapling",
                     "orange_tulip", "oxeye_daisy", "peony", "pink_tulip", "pitcher_crop", "pitcher_plant", "poppy",
-                    "potatoes", "pumpkin_stem", "red_tulip", "rose_bush", "spore_blossom", "spruce_sapling",
+                    "potatoes", "pumpkin_stem", "red_tulip", "rose_bush", "small_dripleaf_block", "spore_blossom", "spruce_sapling",
                     "sunflower",
                     "sweet_berry_bush", "tall_grass", "torchflower", "white_tulip", "wildflowers", "wither_rose" -> 0x007C00;
             case "birch_leaves" -> 0x2E5A45;
@@ -566,11 +575,11 @@ public final class MapPixels {
                     "prismarine_double_slab", "prismarine_slab", "prismarine_stairs", "prismarine_wall",
                     "warped_double_slab", "warped_fence", "warped_fungus", "warped_hanging_sign",
                     "warped_pressure_plate", "warped_roots", "warped_slab", "warped_standing_sign", "warped_trapdoor",
-                    "warped_wall_sign" -> 0x997F4C;
+                    "twisting_vines", "warped_wall_sign" -> 0x997F4C;
             case "hard_light_gray_stained_glass", "jigsaw", "light_gray_candle", "light_gray_carpet",
                     "light_gray_concrete", "light_gray_concrete_powder", "light_gray_shulker_box",
                     "light_gray_stained_glass", "light_gray_wool",
-                    "pale_moss_block", "pale_moss_carpet", "poplar_door", "poplar_double_slab", "poplar_fence",
+                    "pale_hanging_moss", "pale_moss_block", "pale_moss_carpet", "poplar_door", "poplar_double_slab", "poplar_fence",
                     "poplar_fence_gate",
                     "poplar_hanging_sign", "poplar_log", "poplar_planks", "poplar_pressure_plate", "poplar_shelf",
                     "poplar_slab", "poplar_stairs", "poplar_standing_sign", "poplar_trapdoor",
