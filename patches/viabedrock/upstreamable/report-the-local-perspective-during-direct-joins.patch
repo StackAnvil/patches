@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 05:51:36 +0100
+Subject: [PATCH] fix(camera): report the local perspective during direct joins
+
+In 550 Bedrock 1.26.70.3 protocol 2259 joins, the first aim-assist
+request followed the radius and loading packets and preceded spawn.
+In 30 of 33 Java replays, the first rendered view arrived too late
+to send a request before the first movement input.
+
+Sample the camera option on the client thread so the direct bridge
+can send the opening request before a frame exists. Reuse activation
+state so the first frame cannot duplicate an unchanged selection.
+Keep remote clients on the published view and control path.
+
+The first preset registry can remain buffered until the play channel
+handshake finishes. Carry the local selection into that first table
+so spawn can refresh it. Keep later replacements and server-selected
+cameras subject to the existing epoch checks.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java
+index 835c2e999c4b852c5a89d667efa9dcd4c9a3b4ae..78c3a3f3ba313bca7571f54fb899ab8abe571c10 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraAimAssistActivation.java
+@@ -56,6 +56,13 @@ public final class CameraAimAssistActivation {
+         return request(camera, definitions, allowed);
+     }
+ 
++    /** The first preset table does not replace a local camera selected before registration. */
++    public void registerPresets(final long epoch) {
++        if (this.epoch == 0 && this.preset == -1) {
++            this.epoch = epoch;
++        }
++    }
++
+     public Request refresh(final long epoch, final CameraAimAssistView.Context camera, final CameraAimAssistData.Definitions definitions) {
+         if (this.allowed == null || this.epoch != epoch || this.preset != (camera == null ? -1 : camera.presetIndex())) {
+             return null;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 412f116010fd532b487535e0b12d964fab1fc7c0..90d0d0d257d8f1a2b37ca85018a80d30f82a3094 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -67,6 +67,7 @@ import net.raphimc.viabedrock.protocol.model.*;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
+ import net.raphimc.viabedrock.protocol.provider.AudioContentProvider;
++import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider;
+ import net.raphimc.viabedrock.protocol.provider.PurchaseReceiptProvider;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -577,6 +578,7 @@ public final class JoinPackets {
+         }
+         user.get(ChunkRadiusNegotiation.class).start(settings.viewDistance());
+         PacketFactory.sendBedrockLoadingScreen(user, ServerboundLoadingScreenPacketType.StartLoadingScreen, null);
++        user.get(CameraEffectsStorage.class).initializeAimAssist(Via.getManager().getProviders().get(CameraRotationProvider.class).localPerspective());
+         PacketFactory.sendJavaGameEvent(user, GameEventType.LEVEL_CHUNKS_LOAD_START, 0F);
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java
+index 62bae3744160c20e1905122cdae4715f38126adf..52f0af641442134e31a959f30cdec221af2f340e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java
+@@ -71,4 +71,15 @@ public class CameraRotationProvider implements Provider {
+         return new Position2f(angles.pitch(), angles.yaw());
+     }
+ 
++    /** The local camera option before the first rendered frame, if the platform owns the client. */
++    public Perspective localPerspective() {
++        return null;
++    }
++
++    public enum Perspective {
++        FIRST_PERSON,
++        THIRD_PERSON_BACK,
++        THIRD_PERSON_FRONT
++    }
++
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
+index f2949581950c2517ef663ec3b705b1f00f536b3e..8cad3a3db7b274a0d5d62948147bd90c2057b045 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
+@@ -37,6 +37,7 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Control_Scheme;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistMessage;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistView;
++import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider.Perspective;
+ import net.raphimc.viabedrock.protocol.model.CameraAimAssistBridge;
+ import net.pistonmaster.stackanvil.camera.CameraEase;
+ import net.raphimc.viabedrock.api.model.CameraMovement;
+@@ -106,6 +107,15 @@ public final class CameraEffectsStorage extends StoredObject {
+         return this.aimAssist;
+     }
+ 
++    /** A direct client can supply its selected perspective before it renders the world. */
++    public void initializeAimAssist(final Perspective perspective) {
++        if (perspective == null || !this.joined || this.position.aimAssistContext() != null) {
++            return;
++        }
++        this.sendAimRequest(this.aimActivation.update(this.position.aimAssistEpoch(), null, this.aimAssist.definitions(),
++                perspective != Perspective.FIRST_PERSON, perspective == Perspective.THIRD_PERSON_FRONT));
++    }
++
+     public void activateAimAssist(final CameraAimAssistActivation.Control control) {
+         final var camera = this.position.aimAssistContext();
+         if (!this.canSend(CameraAimAssistMessage.CHANNEL) || !this.aimAssistBridge.accepts(control.viewSequence(), camera)) {
+@@ -214,6 +224,7 @@ public final class CameraEffectsStorage extends StoredObject {
+     public void setPresets(final CameraPresetRegistry presets) {
+         this.presets = presets;
+         this.position.resetPresets(presets);
++        this.aimActivation.registerPresets(this.position.aimAssistEpoch());
+         this.spline = null;
+         this.splineSequence++;
+         this.sendTracking();
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
+index bff65b3a354aaf093ee99d5d54a2d7538b23ddb2..87e827b3b21b05c6b16bf010a4085b883ceedbb0 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
+@@ -34,6 +34,7 @@ import net.raphimc.viabedrock.api.model.CameraAimAssistActivation;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistMessage;
+ import net.raphimc.viabedrock.api.model.CameraMovement;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider.Perspective;
+ import net.raphimc.viabedrock.protocol.model.CameraAimAssistData;
+ import java.util.Map;
+ import java.util.UUID;
+@@ -191,6 +192,33 @@ class CameraEffectsStorageTest {
+         }
+     }
+ 
++    @Test
++    void directJoinReportsThePerspectiveBeforeSpawnAndDeduplicatesTheFirstFrame() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var storage = aimStorage(user);
++        final var requests = mock(PacketWrapper.class);
++        try (var wrappers = PacketFixtures.customPayload(user, mock(PacketWrapper.class))) {
++            wrappers.when(() -> PacketWrapper.create(ServerboundBedrockPackets.CLIENT_CAMERA_AIM_ASSIST, user)).thenReturn(requests);
++            storage.initializeAimAssist(Perspective.FIRST_PERSON);
++            storage.markJoined();
++            storage.initializeAimAssist(null);
++            verifyNoInteractions(requests);
++            storage.initializeAimAssist(Perspective.THIRD_PERSON_FRONT);
++            storage.setPresets(CameraPresetRegistry.EMPTY);
++            verify(requests).write(CameraAimAssistActivation.Request.TYPE, new CameraAimAssistActivation.Request("", 1, true));
++            storage.tickAimAssist();
++            storage.activateAimAssist(new CameraAimAssistActivation.Control(1, true, true));
++            verify(requests).sendToServer(any());
++            storage.refreshAimAssist();
++            verify(requests, times(2)).sendToServer(any());
++            storage.activateAimAssist(new CameraAimAssistActivation.Control(1, false));
++            verify(requests).write(CameraAimAssistActivation.Request.TYPE, new CameraAimAssistActivation.Request("", 1, false));
++            storage.setPresets(CameraPresetRegistry.EMPTY);
++            storage.refreshAimAssist();
++            verify(requests, times(3)).sendToServer(any());
++        }
++    }
++
+     @Test
+     void initialPositionRefreshesOnlyAnAcceptedViewAndSharesTheSpawnTick() throws Exception {
+         final var user = mock(UserConnection.class);
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRenderedRotation.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRenderedRotation.java
+index 8c09a7cde5e721affc2a0175ebc64f9627f724b4..5cc426ca27cb9fa02ab05fddfbc8f7e630a76ac6 100644
+--- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRenderedRotation.java
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRenderedRotation.java
+@@ -24,6 +24,7 @@ import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraControls;
+ import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraPosition;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ 
++import net.minecraft.client.CameraType;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.player.LocalPlayer;
+ import net.minecraft.util.Mth;
+@@ -42,6 +43,7 @@ import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider;
+  */
+ public final class BedrockRenderedRotation extends CameraRotationProvider {
+ 
++    private static volatile Perspective perspective;
+     private static LocalPlayer tickPlayer;
+     private static float tickPitch;
+     private static float tickYaw;
+@@ -49,6 +51,9 @@ public final class BedrockRenderedRotation extends CameraRotationProvider {
+ 
+     /** Records the rotation that this client tick sends, on the render thread. */
+     public static void tick(final Minecraft minecraft) {
++        final CameraType camera = minecraft.options.getCameraType();
++        perspective = camera.isFirstPerson() ? Perspective.FIRST_PERSON
++                : camera == CameraType.THIRD_PERSON_FRONT ? Perspective.THIRD_PERSON_FRONT : Perspective.THIRD_PERSON_BACK;
+         tickPlayer = minecraft.player;
+         if (tickPlayer != null) {
+             tickPitch = tickPlayer.getXRot();
+@@ -70,6 +75,11 @@ public final class BedrockRenderedRotation extends CameraRotationProvider {
+                 Mth.lerp(partialTick, tickYaw, player.getYRot()));
+     }
+ 
++    @Override
++    public Perspective localPerspective() {
++        return perspective;
++    }
++
+     @Override
+     public float pointerYaw(final UserConnection user) {
+         return BedrockCameraControls.projectedYaw();
