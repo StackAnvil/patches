@@ -135,6 +135,14 @@ display but preserved the unsent client pixel. At 0x141991340 the pending
 flag still selected collection. Release the client layer after dispatch
 and keep invalidating it immediately if the map geometry changes.
 
+Initialize sibling zoom, dimension and lock state when the server creates
+a map family. Bedrock 1.26.70.3 at 0x1479dc82b restarts the family at
+zero when the last zoom would exceed four. The reverse loop assigns
+each member its indexed zoom and preserves earlier locks. This allows
+cartography and partial updates to use a sibling before its own texture
+arrives. Keep the packet origin as received and let a member's own
+update supply its terrain origin before painting.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..cefd4d6731fb1fc80b31148522d22ebc178f9d4d
@@ -1377,10 +1385,10 @@ index 0000000000000000000000000000000000000000..52f77acd5aaf3fc714f85972767c2df5
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..809afd761d60471d75568f18f543bbb7a44445e6 100644
+index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..1b8aff834edd2177d6ad613888d4aa5ac0817bfd 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-@@ -21,21 +21,218 @@ package net.raphimc.viabedrock.protocol.storage;
+@@ -21,21 +21,231 @@ package net.raphimc.viabedrock.protocol.storage;
  
  import com.viaversion.viaversion.api.connection.StoredObject;
  import com.viaversion.viaversion.api.connection.UserConnection;
@@ -1422,7 +1430,20 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..809afd761d60471d75568f18f543bbb7
 +                              final BlockPosition origin, final Byte scale, final List<Long> creationMapIds) {
 +        if (creationMapIds != null) {
 +            this.createdMaps.addAll(creationMapIds);
++            // Bedrock restarts at zoom zero if the last member would exceed zoom four.
++            final int base = scale != null && scale + creationMapIds.size() <= 5 ? scale : 0;
++            for (int i = creationMapIds.size() - 1; i >= 0; i--) {
++                final long member = creationMapIds.get(i);
++                if (member != bedrockId) {
++                    this.storeData(member, dimension, locked, origin, (byte) (base + i), null);
++                }
++            }
 +        }
++        return this.storeData(bedrockId, dimension, locked, origin, scale, creationMapIds);
++    }
++
++    private MapData storeData(final long bedrockId, final byte dimension, final boolean locked,
++                              final BlockPosition origin, final Byte scale, final List<Long> creationMapIds) {
 +        final MapData previous = this.maps.get(bedrockId);
 +        // A false lock bit on a later update does not unlock that map ID.
 +        final boolean keepLocked = locked || previous != null && previous.locked();
@@ -2268,10 +2289,10 @@ index 0000000000000000000000000000000000000000..e4756876102e581a4ac726f32d0d0564
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..012ca37c273058efc189d152a6bdf44039e6b796
+index 0000000000000000000000000000000000000000..f6955f14e8fd8d47b15104a797f4632446853d26
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTrackerTest.java
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,131 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -2371,7 +2392,23 @@ index 0000000000000000000000000000000000000000..012ca37c273058efc189d152a6bdf440
 +    }
 +
 +    @Test
-+    void mapFamilyCanBeResolvedFromAnotherMemberWithoutInventingMetadata() {
++    void siblingUpdatesRetainTheFamilyLockAndRestartZoomForAnOversizedRange() {
++        final MapTracker tracker = new MapTracker(null);
++        final var origin = new BlockPosition(0, 0, 0);
++        final List<Long> family = List.of(9L, 10L, 11L);
++        tracker.updateData(9L, (byte) 2, true, origin, (byte) 2, family);
++        final var sibling = tracker.updateData(11L, (byte) 2, false, origin, null, null);
++        assertEquals((byte) 4, sibling.javaScale());
++        assertTrue(sibling.locked());
++
++        tracker.updateData(9L, (byte) 0, false, origin, (byte) 3, family);
++        assertEquals((byte) 2, tracker.mapData(11L).javaScale());
++        assertEquals((byte) 0, tracker.mapData(11L).dimension());
++        assertTrue(tracker.mapData(11L).locked());
++    }
++
++    @Test
++    void mapFamilyResolvesZoomBeforeEachMemberReceivesItsOwnUpdate() {
 +        final MapTracker tracker = new MapTracker(null);
 +        final BlockPosition origin = new BlockPosition(0, 0, 0);
 +        final List<Long> family = List.of(300L, 17L, -44L, 8L, 700L);
@@ -2380,7 +2417,7 @@ index 0000000000000000000000000000000000000000..012ca37c273058efc189d152a6bdf440
 +        assertEquals(family, tracker.creationMapIds(-44L));
 +        assertEquals(family, tracker.creationMapIds(8L));
 +        assertTrue(tracker.creationMapIds(999L).isEmpty());
-+        assertNull(tracker.mapData(8L));
++        assertEquals((byte) 3, tracker.mapData(8L).scale());
 +        assertThrows(UnsupportedOperationException.class, () -> tracker.creationMapIds(8L).clear());
 +        tracker.updateData(300L, (byte) 0, false, origin, null, List.of());
 +        assertTrue(tracker.creationMapIds(-44L).isEmpty());
