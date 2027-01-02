@@ -125,6 +125,15 @@ alone, including tipped arrows. A tipped arrow in the inventory was
 debited even with an ordinary offhand arrow. Without Infinity the
 same offhand slot contributed a request before the bow.
 
+On Bedrock 1.26.70.3 protocol 2259, BDS 1.26.71.1 sent a full
+inventory followed by a normal transaction repeating the first
+slot replacement. With an occupied source the next shot used the
+old arrow count in all six replacement and removal controls. An
+empty source, reversed order or separate changes used the new count.
+Do not apply the tail of a repeated debit. A subsequent change
+from one to two arrows while four remained locally triggered an
+empty InventoryMismatch request and a fresh inventory before use.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
 index 50ed084172f578a33e98d8725c25336f5feedcff..1ac9432dcfa04909c50394297d5eff0db2d7a2a6 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
@@ -577,7 +586,7 @@ index 9f57c57b447a70d60bd9afc90d0f2c9bce9f17d7..1ba110817f5a202b88d243ecb027b6d8
              return feet.add(0F, height, 0F);
          }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e29f5c0579 100644
+index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..cc7eb4b487e9ddd1abf0a7275427ed969def5382 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -54,16 +54,20 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -601,7 +610,15 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
  import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
  import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
-@@ -81,6 +85,13 @@ public final class InteractionPackets {
+@@ -74,6 +78,7 @@ import java.util.LinkedHashMap;
+ import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Objects;
+ import java.util.Set;
+ import java.util.logging.Level;
+ 
+@@ -81,6 +86,13 @@ public final class InteractionPackets {
  
      // The block interaction range that ViaBedrock gives the Java player.
      private static final float BOAT_PLACEMENT_REACH = 5.7F;
@@ -615,7 +632,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
  
      private InteractionPackets() {
      }
-@@ -91,31 +102,26 @@ public final class InteractionPackets {
+@@ -91,31 +103,26 @@ public final class InteractionPackets {
  
          if (action == PlayerActionAction.RELEASE_USE_ITEM) {
              final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
@@ -656,7 +673,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
              return true;
          }
  
-@@ -143,6 +149,41 @@ public final class InteractionPackets {
+@@ -143,6 +150,41 @@ public final class InteractionPackets {
          return true;
      }
  
@@ -698,15 +715,70 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
      static BedrockInventoryTransaction dropTransaction(
              final BedrockItem currentItem, final int hotbarSlot, final boolean dropAll) {
          final BedrockItem droppedItem = currentItem.copy();
-@@ -384,6 +425,30 @@ public final class InteractionPackets {
+@@ -270,11 +312,7 @@ public final class InteractionPackets {
+         }
+         sendBlockUseStop(user, blockUse.complete());
+         if (prediction.refreshInventory()) {
+-            final PacketWrapper refresh = PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, user);
+-            refresh.write(inventoryTransactionRewriter.getInventoryTransactionType(), new BedrockInventoryTransaction(
+-                    0, List.of(), List.of(), ComplexInventoryTransaction_Type.InventoryMismatch,
+-                    new InventoryTransactionData.MismatchTransactionData()));
+-            refresh.sendToServer(BedrockProtocol.class);
++            requestInventoryRefresh(user, inventoryTransactionRewriter);
          }
      }
  
+@@ -384,6 +422,72 @@ public final class InteractionPackets {
+         }
+     }
+ 
++    private static void requestInventoryRefresh(final UserConnection user, final InventoryTransactionRewriter inventoryTransactionRewriter) {
++        final PacketWrapper refresh = PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, user);
++        refresh.write(inventoryTransactionRewriter.getInventoryTransactionType(), new BedrockInventoryTransaction(
++                0, List.of(), List.of(), ComplexInventoryTransaction_Type.InventoryMismatch,
++                new InventoryTransactionData.MismatchTransactionData()));
++        refresh.sendToServer(BedrockProtocol.class);
++    }
++
++    private static boolean acceptsInventoryChange(final UserConnection user, final BedrockInventoryTransaction transaction) {
++        if (transaction.actions().isEmpty()) {
++            return true;
++        }
++        // A full content update can arrive before a batch whose first debit it already includes.
++        final InventoryActionData first = transaction.actions().getFirst();
++        if (first.source().type() != InventorySourceType.Container_Inventory || first.fromItem().isEmpty()) {
++            return true;
++        }
++        final InventoryContainer inventory = user.get(InventoryTracker.class).getInventoryContainer();
++        if (first.source().containerId() != inventory.containerId() || first.slot() < 0 || first.slot() >= inventory.size()) {
++            return true;
++        }
++        final BedrockItem current = inventory.getItem(first.slot());
++        final boolean sameSource = !current.isDifferent(first.fromItem());
++        if (sameSource && current.amount() == first.fromItem().amount()) {
++            return true;
++        }
++        if (current.isEmpty() && first.toItem().isEmpty()
++                || !current.isDifferent(first.toItem()) && current.amount() == first.toItem().amount()) {
++            // A standalone correction can still settle a pending click or supply a new stack ID.
++            return !Objects.equals(current.netId(), first.toItem().netId()) || transaction.actions().stream().skip(1)
++                    .noneMatch(action -> action.source().type() == InventorySourceType.Container_Inventory);
++        }
++        if (sameSource && !current.isDifferent(first.toItem())) {
++            requestInventoryRefresh(user, user.get(InventoryTransactionRewriter.class));
++            return false;
++        }
++        return true;
++    }
++
 +    private static boolean acceptsServerTransaction(final UserConnection user, final BedrockInventoryTransaction transaction) {
 +        // Legacy slot lists describe client requests. Only actions contain authoritative items.
 +        final int requestId = transaction.legacyRequestId();
 +        if (requestId > 0 || (requestId & 1) != 0) {
 +            return false;
++        }
++        if (transaction.transactionType() == ComplexInventoryTransaction_Type.NormalTransaction) {
++            return acceptsInventoryChange(user, transaction);
 +        }
 +        final HandSlot hand;
 +        if (transaction.transactionData() instanceof InventoryTransactionData.UseItemTransactionData use) {
@@ -729,7 +801,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
      private static PlayerEntity remoteExit(final EntityTracker tracker, final EntityLink link) {
          if (link.type() != ActorLinkType.None || (!link.immediate() && !link.riderInitiated())) {
              return null;
-@@ -415,15 +480,12 @@ public final class InteractionPackets {
+@@ -415,15 +519,12 @@ public final class InteractionPackets {
              final float yaw = wrapper.read(Types.FLOAT); // yaw
              final float pitch = wrapper.read(Types.FLOAT); // pitch
  
@@ -746,7 +818,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
              final ClientPlayerEntity clientPlayer = entityTracker.getClientPlayer();
              final ItemRewriter itemRewriter = wrapper.user().get(ItemRewriter.class);
              final String itemIdentifier = itemRewriter.itemIdentifier(usedItem);
-@@ -448,8 +510,43 @@ public final class InteractionPackets {
+@@ -448,8 +549,43 @@ public final class InteractionPackets {
                      sendUseItemOnBlock(wrapper.user(), hit.position(), hit.face(), hit.click(), false, sequence);
                  }
              }
@@ -791,7 +863,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
              if (transaction == null) {
                  wrapper.cancel();
                  if (hand == InteractionHand.OFF_HAND && !"minecraft:shield".equals(itemIdentifier)) {
-@@ -457,6 +554,17 @@ public final class InteractionPackets {
+@@ -457,6 +593,17 @@ public final class InteractionPackets {
                  }
                  return;
              }
@@ -809,7 +881,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
              wrapper.write(inventoryTransactionRewriter.getInventoryTransactionType(), transaction);
              final BlockUseStorage blockUse = wrapper.user().get(BlockUseStorage.class);
              if (blockUse != null && hand == InteractionHand.MAIN_HAND && clientPlayer.javaGameMode() == GameMode.ADVENTURE) {
-@@ -535,8 +643,7 @@ public final class InteractionPackets {
+@@ -535,8 +682,7 @@ public final class InteractionPackets {
              wrapper.cancel();
              final BedrockInventoryTransaction inventoryTransaction = wrapper.read(inventoryTransactionRewriter.getInventoryTransactionType());
  
@@ -819,7 +891,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
                  return;
              }
  
-@@ -565,14 +672,39 @@ public final class InteractionPackets {
+@@ -565,15 +711,40 @@ public final class InteractionPackets {
                  PacketFactory.sendJavaContainerSetContent(wrapper.user(), container);
              });
  
@@ -837,8 +909,8 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
 +                final PacketWrapper stop = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper.user());
 +                stop.write(Types.STRING, ITEM_USE_STOP_CHANNEL);
 +                stop.send(BedrockProtocol.class);
-+            }
-+        });
+             }
+         });
 +        protocol.registerClientbound(ClientboundBedrockPackets.COMPLETED_USING_ITEM, ClientboundPackets26_4.ENTITY_EVENT, wrapper -> {
 +            final short usedItemId = wrapper.read(BedrockTypes.SHORT_LE);
 +            final int useMethod = wrapper.read(BedrockTypes.INT_LE);
@@ -846,7 +918,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
 +            if (useMethod < 0 || useMethod > 16) {
 +                wrapper.cancel();
 +                return;
-             }
++            }
 +            final ClientPlayerEntity player = wrapper.user().get(EntityTracker.class).getClientPlayer();
 +            if (!player.foodUseFeed().complete(usedItemId)) {
 +                // A late completion must not end another use or discard a queued restart.
@@ -863,10 +935,11 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
 +            player.setItemUseHand(InteractionHand.MAIN_HAND);
 +            wrapper.write(Types.INT, player.javaId());
 +            wrapper.write(Types.BYTE, EntityEvent.USE_ITEM_COMPLETE.getValue());
-         });
++        });
          protocol.registerClientbound(ClientboundBedrockPackets.SET_ENTITY_LINK, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-@@ -593,6 +725,17 @@ public final class InteractionPackets {
+             final EntityLink link = wrapper.read(BedrockTypes.ENTITY_LINK);
+@@ -593,6 +764,17 @@ public final class InteractionPackets {
  
      }
  
@@ -884,7 +957,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..2a4b379b7cdceebf0d9fd9cf89a943e2
      static void sendPassengerUpdates(final PacketWrapper source, final EntityTracker entityTracker) {
          for (Entity vehicle : entityTracker.drainPassengerUpdates()) {
              PlayerActionPacketFactory.sendJavaSetPassengers(source.user(), vehicle);
-@@ -601,18 +744,26 @@ public final class InteractionPackets {
+@@ -601,18 +783,26 @@ public final class InteractionPackets {
  
      static BedrockInventoryTransaction beginItemUse(final ClientPlayerEntity player,
              final InteractionHand hand, final int hotbarSlot, final BedrockItem item,
@@ -2224,10 +2297,10 @@ index 0000000000000000000000000000000000000000..4989b82c61b727a1956ae54aed5a9852
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerItemUseTransactionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerItemUseTransactionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e77880a6354a1a54fd1cba1369306ff0e8d616a9
+index 0000000000000000000000000000000000000000..5dca8789fc595104580813e9d5aafdb6c48abf37
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerItemUseTransactionTest.java
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,223 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -2262,6 +2335,7 @@ index 0000000000000000000000000000000000000000..e77880a6354a1a54fd1cba1369306ff0
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ComplexInventoryTransaction_Type;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.HandSlot;
@@ -2299,6 +2373,37 @@ index 0000000000000000000000000000000000000000..e77880a6354a1a54fd1cba1369306ff0
 +import static org.mockito.Mockito.*;
 +
 +class ServerItemUseTransactionTest {
++
++    @Test
++    void repeatedDebitSkipsTheBatchAndConflictingCountsRequestFreshContents() throws Exception {
++        final var fixture = new Fixture();
++        final var inventory = fixture.inventory.getInventoryContainer();
++        final var source = new InventorySource(InventorySourceType.Container_Inventory, 0, InventorySourceFlags.No_Flag);
++        final var remaining = new BedrockItem(261, (short) 0, (byte) 7);
++        final var debit = new InventoryActionData(source, 0, fixture.before, remaining);
++        final var next = new InventoryActionData(source, 1, fixture.before, remaining);
++        final var batch = new BedrockInventoryTransaction(0, List.of(), List.of(debit, next),
++                ComplexInventoryTransaction_Type.NormalTransaction, new InventoryTransactionData.NormalTransactionData());
++        inventory.setItem(0, remaining.copy());
++        inventory.setItem(1, fixture.before.copy());
++        final var refresh = mock(PacketWrapper.class);
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, fixture.user)).thenReturn(refresh);
++            fixture.receive(batch);
++            assertEquals(8, inventory.getItem(1).amount());
++            verifyNoInteractions(refresh);
++
++            inventory.setItem(0, new BedrockItem(261, (short) 0, (byte) 4));
++            fixture.receive(batch);
++            assertEquals(4, inventory.getItem(0).amount());
++            assertEquals(8, inventory.getItem(1).amount());
++            verify(refresh).sendToServer(BedrockProtocol.class);
++        }
++        inventory.setItem(0, fixture.before.copy());
++        fixture.receive(batch);
++        assertEquals(7, inventory.getItem(0).amount());
++        assertEquals(7, inventory.getItem(1).amount());
++    }
 +
 +    @Test
 +    void stopsNegotiatedUseAfterApplyingAuthorityWithoutRepeatingConsumption() throws Exception {
@@ -2388,6 +2493,10 @@ index 0000000000000000000000000000000000000000..e77880a6354a1a54fd1cba1369306ff0
 +                    InventorySourceFlags.No_Flag), 0, this.before, new BedrockItem(261, (short) 0, (byte) 7));
 +            final var transaction = new BedrockInventoryTransaction(requestId, requestId == 0 ? List.of()
 +                    : List.of(new LegacySetItemSlotData(ContainerEnumName.InventoryContainer, new byte[]{0})), List.of(update), type, data);
++            return this.receive(transaction);
++        }
++
++        private int receive(final BedrockInventoryTransaction transaction) throws Exception {
 +            final var input = Unpooled.buffer();
 +            try (var contents = mockStatic(PacketFactory.class)) {
 +                this.transactions.getInventoryTransactionType().write(input, transaction);
