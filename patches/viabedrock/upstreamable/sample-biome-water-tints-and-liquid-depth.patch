@@ -3,7 +3,14 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 17:23:15 +0100
 Subject: [PATCH] feat(maps): sample biome water tints and liquid depth
 
-Use the resolved water surface colors from the active pack and server biome registry. This needs both resources after the original terrain patch. Preserve known elevations even when the tint is unavailable, so neighboring slopes retain their shading.
+Read mapWaterColor from the active biome registry. Protocol 2259
+BiomeDefinitionData has a dedicated map water color. In the 1.26.70.3
+coastal recording, the lush caves entry carried #60B7FF while the
+resource pack used #44AFF5 for the surface. The two boundary cells
+matched #60B7FF blended with the roofed forest tint. All 12814
+sampled pixels matched the native upload with supplied terrain.
+
+Preserve known elevations even when the tint is unavailable, so neighboring slopes retain their shading.
 
 On Bedrock 1.26.70.3 protocol 2259, exposed water at depths 1 through 16 matched the 3 by 3 biome average, the #7184FF base and the depth checkerboard in PaintMapTerrain at 0x1444de62d. Delay rounding until after shading. Leave incomplete pixels for a later request.
 
@@ -97,10 +104,10 @@ placements still present in the received block data. The comparison
 does not cover missing chunks or all water and slope boundaries.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
-index 52f77acd5aaf3fc714f85972767c2df5f0f4b012..461f3fe29c94a089786d240031cbf06578e1ed71 100644
+index 52f77acd5aaf3fc714f85972767c2df5f0f4b012..9b41e622d92ad61dd3fef897ab8a0d637c3d0532 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
-@@ -21,14 +21,19 @@ package net.raphimc.viabedrock.protocol.storage;
+@@ -21,14 +21,18 @@ package net.raphimc.viabedrock.protocol.storage;
  
  import net.pistonmaster.stackanvil.maps.MapPixels;
  
@@ -115,12 +122,11 @@ index 52f77acd5aaf3fc714f85972767c2df5f0f4b012..461f3fe29c94a089786d240031cbf065
  import net.raphimc.viabedrock.api.chunk.BedrockChunk;
  import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
  import net.raphimc.viabedrock.api.model.BlockState;
-+import net.raphimc.viabedrock.api.resourcepack.definition.BiomeDefinitions;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.data.enums.Dimension;
  import net.raphimc.viabedrock.protocol.model.Position3f;
  import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
-@@ -40,14 +45,31 @@ final class MapTerrain {
+@@ -40,14 +44,31 @@ final class MapTerrain {
      private static final int SIDE = 128;
      private static final int UNKNOWN = -1;
      private static final int TRANSPARENT = -2;
@@ -154,7 +160,7 @@ index 52f77acd5aaf3fc714f85972767c2df5f0f4b012..461f3fe29c94a089786d240031cbf065
          this.air = chunks.bedrockAirId();
      }
  
-@@ -67,21 +89,21 @@ final class MapTerrain {
+@@ -67,21 +88,21 @@ final class MapTerrain {
          }
          final Position3f player = entities.getClientPlayer().position();
          final BlockPosition origin = map.origin();
@@ -181,7 +187,7 @@ index 52f77acd5aaf3fc714f85972767c2df5f0f4b012..461f3fe29c94a089786d240031cbf065
                  if (surface < 0) {
                      return Float.NaN;
                  }
-@@ -92,7 +114,10 @@ final class MapTerrain {
+@@ -92,7 +113,10 @@ final class MapTerrain {
          return height;
      }
  
@@ -193,7 +199,7 @@ index 52f77acd5aaf3fc714f85972767c2df5f0f4b012..461f3fe29c94a089786d240031cbf065
          for (int section = sections.length - 1; section >= 0; section--) {
              final BedrockChunkSection blocks = sections[section];
              if (blocks == null || blocks.hasPendingBlockUpdates()) {
-@@ -106,30 +131,211 @@ final class MapTerrain {
+@@ -106,30 +130,222 @@ final class MapTerrain {
                  continue;
              }
              for (int y = 15; y >= 0; y--) {
@@ -329,13 +335,24 @@ index 52f77acd5aaf3fc714f85972767c2df5f0f4b012..461f3fe29c94a089786d240031cbf065
 +    }
 +
 +    private int biomeWaterColor(final int id) {
-+        final ResourcePackStorage packs = this.user.get(ResourcePackStorage.class);
-+        if (packs == null || packs.getBiomes() == null) {
++        final GameSessionStorage session = this.user.get(GameSessionStorage.class);
++        final String name = this.biomeName(id);
++        if (session == null || name == null) {
 +            return UNKNOWN;
 +        }
-+        final String name = this.biomeName(id);
-+        final BiomeDefinitions.BiomeDefinition biome = name == null ? null : packs.getBiomes().get(name);
-+        return biome == null || biome.waterSurfaceColor() == null ? UNKNOWN : biome.waterSurfaceColor() & 0xFFFFFF;
++        // The biome registry supplies a map tint distinct from the resource pack's water surface.
++        final CompoundTag biome = session.getBedrockBiomeDefinitions().getCompoundTag(Key.namespaced(name));
++        final CompoundTag color = biome == null ? null : biome.getCompoundTag("mapWaterColor");
++        if (color == null) {
++            return UNKNOWN;
++        }
++        final int red = color.getInt("red", -1);
++        final int green = color.getInt("green", -1);
++        final int blue = color.getInt("blue", -1);
++        if (((red | green | blue) & ~255) != 0) {
++            return UNKNOWN;
++        }
++        return red << 16 | green << 8 | blue;
 +    }
 +
 +    private int biomeVegetationColor(final int id, final MapPixels.Vegetation vegetation) {
@@ -411,10 +428,10 @@ index 52f77acd5aaf3fc714f85972767c2df5f0f4b012..461f3fe29c94a089786d240031cbf065
  
  }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-index 62da0a7d13aaee005662f1064d15b39d8097d3cd..f17967bd16ecde18586d18bdb3acac8d72010b61 100644
+index 62da0a7d13aaee005662f1064d15b39d8097d3cd..5f1a3e8d5a0adb2b7d6a8d23d4fbadb8f30ec47c 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-@@ -19,16 +19,21 @@
+@@ -19,10 +19,14 @@
   */
  package net.raphimc.viabedrock.protocol.storage;
  
@@ -429,14 +446,7 @@ index 62da0a7d13aaee005662f1064d15b39d8097d3cd..f17967bd16ecde18586d18bdb3acac8d
  import net.raphimc.viabedrock.api.chunk.BedrockChunk;
  import net.raphimc.viabedrock.api.chunk.datapalette.BedrockDataPalette;
  import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
- import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
- import net.raphimc.viabedrock.api.model.BlockState;
- import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
-+import net.raphimc.viabedrock.api.resourcepack.definition.BiomeDefinitions;
- import net.raphimc.viabedrock.protocol.BedrockProtocol;
- import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
- import net.raphimc.viabedrock.protocol.data.enums.Dimension;
-@@ -42,10 +47,332 @@ import java.util.List;
+@@ -42,10 +46,345 @@ import java.util.List;
  import java.util.Map;
  
  import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -567,13 +577,12 @@ index 62da0a7d13aaee005662f1064d15b39d8097d3cd..f17967bd16ecde18586d18bdb3acac8d
 +    void paintsWaterAcrossSectionAndChunkBoundariesOnlyWithCompleteBiomes() throws Exception {
 +        final var chunks = mock(ChunkTracker.class);
 +        final var user = playerAtOrigin(chunks);
-+        final var packs = mock(ResourcePackStorage.class);
-+        final var definitions = mock(BiomeDefinitions.class);
-+        final var ocean = mock(BiomeDefinitions.BiomeDefinition.class);
-+        when(user.get(ResourcePackStorage.class)).thenReturn(packs);
-+        when(packs.getBiomes()).thenReturn(definitions);
-+        when(definitions.get("ocean")).thenReturn(ocean);
-+        when(ocean.waterSurfaceColor()).thenReturn(0x1787D4);
++        final var session = mock(GameSessionStorage.class);
++        when(user.get(GameSessionStorage.class)).thenReturn(session);
++        final CompoundTag definitions = new CompoundTag();
++        definitions.put("minecraft:roofed_forest", waterBiome(59, 108, 209));
++        definitions.put("minecraft:lush_caves", waterBiome(96, 183, 255));
++        when(session.getBedrockBiomeDefinitions()).thenReturn(definitions);
 +        when(user.get(BlockStateRewriter.class).blockState(3)).thenReturn(new BlockState("water", Map.of()));
 +        final var bottom = new BedrockChunkSectionImpl(true);
 +        final var top = new BedrockChunkSectionImpl(true);
@@ -597,16 +606,30 @@ index 62da0a7d13aaee005662f1064d15b39d8097d3cd..f17967bd16ecde18586d18bdb3acac8d
 +        final var map = new MapTracker.MapData((byte) 0, false, new BlockPosition(0, 0, 0), (byte) 0, List.of());
 +        final int[] pixels = new int[16384];
 +        try (MappingOverrides mappings = new MappingOverrides()) {
-+            mappings.set("bedrockBiomes", ImmutableBiMap.of("ocean", 5));
++            mappings.set("bedrockBiomes", ImmutableBiMap.of("roofed_forest", 5, "lush_caves", 6));
 +            MapTerrain.paint(user, map, pixels, new BitSet());
-+            assertEquals(0xFFD4450A, pixels[68 * 128 + 78]);
++            assertEquals(0xFFD1371A, pixels[68 * 128 + 78]);
 +            assertEquals(0, pixels[68 * 128 + 79]);
 +            final var east = new BedrockChunkSectionImpl(true);
-+            east.addPalette(PaletteType.BIOMES, biomes);
++            final var eastBiomes = new BedrockDataPalette();
++            eastBiomes.addId(5);
++            eastBiomes.setIdAt(0, 1, 3, 6);
++            eastBiomes.setIdAt(0, 1, 4, 6);
++            east.addPalette(PaletteType.BIOMES, eastBiomes);
 +            when(chunks.getChunk(1, 0)).thenReturn(new BedrockChunk(1, 0, new BedrockChunkSection[]{bottom, east}));
 +            MapTerrain.paint(user, map, pixels, new BitSet());
-+            assertEquals(0xFF953107, pixels[68 * 128 + 79]);
++            assertEquals(0xFF9A2D15, pixels[68 * 128 + 79]);
 +        }
++    }
++
++    private static CompoundTag waterBiome(final int red, final int green, final int blue) {
++        final CompoundTag color = new CompoundTag();
++        color.putInt("red", red);
++        color.putInt("green", green);
++        color.putInt("blue", blue);
++        final CompoundTag biome = new CompoundTag();
++        biome.put("mapWaterColor", color);
++        return biome;
 +    }
 +
 +    @Test
