@@ -6,7 +6,15 @@ Subject: [PATCH] feat(biomes): apply server biome definitions during
 
 Protocol 2259 sends a string table after the biome records. Bedrock 1.26.70.3 validates custom IDs at 0x1479f4450 and initializes the next free ID to 30000 at 0x144de5f62. Resolve names in index order and keep the stock Java registry prefix stable while mapping sparse world IDs to appended entries.
 
-The 90-entry list from BDS 1.26.71.1 followed START_GAME by 25 ms. Allow the list to arrive before publishing the registry even without a pack reload. Bound this wait for servers that omit it. Use the final registry size for chunk encoding. Retain stock definitions for client generation data outside the negotiated server-generation path.
+The 90-entry list from BDS 1.26.71.1 followed START_GAME by 25 ms. Allow the list to arrive before publishing the registry even without a pack reload. Bound this wait for servers that omit it. Use the final registry size for chunk encoding.
+
+Follow the protocol 2259 BiomeDefinitionChunkGenData field order to
+consume optional generation rules before resolving the string table.
+Bound each nested list by the remaining payload. The server still
+generates terrain. A Bedrock 1.26.70.3 capture with 4368 features
+previously lost the entire registry at byte 47. The 338759-byte list
+now yields the same 90 definitions as the 7834-byte list without
+generation rules, including the map water colors.
 
 Share custom ID validation and retain the existing disconnect keys in the packet adapter.
 
@@ -56,10 +64,10 @@ index 81b0a647b8bbed796d2455b4589f410cb21811dc..57cfcd0ae4a0bfaaf72984e69b015ddf
              final FogDefinitions.FogDefinition bedrockFogDefinition = resourcePackStorage.getFogs().resolve(resourcePackStorage.getBiomes().fogBindings().getOrDefault(Key.namespaced(bedrockBiomeName), List.of()));
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ServerBiomeRegistry.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ServerBiomeRegistry.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..30ded0804c5498a837e75be052169826c3216534
+index 0000000000000000000000000000000000000000..b3018a5fa69595cec285f373498555bbc8aa985a
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ServerBiomeRegistry.java
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,286 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -97,7 +105,7 @@ index 0000000000000000000000000000000000000000..30ded0804c5498a837e75be052169826
 +import java.util.TreeMap;
 +import java.util.regex.Pattern;
 +
-+/** Level-specific biome definitions for the negotiated server-side generation path. */
++/** Level-specific biome definitions for the current connection. */
 +public record ServerBiomeRegistry(CompoundTag definitions, Map<Integer, String> customBiomes) {
 +
 +    private static final int FIRST_CUSTOM_ID = BiomeIds.FIRST_CUSTOM_ID;
@@ -124,9 +132,7 @@ index 0000000000000000000000000000000000000000..30ded0804c5498a837e75be052169826
 +                }
 +            }
 +            if (input.readBoolean()) {
-+                // A server can still send generation rules despite CompatibleWithClientSideChunkGen=false.
-+                // Keep the installed registry rather than interpreting those rules as the next entry.
-+                return null;
++                skipGeneration(input);
 +            }
 +            if (records.put(name, new Entry(id, temperature, downfall, snow, depth, scale, water, rain, tags)) != null) {
 +                throw new IllegalArgumentException("Duplicate biome name index");
@@ -194,10 +200,138 @@ index 0000000000000000000000000000000000000000..30ded0804c5498a837e75be052169826
 +        return value;
 +    }
 +
-+    private static int length(final ByteBuf input, final int minimumBytes) {
++    // Protocol 2259 interleaves optional generation rules with the biome records.
++    // Java needs the climate, map colors and tags after them, but does not generate terrain here.
++    private static void skipGeneration(final ByteBuf input) {
++        if (input.readBoolean()) {
++            input.skipBytes(4 * Float.BYTES); // climate
++        }
++        if (input.readBoolean()) {
++            skipFeatures(input);
++        }
++        if (input.readBoolean()) {
++            input.skipBytes(Integer.BYTES + 5); // mountain block and five flags
++        }
++        if (input.readBoolean()) {
++            for (int i = length(input, 42); i > 0; i--) {
++                input.skipBytes(3 * Float.BYTES);
++                skipCoordinateRange(input);
++                skipSurfaceMaterial(input);
++            }
++        }
++        if (input.readBoolean()) {
++            for (int i = 0; i < 4; i++) {
++                skipWeightedBiomes(input);
++            }
++            skipTransformations(input);
++            skipTransformations(input);
++            for (int i = length(input, 5); i > 0; i--) {
++                readUnsignedInt(input); // temperature category
++                input.skipBytes(Integer.BYTES);
++            }
++        }
++        if (input.readBoolean()) {
++            input.skipBytes(5 * Float.BYTES); // multinoise
++        }
++        if (input.readBoolean()) {
++            skipTransformations(input); // legacy generation
++        }
++        if (input.readBoolean()) {
++            for (int i = length(input, 17); i > 0; i--) {
++                input.skipBytes(2 * Short.BYTES);
++                input.skipBytes(length(input, Short.BYTES) * Short.BYTES);
++                input.skipBytes(2 * Float.BYTES + Integer.BYTES);
++            }
++        }
++        if (input.readBoolean()) {
++            input.skipBytes(1); // village type
++        }
++        skipSurfaceBuilder(input);
++        skipSurfaceBuilder(input); // subsurface
++    }
++
++    private static void skipFeatures(final ByteBuf input) {
++        for (int i = length(input, 23); i > 0; i--) {
++            for (int j = length(input, 15); j > 0; j--) {
++                skipCoordinateRange(input);
++                input.skipBytes(2 * Integer.BYTES); // grid offset and step
++                readUnsignedInt(input); // distribution
++            }
++            readUnsignedInt(input); // evaluation order
++            readUnsignedInt(input); // chance percent type
++            input.skipBytes(Short.BYTES + 2 * Integer.BYTES);
++            readUnsignedInt(input); // iterations type
++            input.skipBytes(4 * Short.BYTES + 1); // iterations, feature references and placement flag
++        }
++    }
++
++    private static void skipCoordinateRange(final ByteBuf input) {
++        readUnsignedInt(input);
++        input.skipBytes(Short.BYTES);
++        readUnsignedInt(input);
++        input.skipBytes(Short.BYTES);
++    }
++
++    private static void skipWeightedBiomes(final ByteBuf input) {
++        final int size = Short.BYTES + Integer.BYTES;
++        input.skipBytes(length(input, size) * size);
++    }
++
++    private static void skipTransformations(final ByteBuf input) {
++        for (int i = length(input, 7); i > 0; i--) {
++            skipWeightedBiomes(input);
++            input.skipBytes(Short.BYTES + Integer.BYTES);
++        }
++    }
++
++    private static void skipSurfaceMaterial(final ByteBuf input) {
++        input.skipBytes(6 * Integer.BYTES);
++    }
++
++    private static void skipSurfaceBuilder(final ByteBuf input) {
++        if (!input.readBoolean()) {
++            return;
++        }
++        if (input.readBoolean()) {
++            skipSurfaceMaterial(input);
++        }
++        input.skipBytes(4); // surface flags
++        if (input.readBoolean()) {
++            input.skipBytes(2 * Integer.BYTES + 2); // mesa
++        }
++        if (input.readBoolean()) {
++            input.skipBytes(length(input, Integer.BYTES) * Integer.BYTES);
++            input.skipBytes(length(input, Integer.BYTES) * Integer.BYTES);
++            for (int i = 0; i < 3; i++) {
++                if (input.readBoolean()) {
++                    input.skipBytes(Integer.BYTES);
++                }
++            }
++        }
++        if (input.readBoolean()) {
++            input.skipBytes(length(input, Integer.BYTES) * Integer.BYTES);
++            for (int i = length(input, 17); i > 0; i--) {
++                input.skipBytes(length(input, 1)); // noise name
++                input.skipBytes(3 * Float.BYTES + Integer.BYTES); // threshold, range and block
++            }
++            input.skipBytes(length(input, 1)); // noise descriptor name
++            input.skipBytes(Integer.BYTES); // first octave
++            input.skipBytes(length(input, Float.BYTES) * Float.BYTES);
++        }
++    }
++
++    private static long readUnsignedInt(final ByteBuf input) {
 +        final int start = input.readerIndex();
-+        final long length = BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(input);
-+        if (input.readerIndex() - start > 5 || length > input.readableBytes() / minimumBytes || length > NO_ID + 1) {
++        final long value = BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(input);
++        if (input.readerIndex() - start > 5 || value > 0xFFFFFFFFL) {
++            throw new IllegalArgumentException("Invalid biome integer");
++        }
++        return value;
++    }
++
++    private static int length(final ByteBuf input, final int minimumBytes) {
++        final long length = readUnsignedInt(input);
++        if (length > input.readableBytes() / minimumBytes || length > NO_ID + 1) {
 +            throw new IllegalArgumentException("Invalid biome list length");
 +        }
 +        return (int) length;
@@ -221,7 +355,7 @@ index 0000000000000000000000000000000000000000..30ded0804c5498a837e75be052169826
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
-index 1b8aed5b64b141859bc74c9159a8622216c16cee..c69e787c8c4a41986cac0d8436675d183379c363 100644
+index 1b8aed5b64b141859bc74c9159a8622216c16cee..fb0f190dac0cee0966a5ab354290532f35aa416d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 @@ -35,7 +35,6 @@ import com.viaversion.viaversion.api.minecraft.RegistryEntry;
@@ -249,22 +383,12 @@ index 1b8aed5b64b141859bc74c9159a8622216c16cee..c69e787c8c4a41986cac0d8436675d18
  import java.util.function.BooleanSupplier;
  import java.util.function.Consumer;
  import java.util.function.Function;
-@@ -81,56 +83,34 @@ public final class JoinPackets {
+@@ -81,56 +83,32 @@ public final class JoinPackets {
  
      private static final TagType STRUCTURE_TAG = new TagType(() -> TagLimiter.create(8 << 20, 64));
  
 -    @SuppressWarnings("checkstyle:UnusedPrivateField")
 -    private static final PacketHandler BIOME_DEFINITION_LIST_HANDLER = wrapper -> {
--        if (wrapper.isCancelled()) {
--            return;
--        }
--
--        // TODO: Check namespaced
--        wrapper.user().get(GameSessionStorage.class).setBedrockBiomeDefinitions((CompoundTag) wrapper.read(BedrockTypes.NETWORK_TAG)); // biome definitions
--    };
--
--    @SuppressWarnings("checkstyle:UnusedPrivateField")
--    private static final PacketHandler COMPRESSED_BIOME_DEFINITION_LIST_HANDLER = wrapper -> {
 -        if (wrapper.isCancelled()) {
 +    static void readBiomes(final PacketWrapper wrapper) {
 +        wrapper.cancel();
@@ -287,6 +411,20 @@ index 1b8aed5b64b141859bc74c9159a8622216c16cee..c69e787c8c4a41986cac0d8436675d18
 +            payload.release();
          }
 -
+-        // TODO: Check namespaced
+-        wrapper.user().get(GameSessionStorage.class).setBedrockBiomeDefinitions((CompoundTag) wrapper.read(BedrockTypes.NETWORK_TAG)); // biome definitions
+-    };
+-
+-    @SuppressWarnings("checkstyle:UnusedPrivateField")
+-    private static final PacketHandler COMPRESSED_BIOME_DEFINITION_LIST_HANDLER = wrapper -> {
+-        if (wrapper.isCancelled()) {
+-            return;
++        user.get(GameSessionStorage.class).setServerBiomes(registry);
++        final PendingBiomeJoin pending = user.get(PendingBiomeJoin.class);
++        if (pending != null) {
++            pending.finish(user);
+         }
+-
 -        // Compressed biome definitions are used for the clientside generation of the world. Should not be sent as we tell the server that the client doesn't support it.
 -        BedrockProtocol.kickForIllegalState(wrapper.user(), "Compressed biome definitions are not supported.");
 -    };
@@ -307,9 +445,7 @@ index 1b8aed5b64b141859bc74c9159a8622216c16cee..c69e787c8c4a41986cac0d8436675d18
 -    private static final PacketHandler RECONFIGURE_HANDLER = wrapper -> {
 -        if (wrapper.isCancelled()) {
 -            return;
-+        if (registry != null) {
-+            user.get(GameSessionStorage.class).setServerBiomes(registry);
-         }
+-        }
 -        wrapper.cancel();
 -
 -        wrapper.user().put(new ChunkTracker(wrapper.user(), wrapper.user().get(ChunkTracker.class).getDimension()));
@@ -321,16 +457,13 @@ index 1b8aed5b64b141859bc74c9159a8622216c16cee..c69e787c8c4a41986cac0d8436675d18
 -            handleJavaClientGameJoin(wrapper.user());
 -        } else {
 -            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Skipping reconfigure packet as it is not supported by the client. This may cause issues.");
-+        final PendingBiomeJoin pending = user.get(PendingBiomeJoin.class);
-+        if (pending != null) {
-+            pending.finish(user);
-         }
+-        }
 -    };
 +    }
  
      public static void register(final BedrockProtocol protocol) {
          protocol.registerClientbound(ClientboundBedrockPackets.TICKING_AREAS_LOAD_STATUS, null, wrapper -> {
-@@ -430,20 +410,8 @@ public final class JoinPackets {
+@@ -430,20 +408,8 @@ public final class JoinPackets {
              }, State.PLAY, (PacketHandler) PacketWrapper::cancel // Bedrock client ignores multiple start game packets
          );
          protocol.registerClientboundTransition(ClientboundBedrockPackets.BIOME_DEFINITION_LIST,
@@ -353,7 +486,7 @@ index 1b8aed5b64b141859bc74c9159a8622216c16cee..c69e787c8c4a41986cac0d8436675d18
          protocol.registerClientboundTransition(ClientboundBedrockPackets.DIMENSION_DATA,
              State.CONFIGURATION, (PacketHandler) wrapper -> {
                  wrapper.cancel();
-@@ -570,6 +538,16 @@ public final class JoinPackets {
+@@ -570,6 +536,16 @@ public final class JoinPackets {
                  }
                  finishJoin(user);
              });
@@ -370,7 +503,7 @@ index 1b8aed5b64b141859bc74c9159a8622216c16cee..c69e787c8c4a41986cac0d8436675d18
          } else {
              if (held != null) {
                  user.remove(WorldPacketBuffer.class);
-@@ -602,6 +580,7 @@ public final class JoinPackets {
+@@ -602,6 +578,7 @@ public final class JoinPackets {
          final CommandsStorage commandsStorage = user.get(CommandsStorage.class);
          final ClientPlayerEntity clientPlayer = user.get(EntityTracker.class).getClientPlayer();
  
@@ -378,7 +511,7 @@ index 1b8aed5b64b141859bc74c9159a8622216c16cee..c69e787c8c4a41986cac0d8436675d18
          for (Map.Entry<String, Tag> registry : gameSession.getJavaRegistries().entrySet()) {
              final CompoundTag registryTag = (CompoundTag) registry.getValue();
              final PacketWrapper registryData = PacketWrapper.create(ClientboundConfigurationPackets26_4.REGISTRY_DATA, user);
-@@ -880,4 +859,16 @@ public final class JoinPackets {
+@@ -880,4 +857,16 @@ public final class JoinPackets {
      record PendingStructures(CompoundTag rules) implements StorableObject {
      }
  
@@ -506,10 +639,10 @@ index c7e7a2a09ed6e5f1a87783b30d30cdf5646a5348..85a463bdd6b8354a1c95c77d27b21a6a
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerBiomeRegistryTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerBiomeRegistryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ade736bbb9c739480cf5f45c443000c8a283bdf6
+index 0000000000000000000000000000000000000000..fdb61c000df0ba0a222eb2c5e696ef0c1393016a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerBiomeRegistryTest.java
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,195 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -640,10 +773,61 @@ index 0000000000000000000000000000000000000000..ade736bbb9c739480cf5f45c443000c8
 +        }
 +    }
 +
++    @Test
++    void keepsCustomBiomesAndTagsAcrossGenerationRules() {
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            bytes.writeByte(2);
++            entry(bytes, 1, 30011, true);
++            bytes.writeBoolean(true).writeZero(4 * Float.BYTES); // climate
++            bytes.writeBoolean(true).writeByte(1); // one feature
++            bytes.writeByte(1); // one scatter coordinate
++            BedrockTypes.VAR_INT.writePrimitive(bytes, -100);
++            bytes.writeShortLE(0).writeByte(0).writeShortLE(1).writeIntLE(0).writeIntLE(1).writeByte(0);
++            bytes.writeByte(0).writeByte(0).writeShortLE(1).writeIntLE(1).writeIntLE(2);
++            bytes.writeByte(0).writeShortLE(0).writeShortLE(1).writeShortLE(2).writeShortLE(3).writeBoolean(false);
++            bytes.writeZero(5); // no mountain, surface adjustment or generation rules
++            bytes.writeBoolean(true).writeByte(1); // one replacement with two targets
++            bytes.writeShortLE(1).writeShortLE(2).writeByte(2).writeShortLE(1).writeShortLE(2);
++            bytes.writeFloatLE(1).writeFloatLE(0.5F).writeIntLE(0);
++            bytes.writeBoolean(false); // no village
++            bytes.writeBoolean(false); // no surface builder
++            bytes.writeBoolean(true).writeBoolean(true).writeZero(6 * Integer.BYTES).writeZero(7); // subsurface material
++            entry(bytes, 2, 30012);
++            strings(bytes);
++
++            final ServerBiomeRegistry registry = ServerBiomeRegistry.read(bytes, new CompoundTag());
++            assertEquals(Map.of(30011, "test:snow", 30012, "test:ice"), registry.customBiomes());
++            assertEquals(0x87, registry.definitions().getCompoundTag("test:snow").getCompoundTag("mapWaterColor").getInt("green", -1));
++            assertEquals("cold", registry.definitions().getCompoundTag("test:ice").getListTag("tags").get(0).getValue());
++        } finally {
++            bytes.release();
++        }
++    }
++
++    @Test
++    void rejectsImpossibleFeatureCountsBeforeReadingTheStringTable() {
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            bytes.writeByte(1);
++            entry(bytes, 1, 30011, true);
++            bytes.writeBoolean(false).writeBoolean(true);
++            BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(bytes, 65535);
++            strings(bytes);
++            assertThrows(IllegalArgumentException.class, () -> ServerBiomeRegistry.read(bytes, new CompoundTag()));
++        } finally {
++            bytes.release();
++        }
++    }
++
 +    private static void entry(final ByteBuf bytes, final int name, final int id) {
++        entry(bytes, name, id, false);
++    }
++
++    private static void entry(final ByteBuf bytes, final int name, final int id, final boolean generation) {
 +        bytes.writeShortLE(name).writeShortLE(id).writeFloatLE(0.25F).writeFloatLE(0.75F).writeFloatLE(0F)
 +                .writeFloatLE(-1F).writeFloatLE(0.1F).writeIntLE(0xA51787D4).writeBoolean(true);
-+        bytes.writeBoolean(true).writeByte(1).writeShortLE(3).writeBoolean(false);
++        bytes.writeBoolean(true).writeByte(1).writeShortLE(3).writeBoolean(generation);
 +    }
 +
 +    private static void strings(final ByteBuf bytes) {
