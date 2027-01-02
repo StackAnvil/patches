@@ -18,7 +18,7 @@ Bedrock 1.26.70.3 applies the rectangle at 0x148958be0 with a row
 stride of 128. Check the remaining space before multiplying dimensions
 so a wrapped sum cannot admit an oversized region.
 
-Enforce the protocol limit of 65535 entries for each list before
+Limit tracked actors and decorations to 65535 entries each before
 allocating or reading it. Keep metadata-only and decoration-only
 updates valid. The packet handler consumed all 14535 captured updates
 from eleven 2259 cartography sessions after the change.
@@ -88,6 +88,13 @@ from that flag so a later successful merge can send them in index
 order. Drop queued work with its geometry or lock and release the
 color buffer after sending. Only the terrain upload waits for a
 tick. Initial item requests and local map rendering stay immediate.
+
+Bedrock 1.26.70.3 expands empty creation lists to the packet map ID
+at 0x148958b10. In a control with supplied vector bounds, the handler
+at 0x1479dc6d9 processed one through five IDs and skipped six, seven
+and 65535. Reject oversized families before allocating the list or
+changing existing map data, even though protocol 2259 permits longer
+lists on the wire.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
 new file mode 100644
@@ -584,10 +591,10 @@ index 3b1bc6ef13047a9a3216591850f564e8087d79de..417b9cc2fb3b6979db41dcbb231d45dc
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f5cc07aef61f85cede3efe2bf5eb44e3e39c2550
+index 0000000000000000000000000000000000000000..6e1ec87f9807b388191c860e8b60902d11c4f00c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,243 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -629,6 +636,8 @@ index 0000000000000000000000000000000000000000..f5cc07aef61f85cede3efe2bf5eb44e3
 +public final class MapPackets {
 +
 +    private static final int MAX_LIST_SIZE = 65535;
++    // The creation handler accepts one entry per zoom level, even though the wire list can be longer.
++    private static final int MAX_CREATION_MAP_IDS = 5;
 +    private static final int MAP_SIZE = 128;
 +
 +    private MapPackets() {
@@ -693,10 +702,13 @@ index 0000000000000000000000000000000000000000..f5cc07aef61f85cede3efe2bf5eb44e3
 +            final List<Long> creationMapIds;
 +            if (wrapper.read(Types.BOOLEAN)) { // creation map ids present
 +                final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
-+                if (count < 0 || count > MAX_LIST_SIZE) {
++                if (count < 0 || count > MAX_CREATION_MAP_IDS) {
 +                    return null;
 +                }
 +                creationMapIds = new ArrayList<>(count);
++                if (count == 0) {
++                    creationMapIds.add(bedrockId);
++                }
 +                for (int i = 0; i < count; i++) {
 +                    creationMapIds.add(wrapper.read(BedrockTypes.VAR_LONG));
 +                }
@@ -1461,10 +1473,10 @@ index a93642e7bd307ad1b6f3ff762849d7575fe9aece..18519afdf9165861f20499af1cf34665
                      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..539d8eccde54f860fa0fb9e19b8ca79ad9013195
+index 0000000000000000000000000000000000000000..e8516e228245f993a31cbc17200dae50b52bdd2d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,244 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -1589,6 +1601,41 @@ index 0000000000000000000000000000000000000000..539d8eccde54f860fa0fb9e19b8ca79a
 +            assertRejectedUpdate(fields);
 +        } finally {
 +            fields.release();
++        }
++    }
++
++    @Test
++    void creationUpdatesUseThePacketIdByDefaultAndRejectFamiliesLargerThanFive() throws Exception {
++        final UserConnection user = mapUser();
++        final MapTracker maps = user.get(MapTracker.class);
++        assertTrue(createMap(user, List.of()));
++        assertEquals(List.of(7L), maps.creationMapIds(7L));
++
++        final List<Long> family = List.of(7L, 8L, 9L, 10L, 11L);
++        assertTrue(createMap(user, family));
++        assertEquals(family, maps.creationMapIds(9L));
++        final var previous = maps.mapData(7L);
++        assertFalse(createMap(user, List.of(7L, 8L, 9L, 10L, 11L, 12L)));
++        assertSame(previous, maps.mapData(7L));
++        assertTrue(maps.creationMapIds(12L).isEmpty());
++    }
++
++    private static boolean createMap(final UserConnection user, final List<Long> family) throws Exception {
++        final ByteBuf input = Unpooled.buffer();
++        try {
++            BedrockTypes.VAR_LONG.write(input, 7L);
++            input.writeByte(0).writeBoolean(false);
++            BedrockTypes.BLOCK_POSITION.write(input, new BlockPosition(0, 0, 0));
++            input.writeBoolean(true);
++            BedrockTypes.UNSIGNED_VAR_INT.write(input, family.size());
++            for (final long id : family) {
++                BedrockTypes.VAR_LONG.write(input, id);
++            }
++            input.writeBoolean(true).writeByte(0); // scale
++            input.writeZero(7); // no tracked actors, decorations or texture
++            return !applyUpdate(user, input).isCancelled();
++        } finally {
++            input.release();
 +        }
 +    }
 +
