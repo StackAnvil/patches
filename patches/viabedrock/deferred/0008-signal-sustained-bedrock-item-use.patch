@@ -165,8 +165,14 @@ up to seven events. Five ticks produced events at 1 and 5, and
 22 inputs sent only 16 and 20. Use the same registered duration as
 the Java consumable and keep the food restart and completion rules.
 
+Bedrock 1.26.70.3 protocol 2259 acknowledged seven BDS hotbar
+changes during food or drink use without a release transaction.
+Java 26.4.1 sent a stale release before the next start twice when
+the server returned to slot zero. Discard that release across a
+burst of selections. A new accepted use supersedes the interruption.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
-index 50ed084172f578a33e98d8725c25336f5feedcff..1ac9432dcfa04909c50394297d5eff0db2d7a2a6 100644
+index 50ed084172f578a33e98d8725c25336f5feedcff..bb35706a9969fbf1db7fa3a0f17ffeeedaa5977a 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
 @@ -264,6 +264,12 @@ public class InventoryContainer extends Container {
@@ -176,7 +182,7 @@ index 50ed084172f578a33e98d8725c25336f5feedcff..1ac9432dcfa04909c50394297d5eff0d
 +        if (slot != this.selectedHotbarSlot) {
 +            final EntityTracker entities = this.user.get(EntityTracker.class);
 +            if (entities != null && entities.getClientPlayer() != null) {
-+                entities.getClientPlayer().foodUseFeed().stop();
++                entities.getClientPlayer().foodUseFeed().interrupt();
 +            }
 +        }
          // A server burst may select several slots before Java reports one equipment change.
@@ -252,10 +258,10 @@ index e89dde6054883a7d49588d005032d4ad8bd5b3d2..b2596b1855ec822ed31ddbd2d5687840
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd6a8fd666d0914c26de80092764b64b65630bbc
+index 0000000000000000000000000000000000000000..bbeda3195573b405350b8bde0122592d2c2f087d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,197 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -289,6 +295,7 @@ index 0000000000000000000000000000000000000000..bd6a8fd666d0914c26de80092764b64b
 +    private int firstTick = FIRST_TICK;
 +    private int lastTick = Integer.MAX_VALUE;
 +    private boolean waitForCompletion;
++    private boolean interrupted;
 +    private DrinkPhase drinkPhase = DrinkPhase.FRESH;
 +    private int data;
 +    private Integer pendingEcho;
@@ -324,6 +331,7 @@ index 0000000000000000000000000000000000000000..bd6a8fd666d0914c26de80092764b64b
 +        this.firstTick = firstTick;
 +        this.lastTick = lastTick;
 +        this.waitForCompletion = waitForCompletion;
++        this.interrupted = false;
 +        this.drinkPhase = DrinkPhase.FRESH;
 +        // A new use can arrive between completion and the next input tick.
 +        this.restart = null;
@@ -341,8 +349,23 @@ index 0000000000000000000000000000000000000000..bd6a8fd666d0914c26de80092764b64b
 +        this.ticks = -2;
 +    }
 +
++    /** A slot change ends a held use before Java can release it, even across a burst of selections. */
++    public void interrupt() {
++        final boolean pending = this.interrupted || this.active() || this.queuedRestart != null;
++        this.stop();
++        this.interrupted = pending;
++    }
++
++    /** Returns whether the release still belongs to the selected item. */
++    public boolean release() {
++        final boolean send = !this.interrupted;
++        this.stop();
++        return send;
++    }
++
 +    /** Ends the use without a server completion, dropping a held restart. */
 +    public void stop() {
++        this.interrupted = false;
 +        this.ticks = -1;
 +        this.drinkPhase = DrinkPhase.FRESH;
 +        this.restart = null;
@@ -640,7 +663,7 @@ index 9f57c57b447a70d60bd9afc90d0f2c9bce9f17d7..1ba110817f5a202b88d243ecb027b6d8
              return feet.add(0F, height, 0F);
          }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a95020dd22 100644
+index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..ac4199cb29c56860be6b4719b4d7badfa061a1ca 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -54,16 +54,20 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -686,11 +709,11 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
  
      private InteractionPackets() {
      }
-@@ -91,31 +103,26 @@ public final class InteractionPackets {
+@@ -91,31 +103,32 @@ public final class InteractionPackets {
  
          if (action == PlayerActionAction.RELEASE_USE_ITEM) {
              final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
-+            clientPlayer.foodUseFeed().stop();
++            final boolean release = clientPlayer.foodUseFeed().release();
              if (clientPlayer.isShieldBlocking()) {
                  clientPlayer.setShieldBlockingHand(null);
                  return true;
@@ -708,6 +731,10 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
 -                            HandSlot.Mainhand
 -                    )
 -            );
++            if (!release) {
++                clientPlayer.setItemUseHand(InteractionHand.MAIN_HAND);
++                return true;
++            }
 +            final var tracker = wrapper.user().get(InventoryTracker.class);
 +            final ShooterRelease prediction = releaseItemUse(clientPlayer, tracker);
 +            if (prediction == null) {
@@ -723,11 +750,13 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
  
          if (action == PlayerActionAction.CANCEL_USE_ITEM) {
              // Bedrock has no transaction for this, and a release would fire bows and tridents
-+            wrapper.user().get(EntityTracker.class).getClientPlayer().setItemUseHand(InteractionHand.MAIN_HAND);
++            final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
++            clientPlayer.foodUseFeed().stop();
++            clientPlayer.setItemUseHand(InteractionHand.MAIN_HAND);
              return true;
          }
  
-@@ -143,6 +150,57 @@ public final class InteractionPackets {
+@@ -143,6 +156,57 @@ public final class InteractionPackets {
          return true;
      }
  
@@ -785,7 +814,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
      static BedrockInventoryTransaction dropTransaction(
              final BedrockItem currentItem, final int hotbarSlot, final boolean dropAll) {
          final BedrockItem droppedItem = currentItem.copy();
-@@ -270,11 +328,7 @@ public final class InteractionPackets {
+@@ -270,11 +334,7 @@ public final class InteractionPackets {
          }
          sendBlockUseStop(user, blockUse.complete());
          if (prediction.refreshInventory()) {
@@ -798,7 +827,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
          }
      }
  
-@@ -384,6 +438,72 @@ public final class InteractionPackets {
+@@ -384,6 +444,72 @@ public final class InteractionPackets {
          }
      }
  
@@ -871,7 +900,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
      private static PlayerEntity remoteExit(final EntityTracker tracker, final EntityLink link) {
          if (link.type() != ActorLinkType.None || (!link.immediate() && !link.riderInitiated())) {
              return null;
-@@ -415,15 +535,12 @@ public final class InteractionPackets {
+@@ -415,15 +541,12 @@ public final class InteractionPackets {
              final float yaw = wrapper.read(Types.FLOAT); // yaw
              final float pitch = wrapper.read(Types.FLOAT); // pitch
  
@@ -888,7 +917,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
              final ClientPlayerEntity clientPlayer = entityTracker.getClientPlayer();
              final ItemRewriter itemRewriter = wrapper.user().get(ItemRewriter.class);
              final String itemIdentifier = itemRewriter.itemIdentifier(usedItem);
-@@ -448,8 +565,43 @@ public final class InteractionPackets {
+@@ -448,8 +571,43 @@ public final class InteractionPackets {
                      sendUseItemOnBlock(wrapper.user(), hit.position(), hit.face(), hit.click(), false, sequence);
                  }
              }
@@ -933,7 +962,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
              if (transaction == null) {
                  wrapper.cancel();
                  if (hand == InteractionHand.OFF_HAND && !"minecraft:shield".equals(itemIdentifier)) {
-@@ -457,6 +609,22 @@ public final class InteractionPackets {
+@@ -457,6 +615,22 @@ public final class InteractionPackets {
                  }
                  return;
              }
@@ -956,7 +985,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
              wrapper.write(inventoryTransactionRewriter.getInventoryTransactionType(), transaction);
              final BlockUseStorage blockUse = wrapper.user().get(BlockUseStorage.class);
              if (blockUse != null && hand == InteractionHand.MAIN_HAND && clientPlayer.javaGameMode() == GameMode.ADVENTURE) {
-@@ -535,8 +703,7 @@ public final class InteractionPackets {
+@@ -535,8 +709,7 @@ public final class InteractionPackets {
              wrapper.cancel();
              final BedrockInventoryTransaction inventoryTransaction = wrapper.read(inventoryTransactionRewriter.getInventoryTransactionType());
  
@@ -966,7 +995,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
                  return;
              }
  
-@@ -565,15 +732,40 @@ public final class InteractionPackets {
+@@ -565,14 +738,39 @@ public final class InteractionPackets {
                  PacketFactory.sendJavaContainerSetContent(wrapper.user(), container);
              });
  
@@ -984,8 +1013,8 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
 +                final PacketWrapper stop = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper.user());
 +                stop.write(Types.STRING, ITEM_USE_STOP_CHANNEL);
 +                stop.send(BedrockProtocol.class);
-             }
-         });
++            }
++        });
 +        protocol.registerClientbound(ClientboundBedrockPackets.COMPLETED_USING_ITEM, ClientboundPackets26_4.ENTITY_EVENT, wrapper -> {
 +            final short usedItemId = wrapper.read(BedrockTypes.SHORT_LE);
 +            final int useMethod = wrapper.read(BedrockTypes.INT_LE);
@@ -999,7 +1028,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
 +                // A late completion must not end another use or discard a queued restart.
 +                wrapper.cancel();
 +                return;
-+            }
+             }
 +            final InventoryTracker inventory = wrapper.user().get(InventoryTracker.class);
 +            final BedrockItem heldItem = itemInHand(inventory, player.itemUseHand());
 +            if (heldItem.isEmpty() || heldItem.identifier() != usedItemId) {
@@ -1010,11 +1039,10 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
 +            player.setItemUseHand(InteractionHand.MAIN_HAND);
 +            wrapper.write(Types.INT, player.javaId());
 +            wrapper.write(Types.BYTE, EntityEvent.USE_ITEM_COMPLETE.getValue());
-+        });
+         });
          protocol.registerClientbound(ClientboundBedrockPackets.SET_ENTITY_LINK, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-             final EntityLink link = wrapper.read(BedrockTypes.ENTITY_LINK);
-@@ -593,6 +785,17 @@ public final class InteractionPackets {
+@@ -593,6 +791,17 @@ public final class InteractionPackets {
  
      }
  
@@ -1032,7 +1060,7 @@ index 522382d6484efefb4d89b85a2c4f8441cdbfc7f5..3d18191924acbcb851744d4b03cef5a9
      static void sendPassengerUpdates(final PacketWrapper source, final EntityTracker entityTracker) {
          for (Entity vehicle : entityTracker.drainPassengerUpdates()) {
              PlayerActionPacketFactory.sendJavaSetPassengers(source.user(), vehicle);
-@@ -601,18 +804,26 @@ public final class InteractionPackets {
+@@ -601,18 +810,26 @@ public final class InteractionPackets {
  
      static BedrockInventoryTransaction beginItemUse(final ClientPlayerEntity player,
              final InteractionHand hand, final int hotbarSlot, final BedrockItem item,
@@ -2344,7 +2372,7 @@ index 0000000000000000000000000000000000000000..aab910cca14d1507677e1bee1e0f2e46
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java
-index f71342198ffe4b9b6be5f3757bad9f3783523171..db5355b4d962894953977651b2e6b94b64b4de4d 100644
+index f71342198ffe4b9b6be5f3757bad9f3783523171..3be0d79aecccd6f8d001ed5f46c16b0e025be302 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/HotbarSelectionPacketTest.java
 @@ -31,6 +31,7 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets
@@ -2355,7 +2383,7 @@ index f71342198ffe4b9b6be5f3757bad9f3783523171..db5355b4d962894953977651b2e6b94b
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
-@@ -53,6 +54,17 @@ import static org.mockito.Mockito.*;
+@@ -53,6 +54,24 @@ import static org.mockito.Mockito.*;
  
  class HotbarSelectionPacketTest {
  
@@ -2368,12 +2396,19 @@ index f71342198ffe4b9b6be5f3757bad9f3783523171..db5355b4d962894953977651b2e6b94b
 +        assertTrue(feed.active());
 +        fixture.serverSelection(2, true, true);
 +        assertFalse(feed.active());
++        fixture.serverSelection(0, true, true);
++        assertFalse(feed.release());
++
++        feed.start(5 << 16);
++        fixture.serverSelection(2, true, true);
++        feed.start(6 << 16);
++        assertTrue(feed.release());
 +    }
 +
      @Test
      void onlyTheFinalItemReportedByJavaRefreshesTheHoveredActor() throws Exception {
          final Fixture fixture = new Fixture();
-@@ -74,6 +86,7 @@ class HotbarSelectionPacketTest {
+@@ -74,6 +93,7 @@ class HotbarSelectionPacketTest {
          final EntityTracker entities = mock(EntityTracker.class);
          final ClientPlayerEntity player = mock(ClientPlayerEntity.class);
          when(entities.getClientPlayer()).thenReturn(player);
@@ -2381,7 +2416,7 @@ index f71342198ffe4b9b6be5f3757bad9f3783523171..db5355b4d962894953977651b2e6b94b
          when(player.hoveredActorRuntimeId()).thenReturn(174L);
          fixture.stores.put(EntityTracker.class, entities);
          fixture.stores.put(ItemRewriter.class, mock(ItemRewriter.class));
-@@ -151,6 +164,7 @@ class HotbarSelectionPacketTest {
+@@ -151,6 +171,7 @@ class HotbarSelectionPacketTest {
      void javaSlotsAreRejectedBeforeByteNarrowing(final int slot) throws Exception {
          final Fixture fixture = new Fixture();
          assertTrue(fixture.inventory.setSelectedHotbarSlot(4));
@@ -2389,7 +2424,7 @@ index f71342198ffe4b9b6be5f3757bad9f3783523171..db5355b4d962894953977651b2e6b94b
          final var input = Unpooled.buffer();
          try {
              input.writeShort(slot);
-@@ -158,6 +172,7 @@ class HotbarSelectionPacketTest {
+@@ -158,6 +179,7 @@ class HotbarSelectionPacketTest {
              fixture.protocol.serverbound(packet);
              assertTrue(packet.isCancelled());
              assertFalse(input.isReadable());
@@ -2397,7 +2432,7 @@ index f71342198ffe4b9b6be5f3757bad9f3783523171..db5355b4d962894953977651b2e6b94b
              assertEquals(4, fixture.inventory.getSelectedHotbarSlot());
          } finally {
              input.release();
-@@ -191,6 +206,17 @@ class HotbarSelectionPacketTest {
+@@ -191,6 +213,17 @@ class HotbarSelectionPacketTest {
              this.inventory = tracker.getInventoryContainer();
          }
  
