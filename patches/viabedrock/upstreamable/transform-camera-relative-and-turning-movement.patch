@@ -50,12 +50,20 @@ at 0 and 15 degrees for schemes 2 and 4. Carry the last successful
 projection across misses while the pointer remains active. Require
 the current player angle to match so a correction can replace it.
 
+Sample the rendered detached camera on each strafe selection. In
+Bedrock 1.26.70.3 protocol 2259 captures, simultaneous free camera
+and strafe selection moved the pointer without turning the actor.
+A selection one server tick later, or a repeated selection with a
+detached view already visible, enabled turning. Keep tracking the
+pointer in either case. Send a negotiated marker so repeats survive
+aim-assist deduplication and older peers retain their behavior.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraMovement.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraMovement.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..956985fc6225366ea9c2af8258fae9f02771571d
+index 0000000000000000000000000000000000000000..5f277b2eb6e765055a103af4c768a117e52153c5
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraMovement.java
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,89 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -82,6 +90,8 @@ index 0000000000000000000000000000000000000000..956985fc6225366ea9c2af8258fae9f0
 +
 +/** Transforms a normalized keyboard vector without changing the physical direction flags. */
 +public final class CameraMovement {
++
++    public static final String STRAFE_CHANNEL = "viabedrock:strafe_pointer";
 +
 +    private CameraMovement() {
 +    }
@@ -208,7 +218,7 @@ index 8b0698a6a563c396d11e9e4ac4665153ae00bb62..1732f9b208ed4b256aee6e012e348b41
      public Position2f cameraRotation(final UserConnection user, final Position3f rotation) {
          return new Position2f(rotation.x(), rotation.y());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
-index 49101386c364db614aa850bc490e21a5b939dbd7..7538598ec1138d9178eb5dffd4ef9fba02ade2e3 100644
+index 49101386c364db614aa850bc490e21a5b939dbd7..f2949581950c2517ef663ec3b705b1f00f536b3e 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
 @@ -34,10 +34,12 @@ import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
@@ -232,7 +242,7 @@ index 49101386c364db614aa850bc490e21a5b939dbd7..7538598ec1138d9178eb5dffd4ef9fba
      private final CameraAimAssistRegistry aimAssist = new CameraAimAssistRegistry();
      private final LongSupplier nanoTime;
      private final CameraFadeTimeline fade = new CameraFadeTimeline();
-@@ -135,11 +138,32 @@ public final class CameraEffectsStorage extends StoredObject {
+@@ -135,11 +138,38 @@ public final class CameraEffectsStorage extends StoredObject {
          return this.controlScheme;
      }
  
@@ -253,6 +263,12 @@ index 49101386c364db614aa850bc490e21a5b939dbd7..7538598ec1138d9178eb5dffd4ef9fba
 +        final Control_Scheme control = Control_Scheme.getByValue(scheme);
 +        if ((control == Control_Scheme.camera_relative_strafe || control == Control_Scheme.player_relative_strafe)
 +                && this.canSend(CameraAimAssistMessage.CHANNEL)) {
++            // A repeated command can enable steering without changing the aim-assist snapshot.
++            if (this.canSend(CameraMovement.STRAFE_CHANNEL)) {
++                final PacketWrapper pointer = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, this.user());
++                pointer.write(Types.STRING, CameraMovement.STRAFE_CHANNEL);
++                pointer.send(BedrockProtocol.class);
++            }
 +            // Level pitch on each strafe command, even when the pointer ray misses the player plane.
 +            final PacketWrapper rotation = PacketWrapper.create(ClientboundPackets26_4.PLAYER_ROTATION, this.user());
 +            rotation.write(Types.FLOAT, 0F);
@@ -349,10 +365,18 @@ index 0000000000000000000000000000000000000000..2001ec78ab26323fdaf1acb78806da9e
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
-index b89aa25b0d4918a49361f1f018f4fa8e0341442e..ba78e9197b4e892d409d76767a731103196fce75 100644
+index b89aa25b0d4918a49361f1f018f4fa8e0341442e..bff65b3a354aaf093ee99d5d54a2d7538b23ddb2 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
-@@ -160,6 +160,32 @@ class CameraEffectsStorageTest {
+@@ -32,6 +32,7 @@ import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
+ import net.raphimc.viabedrock.protocol.rewriter.ResourcePackRewriter;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistActivation;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistMessage;
++import net.raphimc.viabedrock.api.model.CameraMovement;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.model.CameraAimAssistData;
+ import java.util.Map;
+@@ -160,6 +161,36 @@ class CameraEffectsStorageTest {
          return new CameraEffectsStorage(user);
      }
  
@@ -360,8 +384,10 @@ index b89aa25b0d4918a49361f1f018f4fa8e0341442e..ba78e9197b4e892d409d76767a731103
 +    void strafePacketsLevelPitchWithoutChangingYawEvenWhenTheSchemeRepeats() {
 +        final var user = mock(UserConnection.class);
 +        final var storage = aimStorage(user);
++        user.get(ChannelStorage.class).addChannels(List.of(CameraMovement.STRAFE_CHANNEL));
++        final var payload = mock(PacketWrapper.class);
 +        final var rotation = mock(PacketWrapper.class);
-+        try (var wrappers = PacketFixtures.customPayload(user, mock(PacketWrapper.class))) {
++        try (var wrappers = PacketFixtures.customPayload(user, payload)) {
 +            wrappers.when(() -> PacketWrapper.create(ClientboundPackets26_4.PLAYER_ROTATION, user)).thenReturn(rotation);
 +            storage.setControlScheme(2);
 +            storage.markJoined();
@@ -369,6 +395,7 @@ index b89aa25b0d4918a49361f1f018f4fa8e0341442e..ba78e9197b4e892d409d76767a731103
 +                storage.setControlScheme(scheme);
 +            }
 +            verifyNoInteractions(rotation);
++            verify(payload, never()).write(Types.STRING, CameraMovement.STRAFE_CHANNEL);
 +
 +            final var order = inOrder(rotation);
 +            for (final int scheme : new int[]{2, 4, 4}) {
@@ -379,6 +406,7 @@ index b89aa25b0d4918a49361f1f018f4fa8e0341442e..ba78e9197b4e892d409d76767a731103
 +                order.verify(rotation).write(Types.BOOLEAN, false);
 +                order.verify(rotation).send(any());
 +            }
++            verify(payload, times(3)).write(Types.STRING, CameraMovement.STRAFE_CHANNEL);
 +        }
 +    }
 +
@@ -386,10 +414,20 @@ index b89aa25b0d4918a49361f1f018f4fa8e0341442e..ba78e9197b4e892d409d76767a731103
      void initialPositionRefreshesOnlyAnAcceptedViewAndSharesTheSpawnTick() throws Exception {
          final var user = mock(UserConnection.class);
 diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
-index a64c45a52991a95cdf3bdc3f515b7b18329cf374..89ca5a9fb476ac75d599ad566faa8cfb818b9065 100644
+index a64c45a52991a95cdf3bdc3f515b7b18329cf374..b8750d9bad174602873588a0c5f759d8ebf2081b 100644
 --- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
 +++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
-@@ -86,6 +86,7 @@ public final class BedrockCameraAimAssist {
+@@ -46,6 +46,9 @@ public final class BedrockCameraAimAssist {
+     }
+ 
+     public static void register() {
++        PayloadTypeRegistry.clientboundPlay().register(StrafePointerPayload.TYPE, StrafePointerPayload.CODEC);
++        ClientPlayNetworking.registerGlobalReceiver(StrafePointerPayload.TYPE,
++                (_, _) -> BedrockCameraControls.selectStrafe());
+         PayloadTypeRegistry.serverboundPlay().register(CameraAimAssistControlPayload.TYPE, CameraAimAssistControlPayload.CODEC);
+         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+             final var view = STATE.view();
+@@ -86,6 +89,7 @@ public final class BedrockCameraAimAssist {
  
      public static void clear() {
          STATE.clear();
@@ -399,10 +437,10 @@ index a64c45a52991a95cdf3bdc3f515b7b18329cf374..89ca5a9fb476ac75d599ad566faa8cfb
          sentFront = false;
 diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..691be27c203371bfc277146d80b197e3593bd896
+index 0000000000000000000000000000000000000000..95d357d97201175c2364b0ccdad1c623ef0d0834
 --- /dev/null
 +++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,208 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -465,6 +503,13 @@ index 0000000000000000000000000000000000000000..691be27c203371bfc277146d80b197e3
 +                client.mouseHandler.getScaledYPos(window) / window.getGuiScaledHeight());
 +    }
 +
++    static void selectStrafe() {
++        POINTER.steering = BedrockCameraPosition.detachedView() != null;
++        if (!POINTER.steering) {
++            POINTER.projectedYaw = Float.NaN;
++        }
++    }
++
 +    public static float projectedYaw() {
 +        return POINTER.projectedYaw;
 +    }
@@ -507,7 +552,7 @@ index 0000000000000000000000000000000000000000..691be27c203371bfc277146d80b197e3
 +                samplePointer();
 +                final var window = Minecraft.getInstance().getWindow();
 +                final double x = (2 * POINTER.x() - 1) * window.getGuiScaledWidth() / window.getGuiScaledHeight();
-+                yaw = pointerYaw(pose, player.getEyePosition(), x, 1 - 2 * POINTER.y());
++                yaw = POINTER.steering ? pointerYaw(pose, player.getEyePosition(), x, 1 - 2 * POINTER.y()) : Float.NaN;
 +            } else {
 +                yaw = CameraMovement.yaw(view.controlScheme(), input, player.getYRot(), cameraYaw);
 +            }
@@ -567,9 +612,12 @@ index 0000000000000000000000000000000000000000..691be27c203371bfc277146d80b197e3
 +        private double previousX;
 +        private double previousY;
 +        private boolean active;
++        // Older proxies send the scheme without a separate selection event.
++        private boolean steering = true;
 +        private volatile float projectedYaw = Float.NaN;
 +
 +        void reset() {
++            this.steering = true;
 +            this.x = .5;
 +            this.y = .5;
 +            this.suspend();
@@ -598,6 +646,51 @@ index 0000000000000000000000000000000000000000..691be27c203371bfc277146d80b197e3
 +        double y() {
 +            return this.y;
 +        }
++    }
++
++}
+diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/StrafePointerPayload.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/StrafePointerPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f27272072c79b09bd0642ba31f5ed1053e8a354
+--- /dev/null
++++ b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/StrafePointerPayload.java
+@@ -0,0 +1,39 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package com.viaversion.viafabricplus.bedrock.camera;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.CameraMovement;
++
++/** Sample the rendered camera when the server selects a pointer scheme. */
++public record StrafePointerPayload() implements CustomPacketPayload {
++
++    public static final Type<StrafePointerPayload> TYPE = new Type<>(Identifier.parse(CameraMovement.STRAFE_CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, StrafePointerPayload> CODEC = StreamCodec.unit(new StrafePointerPayload());
++
++    @Override
++    public Type<StrafePointerPayload> type() {
++        return TYPE;
 +    }
 +
 +}
