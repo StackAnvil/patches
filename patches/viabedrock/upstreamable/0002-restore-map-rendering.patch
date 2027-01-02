@@ -129,6 +129,12 @@ left it visible and cleared the flag. Equal colors set the merged
 marker without scheduling an upload. Stop the control after the flag
 store, before lock release. It does not simulate tick timing.
 
+Keep queued terrain when an opaque update locks a map before the next
+tick. In a Bedrock 1.26.70.3 control, applying the lock changed the
+display but preserved the unsent client pixel. At 0x141991340 the pending
+flag still selected collection. Release the client layer after dispatch
+and keep invalidating it immediately if the map geometry changes.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..cefd4d6731fb1fc80b31148522d22ebc178f9d4d
@@ -1371,10 +1377,10 @@ index 0000000000000000000000000000000000000000..52f77acd5aaf3fc714f85972767c2df5
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..b6f5a5c8cf6d60447d9b9c88192c232ae74f7e09 100644
+index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..809afd761d60471d75568f18f543bbb7a44445e6 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-@@ -21,21 +21,212 @@ package net.raphimc.viabedrock.protocol.storage;
+@@ -21,21 +21,218 @@ package net.raphimc.viabedrock.protocol.storage;
  
  import com.viaversion.viaversion.api.connection.StoredObject;
  import com.viaversion.viaversion.api.connection.UserConnection;
@@ -1424,9 +1430,12 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..b6f5a5c8cf6d60447d9b9c88192c232a
 +                scale != null ? scale : previous != null ? previous.scale() : null,
 +                creationMapIds != null ? creationMapIds : previous != null ? previous.creationMapIds() : List.of());
 +        if (previous != null && (previous.dimension() != dimension || !previous.origin().equals(origin)
-+                || previous.javaScale() != data.javaScale() || data.locked())) {
++                || previous.javaScale() != data.javaScale())) {
 +            this.clientPixels.remove(bedrockId);
 +            this.pendingUploads.remove(bedrockId);
++        } else if (data.locked() && !this.pendingUploads.contains(bedrockId)) {
++            // Locking stops new painting but preserves an upload queued before this tick.
++            this.clientPixels.remove(bedrockId);
 +        }
 +        this.maps.put(bedrockId, data);
 +        return data;
@@ -1504,6 +1513,9 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..b6f5a5c8cf6d60447d9b9c88192c232a
 +            request.sendToServer(BedrockProtocol.class);
 +            client.unsent.clear();
 +            client.colors = null;
++            if (this.maps.get(id).locked()) {
++                this.clientPixels.remove(id);
++            }
 +        }
 +        this.pendingUploads.clear();
 +    }
@@ -1955,10 +1967,10 @@ index 0000000000000000000000000000000000000000..c3e5374fd05333f52a73b51228a38036
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a282c515fed92ed46d2bfddc76f79cbe2437ab8
+index 0000000000000000000000000000000000000000..e4756876102e581a4ac726f32d0d05645254730c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,295 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -2117,6 +2129,41 @@ index 0000000000000000000000000000000000000000..7a282c515fed92ed46d2bfddc76f79cb
 +        assertEquals(0xFFAABBCC, merged[10 * 128 + 8]);
 +        assertEquals(0xFF606060, merged[64 * 128 + 64]);
 +        assertEquals(1, maps.applyPixels(9L, map, 64, 64, 1, new int[]{0xFF112233}).length);
++    }
++
++    @Test
++    void lockingBeforeTheTickSendsOnlyPreviouslyPaintedTerrain() {
++        final var chunks = mock(ChunkTracker.class);
++        final var user = playerAtOrigin(chunks);
++        final var section = new BedrockChunkSectionImpl(true);
++        final var blocks = new BedrockDataPalette();
++        blocks.addId(0);
++        blocks.setIdAt(1, 4, 0, 1);
++        section.addPalette(PaletteType.BLOCKS, blocks);
++        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{section}));
++
++        final MapTracker maps = new MapTracker(user);
++        maps.setClientSideGeneration(true);
++        final var origin = new BlockPosition(0, 0, 0);
++        final var map = maps.updateData(9L, (byte) 0, false, origin, (byte) 0, null);
++        final var request = mock(PacketWrapper.class);
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.MAP_INFO_REQUEST, user)).thenReturn(request);
++            final int[] painted = maps.applyPixels(9L, map, 0, 0, 128, new int[16384]);
++            final var locked = maps.updateData(9L, (byte) 0, true, origin, (byte) 0, null);
++            blocks.setIdAt(0, 4, 0, 1);
++            final int[] display = maps.applyPixels(9L, locked, 65, 64, 1, new int[]{0xFF112233});
++            assertEquals(0xFF112233, display[0]);
++            maps.sendPendingPixels();
++            maps.applyPixels(9L, locked, 0, 0, 128, new int[16384]);
++            maps.sendPendingPixels();
++
++            final var order = inOrder(request);
++            order.verify(request).write(BedrockTypes.UNSIGNED_INT_LE, 1L);
++            order.verify(request).write(BedrockTypes.INT_LE, painted[8257]);
++            order.verify(request).write(BedrockTypes.UNSIGNED_SHORT_LE, 8257);
++            verify(request).sendToServer(BedrockProtocol.class);
++        }
 +    }
 +
 +    @Test
