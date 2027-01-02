@@ -76,6 +76,19 @@ The client checks the retained flag at 0x1479dcce2 before local
 painting and the level flag at 0x1479dcb65. Forward the retained
 map lock to Java and use it to suppress further terrain uploads.
 
+Send map pixels on the next inventory tick. Bedrock 1.26.70.3
+merges client colors immediately but only sends pending requests
+during the level tick at 0x142b1c15e. At 0x148958ff0 the pending
+flag is replaced with whether this merge changed the texture.
+0x14895907e marks a texture complete once no zero pixels remain.
+
+In a supplied control a second blank update cleared the pending
+flag without clearing the merged marker. Keep unsent cells separate
+from that flag so a later successful merge can send them in index
+order. Drop queued work with its geometry or lock and release the
+color buffer after sending. Only the terrain upload waits for a
+tick. Initial item requests and local map rendering stay immediate.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..cefd4d6731fb1fc80b31148522d22ebc178f9d4d
@@ -1254,10 +1267,10 @@ index 0000000000000000000000000000000000000000..52f77acd5aaf3fc714f85972767c2df5
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..aa408d5d1a1d216f05ab5e8440161772c84ef637 100644
+index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..3f3ddfeb0eed8f296ee86a44f9e7c36e60a2ee23 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-@@ -21,21 +21,117 @@ package net.raphimc.viabedrock.protocol.storage;
+@@ -21,21 +21,154 @@ package net.raphimc.viabedrock.protocol.storage;
  
  import com.viaversion.viaversion.api.connection.StoredObject;
  import com.viaversion.viaversion.api.connection.UserConnection;
@@ -1271,8 +1284,10 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..aa408d5d1a1d216f05ab5e8440161772
  
 +import java.util.BitSet;
  import java.util.HashMap;
- import java.util.Map;
++import java.util.LinkedHashSet;
 +import java.util.List;
+ import java.util.Map;
++import java.util.Set;
  
  public class MapTracker extends StoredObject {
  
@@ -1280,7 +1295,8 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..aa408d5d1a1d216f05ab5e8440161772
 -    private int nextMapId;
 +    private final Map<Long, MapData> maps = new HashMap<>();
 +    private final LongSet requestedMaps = new LongOpenHashSet();
-+    private final Map<Long, BitSet> sentPixels = new HashMap<>();
++    private final Map<Long, ClientPixels> clientPixels = new HashMap<>();
++    private final Set<Long> pendingUploads = new LinkedHashSet<>();
 +    private int nextJavaId;
  
      public MapTracker(final UserConnection user) {
@@ -1299,29 +1315,63 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..aa408d5d1a1d216f05ab5e8440161772
 +                creationMapIds != null ? creationMapIds : previous != null ? previous.creationMapIds() : List.of());
 +        if (previous != null && (previous.dimension() != dimension || !previous.origin().equals(origin)
 +                || previous.javaScale() != data.javaScale() || data.locked())) {
-+            this.sentPixels.remove(bedrockId);
++            this.clientPixels.remove(bedrockId);
++            this.pendingUploads.remove(bedrockId);
 +        }
 +        this.maps.put(bedrockId, data);
 +        return data;
 +    }
 +
 +    public void paintMissingPixels(final long bedrockId, final MapData map, final int[] pixels) {
-+        final BitSet sent = this.sentPixels.getOrDefault(bedrockId, new BitSet());
-+        final BitSet changed = MapTerrain.paint(this.user(), map, pixels, sent);
++        if (map.locked()) return;
++        final ClientPixels client = this.clientPixels.computeIfAbsent(bedrockId, id -> new ClientPixels());
++        if (client.complete) return;
++
++        final BitSet changed = MapTerrain.paint(this.user(), map, pixels, client.merged);
++        client.complete = true;
++        for (final int color : pixels) {
++            if (color == 0) {
++                client.complete = false;
++                break;
++            }
++        }
++        // Each merge replaces the pending flag. A repeat before the next tick can suppress
++        // the upload, but its unsent pixels still belong to the next successful merge.
 +        if (changed.isEmpty()) {
++            if (!client.complete) this.pendingUploads.remove(bedrockId);
 +            return;
 +        }
-+
-+        final PacketWrapper request = PacketWrapper.create(ServerboundBedrockPackets.MAP_INFO_REQUEST, this.user());
-+        request.write(BedrockTypes.VAR_LONG, bedrockId);
-+        request.write(BedrockTypes.UNSIGNED_INT_LE, (long) changed.cardinality());
++        client.merged.or(changed);
++        if (client.colors == null) client.colors = new int[pixels.length];
 +        for (int i = changed.nextSetBit(0); i >= 0; i = changed.nextSetBit(i + 1)) {
-+            request.write(BedrockTypes.INT_LE, pixels[i]);
-+            request.write(BedrockTypes.UNSIGNED_SHORT_LE, i);
++            client.colors[i] = pixels[i];
 +        }
-+        request.sendToServer(BedrockProtocol.class);
-+        sent.or(changed);
-+        this.sentPixels.put(bedrockId, sent);
++        client.unsent.or(changed);
++        this.pendingUploads.add(bedrockId);
++    }
++
++    public void sendPendingPixels() {
++        for (final long id : this.pendingUploads) {
++            final ClientPixels client = this.clientPixels.get(id);
++            final PacketWrapper request = PacketWrapper.create(ServerboundBedrockPackets.MAP_INFO_REQUEST, this.user());
++            request.write(BedrockTypes.VAR_LONG, id);
++            request.write(BedrockTypes.UNSIGNED_INT_LE, (long) client.unsent.cardinality());
++            for (int i = client.unsent.nextSetBit(0); i >= 0; i = client.unsent.nextSetBit(i + 1)) {
++                request.write(BedrockTypes.INT_LE, client.colors[i]);
++                request.write(BedrockTypes.UNSIGNED_SHORT_LE, i);
++            }
++            request.sendToServer(BedrockProtocol.class);
++            client.unsent.clear();
++            client.colors = null;
++        }
++        this.pendingUploads.clear();
++    }
++
++    private static final class ClientPixels {
++        private final BitSet merged = new BitSet();
++        private final BitSet unsent = new BitSet();
++        private int[] colors;
++        private boolean complete;
 +    }
 +
 +    public MapData mapData(final long bedrockId) {
@@ -1378,6 +1428,29 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..aa408d5d1a1d216f05ab5e8440161772
      }
  
  }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/task/InventoryTrackerTickTask.java b/src/main/java/net/raphimc/viabedrock/protocol/task/InventoryTrackerTickTask.java
+index a93642e7bd307ad1b6f3ff762849d7575fe9aece..18519afdf9165861f20499af1cf346654b14df8e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/task/InventoryTrackerTickTask.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/task/InventoryTrackerTickTask.java
+@@ -23,6 +23,7 @@ import com.viaversion.viaversion.api.Via;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.storage.MapTracker;
+ 
+ public class InventoryTrackerTickTask implements Runnable {
+ 
+@@ -38,6 +39,10 @@ public class InventoryTrackerTickTask implements Runnable {
+ 
+                     try {
+                         inventoryTracker.tick();
++                        final MapTracker maps = info.get(MapTracker.class);
++                        if (maps != null) {
++                            maps.sendPendingPixels();
++                        }
+                     } catch (final Throwable e) {
+                         BedrockProtocol.kickForIllegalState(info, "Error ticking inventory tracker. See console for details.", e);
+                     }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..539d8eccde54f860fa0fb9e19b8ca79ad9013195
@@ -1644,10 +1717,10 @@ index 0000000000000000000000000000000000000000..c3e5374fd05333f52a73b51228a38036
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d4217b2bf7430d006ef5d9428e54fc95dead2712
+index 0000000000000000000000000000000000000000..4c58c70614caf346b931d492f0127dbb839f53bd
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,215 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -1741,10 +1814,12 @@ index 0000000000000000000000000000000000000000..d4217b2bf7430d006ef5d9428e54fc95
 +        try (var packets = mockStatic(PacketWrapper.class)) {
 +            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.MAP_INFO_REQUEST, user)).thenReturn(request);
 +            maps.paintMissingPixels(9L, map, pixels);
++            verifyNoInteractions(request);
 +            assertEquals(0xFF606060, pixels[8256]);
 +            assertEquals(0xFF112233, pixels[8257]);
 +            assertEquals(0, pixels[8258]);
 +            assertEquals(0xFF4D6D97, pixels[8384]);
++            maps.sendPendingPixels();
 +            final var order = inOrder(request);
 +            order.verify(request).write(BedrockTypes.VAR_LONG, 9L);
 +            order.verify(request).write(BedrockTypes.UNSIGNED_INT_LE, 2L);
@@ -1757,7 +1832,42 @@ index 0000000000000000000000000000000000000000..d4217b2bf7430d006ef5d9428e54fc95
 +            maps.paintMissingPixels(9L, map, pixels);
 +            final var locked = maps.updateData(9L, (byte) 0, true, origin, null, null);
 +            maps.paintMissingPixels(9L, locked, new int[16384]);
++            maps.sendPendingPixels();
 +            verifyNoMoreInteractions(request);
++        }
++    }
++
++    @Test
++    void repeatedBlankBeforeTheTickDefersUnsentPixelsUntilMoreTerrainArrives() {
++        final var chunks = mock(ChunkTracker.class);
++        final var user = playerAtOrigin(chunks);
++        final var section = new BedrockChunkSectionImpl(true);
++        final var blocks = new BedrockDataPalette();
++        blocks.addId(0);
++        blocks.setIdAt(1, 4, 0, 1);
++        section.addPalette(PaletteType.BLOCKS, blocks);
++        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{section}));
++
++        final MapTracker maps = new MapTracker(user);
++        final var origin = new BlockPosition(0, 0, 0);
++        final var map = maps.updateData(9L, (byte) 0, false, origin, (byte) 0, null);
++        final var request = mock(PacketWrapper.class);
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.MAP_INFO_REQUEST, user)).thenReturn(request);
++            maps.paintMissingPixels(9L, map, new int[16384]);
++            maps.paintMissingPixels(9L, map, new int[16384]);
++            maps.sendPendingPixels();
++            verifyNoInteractions(request);
++
++            blocks.setIdAt(0, 4, 0, 1);
++            maps.paintMissingPixels(9L, map, new int[16384]);
++            maps.sendPendingPixels();
++            maps.sendPendingPixels();
++            final var order = inOrder(request);
++            order.verify(request).write(BedrockTypes.UNSIGNED_INT_LE, 2L);
++            order.verify(request).write(BedrockTypes.UNSIGNED_SHORT_LE, 8256);
++            order.verify(request).write(BedrockTypes.UNSIGNED_SHORT_LE, 8257);
++            verify(request).sendToServer(BedrockProtocol.class);
 +        }
 +    }
 +
