@@ -26,6 +26,13 @@ The plane test uses float epsilon. When the hit lies within 0.0001
 blocks of the player in XZ, the zero direction gives a forward
 heading. Java adds the protocol turn separately.
 
+Level pitch when entering or repeating strafe control schemes. Bedrock
+1.26.70.3 at 0x1479e4df1 clears the pitch field for schemes 2 and 4.
+A protocol 2259 upward-facing free camera showed this even when the
+pointer missed the player plane. Send relative zero yaw and absolute
+zero pitch in the Java 26.4.1 rotation packet so the client keeps its
+current heading. Do this before deduplicating the aim-assist snapshot.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraMovement.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraMovement.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..10023d8e7b812e84831d6238a5d60797af429f05
@@ -168,10 +175,15 @@ index 6b3fece9f65ad947085b36c4cbd47ab2654aab08..3747722af3faa4d859945668385c5d4a
              wrapper.write(BedrockTypes.POSITION_2F, playerInput.rawInput().movement()); // raw move vector
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
-index 49101386c364db614aa850bc490e21a5b939dbd7..23d1e086f1190760c3b4dd0784bfecdb5fd1e3e9 100644
+index 49101386c364db614aa850bc490e21a5b939dbd7..7538598ec1138d9178eb5dffd4ef9fba02ade2e3 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
-@@ -38,6 +38,7 @@ import net.raphimc.viabedrock.api.model.CameraAimAssistMessage;
+@@ -34,10 +34,12 @@ import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
+ import net.raphimc.viabedrock.protocol.rewriter.CameraFadeEffects;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistActivation;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Control_Scheme;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistMessage;
  import net.raphimc.viabedrock.api.model.CameraAimAssistView;
  import net.raphimc.viabedrock.protocol.model.CameraAimAssistBridge;
  import net.pistonmaster.stackanvil.camera.CameraEase;
@@ -179,7 +191,7 @@ index 49101386c364db614aa850bc490e21a5b939dbd7..23d1e086f1190760c3b4dd0784bfecdb
  import net.raphimc.viabedrock.api.model.CameraFollowState;
  import net.pistonmaster.stackanvil.camera.CameraFadeState;
  import net.raphimc.viabedrock.api.model.CameraFadeTimeline;
-@@ -67,6 +68,7 @@ public final class CameraEffectsStorage extends StoredObject {
+@@ -67,6 +69,7 @@ public final class CameraEffectsStorage extends StoredObject {
      private final CameraAimAssistBridge aimAssistBridge = new CameraAimAssistBridge();
      private boolean initialPositionRefresh;
      private Integer controlScheme;
@@ -187,7 +199,7 @@ index 49101386c364db614aa850bc490e21a5b939dbd7..23d1e086f1190760c3b4dd0784bfecdb
      private final CameraAimAssistRegistry aimAssist = new CameraAimAssistRegistry();
      private final LongSupplier nanoTime;
      private final CameraFadeTimeline fade = new CameraFadeTimeline();
-@@ -135,11 +137,21 @@ public final class CameraEffectsStorage extends StoredObject {
+@@ -135,11 +138,32 @@ public final class CameraEffectsStorage extends StoredObject {
          return this.controlScheme;
      }
  
@@ -205,6 +217,17 @@ index 49101386c364db614aa850bc490e21a5b939dbd7..23d1e086f1190760c3b4dd0784bfecdb
          }
          this.controlScheme = scheme;
 +        this.heading.reset();
++        final Control_Scheme control = Control_Scheme.getByValue(scheme);
++        if ((control == Control_Scheme.camera_relative_strafe || control == Control_Scheme.player_relative_strafe)
++                && this.canSend(CameraAimAssistMessage.CHANNEL)) {
++            // Level pitch on each strafe command, even when the pointer ray misses the player plane.
++            final PacketWrapper rotation = PacketWrapper.create(ClientboundPackets26_4.PLAYER_ROTATION, this.user());
++            rotation.write(Types.FLOAT, 0F);
++            rotation.write(Types.BOOLEAN, true); // Relative yaw
++            rotation.write(Types.FLOAT, 0F);
++            rotation.write(Types.BOOLEAN, false); // Absolute pitch
++            rotation.send(BedrockProtocol.class);
++        }
 +        this.sendAimAssist(false);
      }
  
@@ -282,6 +305,43 @@ index 0000000000000000000000000000000000000000..8cab275662b7de14266ae74b39acb9f2
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
+index b89aa25b0d4918a49361f1f018f4fa8e0341442e..ba78e9197b4e892d409d76767a731103196fce75 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
+@@ -160,6 +160,32 @@ class CameraEffectsStorageTest {
+         return new CameraEffectsStorage(user);
+     }
+ 
++    @Test
++    void strafePacketsLevelPitchWithoutChangingYawEvenWhenTheSchemeRepeats() {
++        final var user = mock(UserConnection.class);
++        final var storage = aimStorage(user);
++        final var rotation = mock(PacketWrapper.class);
++        try (var wrappers = PacketFixtures.customPayload(user, mock(PacketWrapper.class))) {
++            wrappers.when(() -> PacketWrapper.create(ClientboundPackets26_4.PLAYER_ROTATION, user)).thenReturn(rotation);
++            storage.setControlScheme(2);
++            storage.markJoined();
++            for (final int scheme : new int[]{0, 1, 3, 255}) {
++                storage.setControlScheme(scheme);
++            }
++            verifyNoInteractions(rotation);
++
++            final var order = inOrder(rotation);
++            for (final int scheme : new int[]{2, 4, 4}) {
++                storage.setControlScheme(scheme);
++                order.verify(rotation).write(Types.FLOAT, 0F);
++                order.verify(rotation).write(Types.BOOLEAN, true);
++                order.verify(rotation).write(Types.FLOAT, 0F);
++                order.verify(rotation).write(Types.BOOLEAN, false);
++                order.verify(rotation).send(any());
++            }
++        }
++    }
++
+     @Test
+     void initialPositionRefreshesOnlyAnAcceptedViewAndSharesTheSpawnTick() throws Exception {
+         final var user = mock(UserConnection.class);
 diff --git a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java b/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
 index a64c45a52991a95cdf3bdc3f515b7b18329cf374..89ca5a9fb476ac75d599ad566faa8cfb818b9065 100644
 --- a/viafabricplus/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
