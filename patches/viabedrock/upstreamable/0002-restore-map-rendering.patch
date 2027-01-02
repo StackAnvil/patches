@@ -67,6 +67,15 @@ byte after a metadata update previously changed the dimension, lock
 and origin of a tracked map. Reject that tail and truncated fields.
 Replayed all 14535 captured cartography updates through the reader.
 
+Keep a map locked once the server locks its ID. On 1.26.70.3 the
+creation handler at 0x1479dc8b5 and the texture and decoration
+handler at 0x148958c18 set the stored flag but never clear it on
+a false bit. A supplied REA control ran the latter block for all
+twelve combinations of masks 2, 4 and 6 and the two lock bits.
+The client checks the retained flag at 0x1479dcce2 before local
+painting and the level flag at 0x1479dcb65. Forward the retained
+map lock to Java and use it to suppress further terrain uploads.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..cefd4d6731fb1fc80b31148522d22ebc178f9d4d
@@ -562,7 +571,7 @@ index 3b1bc6ef13047a9a3216591850f564e8087d79de..417b9cc2fb3b6979db41dcbb231d45dc
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b4279b5dbf8e665d57dcc5cd661907e712fcc761
+index 0000000000000000000000000000000000000000..f5cc07aef61f85cede3efe2bf5eb44e3e39c2550
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
 @@ -0,0 +1,238 @@
@@ -774,7 +783,7 @@ index 0000000000000000000000000000000000000000..b4279b5dbf8e665d57dcc5cd661907e7
 +            }
 +            wrapper.write(Types.VAR_INT, maps.javaId(this.bedrockId));
 +            wrapper.write(Types.BYTE, mapData.javaScale());
-+            wrapper.write(Types.BOOLEAN, this.locked);
++            wrapper.write(Types.BOOLEAN, mapData.locked());
 +            wrapper.write(Types.BOOLEAN, this.hasDecorations);
 +            if (this.hasDecorations) {
 +                wrapper.write(Types.VAR_INT, this.decorations.size());
@@ -1245,10 +1254,10 @@ index 0000000000000000000000000000000000000000..52f77acd5aaf3fc714f85972767c2df5
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..3b2fb27fdda6391f3ca01d3a87b5b38af413bbb4 100644
+index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..aa408d5d1a1d216f05ab5e8440161772c84ef637 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-@@ -21,21 +21,115 @@ package net.raphimc.viabedrock.protocol.storage;
+@@ -21,21 +21,117 @@ package net.raphimc.viabedrock.protocol.storage;
  
  import com.viaversion.viaversion.api.connection.StoredObject;
  import com.viaversion.viaversion.api.connection.UserConnection;
@@ -1283,11 +1292,13 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..3b2fb27fdda6391f3ca01d3a87b5b38a
 +    public MapData updateData(final long bedrockId, final byte dimension, final boolean locked,
 +                              final BlockPosition origin, final Byte scale, final List<Long> creationMapIds) {
 +        final MapData previous = this.maps.get(bedrockId);
-+        final MapData data = new MapData(dimension, locked, origin,
++        // A false lock bit on a later update does not unlock that map ID.
++        final boolean keepLocked = locked || previous != null && previous.locked();
++        final MapData data = new MapData(dimension, keepLocked, origin,
 +                scale != null ? scale : previous != null ? previous.scale() : null,
 +                creationMapIds != null ? creationMapIds : previous != null ? previous.creationMapIds() : List.of());
 +        if (previous != null && (previous.dimension() != dimension || !previous.origin().equals(origin)
-+                || previous.javaScale() != data.javaScale() || locked)) {
++                || previous.javaScale() != data.javaScale() || data.locked())) {
 +            this.sentPixels.remove(bedrockId);
 +        }
 +        this.maps.put(bedrockId, data);
@@ -1369,10 +1380,10 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..3b2fb27fdda6391f3ca01d3a87b5b38a
  }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6de47ec51445d20f665c1fd0bae97123a3a7b92f
+index 0000000000000000000000000000000000000000..539d8eccde54f860fa0fb9e19b8ca79ad9013195
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,209 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -1398,6 +1409,7 @@ index 0000000000000000000000000000000000000000..6de47ec51445d20f665c1fd0bae97123
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
 +import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
@@ -1412,6 +1424,7 @@ index 0000000000000000000000000000000000000000..6de47ec51445d20f665c1fd0bae97123
 +import java.util.List;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertSame;
 +import static org.junit.jupiter.api.Assertions.assertThrows;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -1512,12 +1525,58 @@ index 0000000000000000000000000000000000000000..6de47ec51445d20f665c1fd0bae97123
 +        }
 +    }
 +
-+    private static void assertRejectedUpdate(final ByteBuf fields) throws Exception {
++    @Test
++    void laterDecorationUpdatesCannotUnlockAnExistingMap() throws Exception {
++        final UserConnection user = mapUser();
++        final MapTracker maps = user.get(MapTracker.class);
++        assertFalse(updateDecorations(user, 7L, false));
++        assertTrue(updateDecorations(user, 7L, true));
++        assertTrue(updateDecorations(user, 7L, false));
++        assertTrue(maps.mapData(7L).locked());
++        assertFalse(updateDecorations(user, 8L, false));
++    }
++
++    private static boolean updateDecorations(final UserConnection user, final long id, final boolean locked) throws Exception {
++        final ByteBuf input = Unpooled.buffer();
++        try {
++            BedrockTypes.VAR_LONG.write(input, id);
++            input.writeByte(0).writeBoolean(locked);
++            BedrockTypes.BLOCK_POSITION.write(input, new BlockPosition(0, 0, 0));
++            input.writeBoolean(false).writeBoolean(true).writeByte(2); // no creation list, scale 2
++            input.writeBoolean(false).writeBoolean(true).writeByte(0); // clear decorations
++            input.writeZero(5); // no texture
++            return applyUpdate(user, input).get(Types.BOOLEAN, 0);
++        } finally {
++            input.release();
++        }
++    }
++
++    private static UserConnection mapUser() {
 +        final UserConnection user = mock(UserConnection.class);
 +        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
 +        final MapTracker maps = new MapTracker(user);
 +        when(user.get(MapTracker.class)).thenReturn(maps);
 +        when(user.get(InventoryTracker.class)).thenReturn(mock(InventoryTracker.class));
++        return user;
++    }
++
++    private static PacketWrapperImpl applyUpdate(final UserConnection user, final ByteBuf input) throws Exception {
++        final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.MAP_ITEM_DATA, input, user);
++        final var protocol = new BedrockProtocol() {
++            void handle() throws Exception {
++                final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                mapping.applyType(packet);
++                mapping.handler().handle(packet);
++            }
++        };
++        MapPackets.register(protocol);
++        protocol.handle();
++        return packet;
++    }
++
++    private static void assertRejectedUpdate(final ByteBuf fields) throws Exception {
++        final UserConnection user = mapUser();
++        final MapTracker maps = user.get(MapTracker.class);
 +        final var previous = maps.updateData(7L, (byte) 0, true, new BlockPosition(0, 0, 0), (byte) 2, List.of(7L));
 +        final ByteBuf input = Unpooled.buffer();
 +        try {
@@ -1525,16 +1584,7 @@ index 0000000000000000000000000000000000000000..6de47ec51445d20f665c1fd0bae97123
 +            input.writeByte(1).writeBoolean(false);
 +            BedrockTypes.BLOCK_POSITION.write(input, new BlockPosition(128, 0, 0));
 +            input.writeBytes(fields);
-+            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.MAP_ITEM_DATA, input, user);
-+            final var protocol = new BedrockProtocol() {
-+                void handle() throws Exception {
-+                    final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
-+                    mapping.applyType(packet);
-+                    mapping.handler().handle(packet);
-+                }
-+            };
-+            MapPackets.register(protocol);
-+            protocol.handle();
++            final var packet = applyUpdate(user, input);
 +            assertSame(previous, maps.mapData(7L));
 +            assertTrue(packet.isCancelled());
 +        } finally {
