@@ -115,6 +115,20 @@ request for -1. The other 283 sent none. Deduplicate it separately
 from the assigned ID and do not allocate a placeholder Java map or
 request one when converting recipe previews.
 
+Keep the received rectangle separate from the client's terrain layer.
+Bedrock 1.26.70.3 checks the incoming pixels for zero or opaque black
+at 0x1479dcd0d. PaintClientMapTexture passes a 128 by 128 client layer
+to the painter, regardless of the incoming rectangle. The merge at
+0x148958e25 covers that whole layer after the server rectangle is
+applied. Retain the texture until complete to preserve earlier rows
+when the Java update needs to cover terrain outside the rectangle.
+
+In a supplied control, fresh client color 0xff42cdd7 replaced server
+color 0xffcc3377 and set the pending flag. Repeating the server color
+left it visible and cleared the flag. Equal colors set the merged
+marker without scheduling an upload. Stop the control after the flag
+store, before lock release. It does not simulate tick timing.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..cefd4d6731fb1fc80b31148522d22ebc178f9d4d
@@ -649,10 +663,10 @@ index 68edc5acfb383a320d45cb72e35fddb4061d2a1f..077dedcc529380c449f0837ba5c9bdfe
                  readServerConfiguration(wrapper);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..86068eae832dcd4abd2ce0bbab4c5e85bea1d860
+index 0000000000000000000000000000000000000000..7027d600ecfa8e1fcf6df9069ac0fb0327dc774b
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,247 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -860,9 +874,8 @@ index 0000000000000000000000000000000000000000..86068eae832dcd4abd2ce0bbab4c5e85
 +                return;
 +            }
 +            final MapTracker.MapData mapData = maps.updateData(this.bedrockId, this.dimension, this.locked, this.origin, this.scale, this.creationMapIds);
-+            if (this.width == MAP_SIZE && this.height == MAP_SIZE) {
-+                maps.paintMissingPixels(this.bedrockId, mapData, this.bedrockColors);
-+            }
++            final int[] pixels = maps.applyPixels(this.bedrockId, mapData, this.startX, this.startY, this.width, this.bedrockColors);
++            final boolean full = pixels.length == MAP_SIZE * MAP_SIZE;
 +            if (this.nativeIcons && this.hasDecorations) {
 +                final PacketWrapper icons = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper.user());
 +                icons.write(Types.STRING, MapDecorationsMessage.CHANNEL);
@@ -883,12 +896,12 @@ index 0000000000000000000000000000000000000000..86068eae832dcd4abd2ce0bbab4c5e85
 +                    wrapper.write(Types.OPTIONAL_TAG, decoration.label().isEmpty() ? null : TextUtil.stringToNbt(decoration.label()));
 +                }
 +            }
-+            wrapper.write(Types.UNSIGNED_BYTE, (short) this.width);
++            wrapper.write(Types.UNSIGNED_BYTE, (short) (full ? MAP_SIZE : this.width));
 +            if (this.width > 0) {
-+                wrapper.write(Types.UNSIGNED_BYTE, (short) this.height);
-+                wrapper.write(Types.UNSIGNED_BYTE, (short) this.startX);
-+                wrapper.write(Types.UNSIGNED_BYTE, (short) this.startY);
-+                final short[] colors = JavaMapPaletteUtil.convertToJavaPalette(this.bedrockColors);
++                wrapper.write(Types.UNSIGNED_BYTE, (short) (full ? MAP_SIZE : this.height));
++                wrapper.write(Types.UNSIGNED_BYTE, (short) (full ? 0 : this.startX));
++                wrapper.write(Types.UNSIGNED_BYTE, (short) (full ? 0 : this.startY));
++                final short[] colors = JavaMapPaletteUtil.convertToJavaPalette(pixels);
 +                wrapper.write(Types.VAR_INT, colors.length);
 +                for (short color : colors) {
 +                    wrapper.write(Types.UNSIGNED_BYTE, color);
@@ -1358,10 +1371,10 @@ index 0000000000000000000000000000000000000000..52f77acd5aaf3fc714f85972767c2df5
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..e5438fdedd24aed3d8bb88168bed1eba091ed7ab 100644
+index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..b6f5a5c8cf6d60447d9b9c88192c232ae74f7e09 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-@@ -21,21 +21,181 @@ package net.raphimc.viabedrock.protocol.storage;
+@@ -21,21 +21,212 @@ package net.raphimc.viabedrock.protocol.storage;
  
  import com.viaversion.viaversion.api.connection.StoredObject;
  import com.viaversion.viaversion.api.connection.UserConnection;
@@ -1369,6 +1382,7 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..e5438fdedd24aed3d8bb88168bed1eba
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.libs.fastutil.longs.LongOpenHashSet;
 +import com.viaversion.viaversion.libs.fastutil.longs.LongSet;
++import net.pistonmaster.stackanvil.maps.MapPixels;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
@@ -1426,40 +1440,55 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..e5438fdedd24aed3d8bb88168bed1eba
 +        }
 +    }
 +
-+    public void paintMissingPixels(final long bedrockId, final MapData map, final int[] pixels) {
-+        if (!this.clientSideGeneration || map.locked()) {
-+            return;
++    // Return the original rectangle unless client terrain also changes the displayed map.
++    public int[] applyPixels(final long bedrockId, final MapData map, final int startX, final int startY, final int width, final int[] pixels) {
++        if (!this.clientSideGeneration || map.locked() || width <= 0 || pixels.length == 0) {
++            return pixels;
 +        }
 +        final ClientPixels client = this.clientPixels.computeIfAbsent(bedrockId, id -> new ClientPixels());
 +        if (client.complete) {
-+            return;
++            return pixels;
 +        }
 +
-+        final BitSet changed = MapTerrain.paint(this.user(), map, pixels, client.merged);
-+        client.complete = true;
-+        for (final int color : pixels) {
-+            if (color == 0) {
-+                client.complete = false;
-+                break;
++        final int[] texture = client.applyRectangle(startX, startY, width, pixels);
++        boolean changed = false;
++        if (containsBlank(pixels, true)) {
++            // Bedrock paints a separate full-sized layer. A fresh client pixel wins once,
++            // even over an opaque server color. Later server updates to that cell win.
++            final int[] colors = client.colors != null ? client.colors : new int[texture.length];
++            final BitSet fresh = MapTerrain.paint(this.user(), map, colors, client.merged);
++            for (int i = fresh.nextSetBit(0); i >= 0; i = fresh.nextSetBit(i + 1)) {
++                if (colors[i] == 0 || colors[i] == 0xFF000000) {
++                    continue;
++                }
++                changed |= texture[i] != colors[i];
++                texture[i] = colors[i];
++                client.merged.set(i);
++                client.unsent.set(i);
++                client.colors = colors;
 +            }
-+        }
-+        // Each merge replaces the pending flag. A repeat before the next tick can suppress
-+        // the upload, but its unsent pixels still belong to the next successful merge.
-+        if (changed.isEmpty()) {
-+            if (!client.complete) {
++            // A repeat may clear the pending flag without discarding unsent pixels.
++            if (changed) {
++                this.pendingUploads.add(bedrockId);
++            } else {
 +                this.pendingUploads.remove(bedrockId);
 +            }
-+            return;
 +        }
-+        client.merged.or(changed);
-+        if (client.colors == null) {
-+            client.colors = new int[pixels.length];
++        // Opaque black triggers painting but only zero keeps the texture incomplete.
++        client.complete = !containsBlank(texture, false);
++        if (client.complete) {
++            client.texture = null;
 +        }
-+        for (int i = changed.nextSetBit(0); i >= 0; i = changed.nextSetBit(i + 1)) {
-+            client.colors[i] = pixels[i];
++        return changed ? texture : pixels;
++    }
++
++    private static boolean containsBlank(final int[] pixels, final boolean includeBlack) {
++        for (int color : pixels) {
++            if (color == 0 || includeBlack && color == 0xFF000000) {
++                return true;
++            }
 +        }
-+        client.unsent.or(changed);
-+        this.pendingUploads.add(bedrockId);
++        return false;
 +    }
 +
 +    public void sendPendingPixels() {
@@ -1531,6 +1560,21 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..e5438fdedd24aed3d8bb88168bed1eba
 +        private final BitSet unsent = new BitSet();
 +        private int[] colors;
 +        private boolean complete;
++        private int[] texture;
++
++        private int[] applyRectangle(final int startX, final int startY, final int width, final int[] pixels) {
++            if (pixels.length == MapPixels.SIDE * MapPixels.SIDE) {
++                this.texture = pixels;
++            } else {
++                if (this.texture == null) {
++                    this.texture = new int[MapPixels.SIDE * MapPixels.SIDE];
++                }
++                for (int i = 0, row = startY; i < pixels.length; i += width, row++) {
++                    System.arraycopy(pixels, i, this.texture, row * MapPixels.SIDE + startX, width);
++                }
++            }
++            return this.texture;
++        }
 +    }
 +
 +    public record MapData(byte dimension, boolean locked, BlockPosition origin, Byte scale, List<Long> creationMapIds) {
@@ -1911,10 +1955,10 @@ index 0000000000000000000000000000000000000000..c3e5374fd05333f52a73b51228a38036
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..62da0a7d13aaee005662f1064d15b39d8097d3cd
+index 0000000000000000000000000000000000000000..7a282c515fed92ed46d2bfddc76f79cbe2437ab8
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,260 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -1986,7 +2030,7 @@ index 0000000000000000000000000000000000000000..62da0a7d13aaee005662f1064d15b39d
 +    }
 +
 +    @Test
-+    void blankMapReturnsOnlyNewTerrainInPixelOrderAndPreservesServerColors() {
++    void mixedMapMergesFreshTerrainInPixelOrderAndAcceptsLaterServerColors() {
 +        final var chunks = mock(ChunkTracker.class);
 +        final var user = playerAtOrigin(chunks);
 +        final var section = new BedrockChunkSectionImpl(true);
@@ -2007,41 +2051,72 @@ index 0000000000000000000000000000000000000000..62da0a7d13aaee005662f1064d15b39d
 +        pixels[8257] = 0xFF112233;
 +        try (var packets = mockStatic(PacketWrapper.class)) {
 +            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.MAP_INFO_REQUEST, user)).thenReturn(request);
-+            maps.paintMissingPixels(9L, map, pixels);
++            maps.applyPixels(9L, map, 0, 0, 128, pixels);
 +            maps.sendPendingPixels();
 +            verifyNoInteractions(request);
 +            assertEquals(0, pixels[8256]);
 +            assertEquals(0xFF112233, pixels[8257]);
 +
 +            maps.setClientSideGeneration(true);
-+            maps.paintMissingPixels(9L, map, pixels.clone());
++            maps.applyPixels(9L, map, 0, 0, 128, pixels.clone());
 +            maps.setClientSideGeneration(false);
 +            maps.sendPendingPixels();
 +            verifyNoInteractions(request);
 +
 +            maps.setClientSideGeneration(true);
-+            maps.paintMissingPixels(9L, map, pixels);
++            maps.applyPixels(9L, map, 0, 0, 128, pixels);
 +            verifyNoInteractions(request);
 +            assertEquals(0xFF606060, pixels[8256]);
-+            assertEquals(0xFF112233, pixels[8257]);
++            assertEquals(0xFF606060, pixels[8257]);
 +            assertEquals(0, pixels[8258]);
 +            assertEquals(0xFF4D6D97, pixels[8384]);
 +            maps.sendPendingPixels();
 +            final var order = inOrder(request);
 +            order.verify(request).write(BedrockTypes.VAR_LONG, 9L);
-+            order.verify(request).write(BedrockTypes.UNSIGNED_INT_LE, 2L);
++            order.verify(request).write(BedrockTypes.UNSIGNED_INT_LE, 3L);
 +            order.verify(request).write(BedrockTypes.INT_LE, 0xFF606060);
 +            order.verify(request).write(BedrockTypes.UNSIGNED_SHORT_LE, 8256);
++            order.verify(request).write(BedrockTypes.INT_LE, 0xFF606060);
++            order.verify(request).write(BedrockTypes.UNSIGNED_SHORT_LE, 8257);
 +            order.verify(request).write(BedrockTypes.INT_LE, 0xFF4D6D97);
 +            order.verify(request).write(BedrockTypes.UNSIGNED_SHORT_LE, 8384);
 +            order.verify(request).sendToServer(BedrockProtocol.class);
 +            pixels[8256] = 0;
-+            maps.paintMissingPixels(9L, map, pixels);
++            pixels[8257] = 0xFF112233;
++            maps.applyPixels(9L, map, 0, 0, 128, pixels);
++            assertEquals(0, pixels[8256]);
++            assertEquals(0xFF112233, pixels[8257]);
 +            final var locked = maps.updateData(9L, (byte) 0, true, origin, null, null);
-+            maps.paintMissingPixels(9L, locked, new int[16384]);
++            maps.applyPixels(9L, locked, 0, 0, 128, new int[16384]);
 +            maps.sendPendingPixels();
 +            verifyNoMoreInteractions(request);
 +        }
++    }
++
++    @Test
++    void partialBlankMergesTerrainOutsideTheRectangleAndRetainsOtherServerRows() {
++        final var chunks = mock(ChunkTracker.class);
++        final var user = playerAtOrigin(chunks);
++        final var section = new BedrockChunkSectionImpl(true);
++        final var blocks = new BedrockDataPalette();
++        blocks.addId(0);
++        blocks.setIdAt(0, 4, 0, 1);
++        section.addPalette(PaletteType.BLOCKS, blocks);
++        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{section}));
++
++        final MapTracker maps = new MapTracker(user);
++        maps.setClientSideGeneration(true);
++        final var map = maps.updateData(9L, (byte) 0, false, new BlockPosition(0, 0, 0), (byte) 0, null);
++        final int[] rows = {0xFF112233, 0xFF445566, 0xFF778899, 0xFFAABBCC};
++        assertEquals(4, maps.applyPixels(9L, map, 7, 9, 2, rows).length);
++
++        final int[] merged = maps.applyPixels(9L, map, 8, 9, 1, new int[]{0});
++        assertEquals(16384, merged.length);
++        assertEquals(0xFF112233, merged[9 * 128 + 7]);
++        assertEquals(0, merged[9 * 128 + 8]);
++        assertEquals(0xFFAABBCC, merged[10 * 128 + 8]);
++        assertEquals(0xFF606060, merged[64 * 128 + 64]);
++        assertEquals(1, maps.applyPixels(9L, map, 64, 64, 1, new int[]{0xFF112233}).length);
 +    }
 +
 +    @Test
@@ -2062,13 +2137,13 @@ index 0000000000000000000000000000000000000000..62da0a7d13aaee005662f1064d15b39d
 +        final var request = mock(PacketWrapper.class);
 +        try (var packets = mockStatic(PacketWrapper.class)) {
 +            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.MAP_INFO_REQUEST, user)).thenReturn(request);
-+            maps.paintMissingPixels(9L, map, new int[16384]);
-+            maps.paintMissingPixels(9L, map, new int[16384]);
++            maps.applyPixels(9L, map, 0, 0, 128, new int[16384]);
++            maps.applyPixels(9L, map, 0, 0, 128, new int[16384]);
 +            maps.sendPendingPixels();
 +            verifyNoInteractions(request);
 +
 +            blocks.setIdAt(0, 4, 0, 1);
-+            maps.paintMissingPixels(9L, map, new int[16384]);
++            maps.applyPixels(9L, map, 0, 0, 128, new int[16384]);
 +            maps.sendPendingPixels();
 +            maps.sendPendingPixels();
 +            final var order = inOrder(request);
