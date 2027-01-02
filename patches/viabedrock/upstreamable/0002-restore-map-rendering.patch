@@ -100,6 +100,14 @@ and 65535. Reject oversized families before allocating the list or
 changing existing map data, even though protocol 2259 permits longer
 lists on the wire.
 
+Only paint and upload local terrain when StartGame enables client
+generation. Protocol 2259 field 20 flows from 0x143ee6516 to the
+level option checked at 0x1479dcb7c. A Bedrock 1.26.70.3 control
+varied all three neighboring flags. Only client generation changed
+the branch. In the same six-map fixture the native client sent six
+pixel uploads with generation enabled and none with it disabled.
+Keep server pixels and ordinary map requests in both modes.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..cefd4d6731fb1fc80b31148522d22ebc178f9d4d
@@ -593,6 +601,19 @@ index 3b1bc6ef13047a9a3216591850f564e8087d79de..417b9cc2fb3b6979db41dcbb231d45dc
 -    }
 -
  }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 68edc5acfb383a320d45cb72e35fddb4061d2a1f..077dedcc529380c449f0837ba5c9bdfe3c658f1e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -294,7 +294,7 @@ public final class JoinPackets {
+                 wrapper.read(BedrockTypes.NETWORK_TAG); // player property data
+                 wrapper.read(BedrockTypes.LONG_LE); // block registry checksum
+                 wrapper.read(BedrockTypes.UUID); // world template id
+-                wrapper.read(Types.BOOLEAN); // client side generation
++                wrapper.user().get(MapTracker.class).setClientSideGeneration(wrapper.read(Types.BOOLEAN));
+                 final boolean hashedRuntimeBlockIds = wrapper.read(Types.BOOLEAN); // use hashed block runtime ids
+                 wrapper.read(Types.BOOLEAN); // server authoritative sounds
+                 readServerConfiguration(wrapper);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..86068eae832dcd4abd2ce0bbab4c5e85bea1d860
@@ -1288,10 +1309,10 @@ index 0000000000000000000000000000000000000000..52f77acd5aaf3fc714f85972767c2df5
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..a06d1c31ace0c3c93c46d903c95a9963e769ea53 100644
+index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..e5438fdedd24aed3d8bb88168bed1eba091ed7ab 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTracker.java
-@@ -21,21 +21,172 @@ package net.raphimc.viabedrock.protocol.storage;
+@@ -21,21 +21,181 @@ package net.raphimc.viabedrock.protocol.storage;
  
  import com.viaversion.viaversion.api.connection.StoredObject;
  import com.viaversion.viaversion.api.connection.UserConnection;
@@ -1319,6 +1340,7 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..a06d1c31ace0c3c93c46d903c95a9963
 +    private final LongSet requestedMaps = new LongOpenHashSet();
 +    private final Map<Long, ClientPixels> clientPixels = new HashMap<>();
 +    private final Set<Long> pendingUploads = new LinkedHashSet<>();
++    private boolean clientSideGeneration;
 +    private int nextJavaId;
  
      public MapTracker(final UserConnection user) {
@@ -1347,8 +1369,16 @@ index 2cc18b2d20e986e57d0ad1c53c398e9a3d8aa334..a06d1c31ace0c3c93c46d903c95a9963
 +        return data;
 +    }
 +
++    public void setClientSideGeneration(final boolean clientSideGeneration) {
++        this.clientSideGeneration = clientSideGeneration;
++        if (!clientSideGeneration) {
++            this.pendingUploads.clear();
++            this.clientPixels.clear();
++        }
++    }
++
 +    public void paintMissingPixels(final long bedrockId, final MapData map, final int[] pixels) {
-+        if (map.locked()) {
++        if (!this.clientSideGeneration || map.locked()) {
 +            return;
 +        }
 +        final ClientPixels client = this.clientPixels.computeIfAbsent(bedrockId, id -> new ClientPixels());
@@ -1832,10 +1862,10 @@ index 0000000000000000000000000000000000000000..c3e5374fd05333f52a73b51228a38036
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c58c70614caf346b931d492f0127dbb839f53bd
+index 0000000000000000000000000000000000000000..62da0a7d13aaee005662f1064d15b39d8097d3cd
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,229 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2027 RK_01/RaphiMC and contributors
@@ -1929,6 +1959,19 @@ index 0000000000000000000000000000000000000000..4c58c70614caf346b931d492f0127dbb
 +        try (var packets = mockStatic(PacketWrapper.class)) {
 +            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.MAP_INFO_REQUEST, user)).thenReturn(request);
 +            maps.paintMissingPixels(9L, map, pixels);
++            maps.sendPendingPixels();
++            verifyNoInteractions(request);
++            assertEquals(0, pixels[8256]);
++            assertEquals(0xFF112233, pixels[8257]);
++
++            maps.setClientSideGeneration(true);
++            maps.paintMissingPixels(9L, map, pixels.clone());
++            maps.setClientSideGeneration(false);
++            maps.sendPendingPixels();
++            verifyNoInteractions(request);
++
++            maps.setClientSideGeneration(true);
++            maps.paintMissingPixels(9L, map, pixels);
 +            verifyNoInteractions(request);
 +            assertEquals(0xFF606060, pixels[8256]);
 +            assertEquals(0xFF112233, pixels[8257]);
@@ -1964,6 +2007,7 @@ index 0000000000000000000000000000000000000000..4c58c70614caf346b931d492f0127dbb
 +        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{section}));
 +
 +        final MapTracker maps = new MapTracker(user);
++        maps.setClientSideGeneration(true);
 +        final var origin = new BlockPosition(0, 0, 0);
 +        final var map = maps.updateData(9L, (byte) 0, false, origin, (byte) 0, null);
 +        final var request = mock(PacketWrapper.class);
